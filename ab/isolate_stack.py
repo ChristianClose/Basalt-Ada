@@ -14,9 +14,16 @@ conditions with identical prompts:
     new-serve + new-engine   (the sweep's F topology:   174.8 tok/s)
 
 Whichever swap reproduces the drop names the culprit. Each variant: settle
-(memory gate + pack-cache drop), start, warm up, send N_REQUESTS identical
-decode requests, parse the server log's tg= done lines (engine ground truth),
-stop. The user's original server is restored at the end either way.
+(memory gate + pack-cache drop), start, warm up, send N_REQUESTS requests in
+the sweep's exact shape (run_ab.chat: streamed, reasoning_effort high,
+temperature 0, distinct task prompts, 4000-token cap), parse the server log's
+tg= done lines (engine ground truth), stop. The user's original server is
+restored at the end either way.
+
+NOTE: the first attempt at this script used buffered responses with the
+server-default reasoning; all four stacks measured flat at ~148 tok/s — the
+-17% lives on the streamed/reasoning path, so the requests must go through
+run_ab.chat to reproduce the sweep's conditions.
 
 Results append to ab/results/isolate_stack.txt; per-variant server logs land
 in ab/results/variant_*.log.
@@ -30,7 +37,6 @@ import statistics
 import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,22 +47,27 @@ from run_ab import (AB, RESULTS, INSTALLED, REPO, ORIG_CONFIG, ORIG_PROF,  # noq
                     log, stop_server, wait_ready)
 
 N_REQUESTS = 8
-MAX_TOKENS = 1200
-PROMPT = ("Write a detailed 600-word explainer about how speculative decoding "
-          "works in LLM inference, covering draft models, verification steps, "
-          "and acceptance rates. Plain prose, no headings.")
+MAX_TOKENS = 4000       # the sweep's code-task cap
+PROMPTS = []            # distinct short-task prompts, set in main()
+_prompt_i = 0
 
 
-def chat_once(timeout=240):
-    body = {"model": "qwen4",
-            "messages": [{"role": "user", "content": PROMPT}],
-            "max_tokens": MAX_TOKENS, "temperature": 0}
-    req = urllib.request.Request(
-        "http://127.0.0.1:8080/v1/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode())
+def _next_prompt():
+    global _prompt_i
+    p = PROMPTS[_prompt_i % len(PROMPTS)]
+    _prompt_i += 1
+    return p
+
+
+def chat_once():
+    """One request in the sweep's exact shape: run_ab.chat streams, sends
+    reasoning_effort high and temperature 0.
+
+    The first isolation attempt (buffered response, server-default reasoning)
+    measured all four stacks flat at ~148 tok/s — the -17% only shows up on
+    the streamed/reasoning path the A/B sweep actually measured.
+    """
+    return run_ab.chat(_next_prompt(), MAX_TOKENS)
 
 
 def parse_rates(log_path):
@@ -115,8 +126,21 @@ def run_variant(tag, cmd, cwd, out):
 
 
 def main():
+    global PROMPTS
     RESULTS.mkdir(exist_ok=True)
     out = RESULTS / "isolate_stack.txt"
+
+    # The sweep's request material: distinct short-task prompts (the -17% was
+    # uniform across task types, so short prompts carry the signal; longctx
+    # prefill would only add ~25 s per request).
+    tasks = json.loads((AB / "tasks" / "tasks.json").read_text())["tasks"]
+    seen = []
+    for t in tasks:
+        if t["type"] != "longctx" and t["prompt"] not in seen:
+            seen.append(t["prompt"])
+    PROMPTS = seen[:N_REQUESTS]
+    if len(PROMPTS) < N_REQUESTS:
+        raise SystemExit(f"only {len(PROMPTS)} distinct short prompts in tasks.json")
 
     # One shared, path-resolved config (int8 + spec 4) for every variant.
     cfg = run_ab.effective_config("ISO", AB / "config_a.json")
