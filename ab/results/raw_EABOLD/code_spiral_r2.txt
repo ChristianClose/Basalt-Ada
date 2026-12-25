@@ -1,0 +1,46 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left corner and moving right.
+
+    Handles ragged rows (rows of differing lengths), single rows,
+    single columns, empty matrices and matrices of empty rows.
+    """
+    result = []
+    if not matrix:
+        return result
+
+    rows = len(matrix)
+    total = sum(len(row) for row in matrix)
+    if total == 0:
+        return []
+
+    # Locate the top-left-most existing cell (first non-empty row, first cell).
+    start_r = start_c = -1
+    for r in range(rows):
+        if len(matrix[r]) > 0:
+            start_r, start_c = r, 0
+            break
+
+    r, c = start_r, start_c
+    dr, dc = 0, 1                      # start heading right
+    visited = set()
+
+    while len(result) < total:
+        result.append(matrix[r][c])
+        visited.add((r, c))
+
+        nr, nc = r + dr, c + dc
+        if not (0 <= nr < rows and 0 <= nc < len(matrix[nr])
+                and (nr, nc) not in visited):
+            dr, dc = dc, -dr           # turn clockwise
+            nr, nc = r + dr, c + dc
+            if not (0 <= nr < rows and 0 <= nc < len(matrix[nr])
+                    and (nr, nc) not in visited):
+                break                  # no unvisited neighbour remains
+
+        r, c = nr, nc
+
+    return result
+```

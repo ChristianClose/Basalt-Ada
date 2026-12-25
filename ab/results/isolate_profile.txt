@@ -1,0 +1,33 @@
+
+##### isolate_profile 2026-12-25 01:07:18 (12 requests/variant) #####
+
+===== old+old_profA2 =====
+cmd: ['<release>/.venv/bin/python', '-m', 'serve.server', '--engine-bin', '<release>/bin/basalt', '--config', '<repo>/ab/.old+old_profA2.resolved.json']
+cwd: <release>
+12 requests in 40s; 13 done lines; median 166.5 tok/s
+rates: ['161.7', '178.6', '171.3', '160.5', '154.1', '160.3', '166.6', '193.9', '185.4', '158.5', '173.9', '164.6', '166.5']
+
+===== new+new_profF =====
+cmd: ['<repo>/bin/basalt', 'serve', '--config', '<repo>/ab/.new+new_profF.resolved.json', '--python', '<repo>/.venv/bin/python']
+cwd: <repo>
+12 requests in 37s; 13 done lines; median 169.3 tok/s
+rates: ['156.3', '167.7', '197.5', '184.7', '158.5', '168.6', '169.4', '151.0', '172.1', '169.3', '192.9', '175.3', '169.1']
+
+===== old+old_profF =====
+cmd: ['<release>/.venv/bin/python', '-m', 'serve.server', '--engine-bin', '<release>/bin/basalt', '--config', '<repo>/ab/.old+old_profF.resolved.json']
+cwd: <release>
+12 requests in 30s; 13 done lines; median 168.4 tok/s
+rates: ['169.7', '167.1', '164.4', '171.8', '159.3', '196.5', '173.9', '158.3', '168.4', '177.0', '167.7', '145.8', '178.9']
+
+===== new+new_profA2 =====
+cmd: ['<repo>/bin/basalt', 'serve', '--config', '<repo>/ab/.new+new_profA2.resolved.json', '--python', '<repo>/.venv/bin/python']
+cwd: <repo>
+12 requests in 43s; 13 done lines; median 171.8 tok/s
+rates: ['193.1', '192.0', '158.4', '175.0', '158.6', '161.7', '171.8', '174.4', '177.3', '168.5', '160.3', '175.6', '164.2']
+
+===== old+old_profNOW =====
+cmd: ['<release>/.venv/bin/python', '-m', 'serve.server', '--engine-bin', '<release>/bin/basalt', '--config', '<repo>/ab/.old+old_profNOW.resolved.json']
+cwd: <release>
+12 requests in 42s; 13 done lines; median 165.6 tok/s
+rates: ['141.3', '164.6', '153.2', '193.5', '165.3', '157.1', '170.7', '169.0', '165.6', '144.1', '173.1', '185.0', '175.0']
+restore: ok

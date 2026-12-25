@@ -1,0 +1,19 @@
+
+===== watch+old_profA2 =====
+cmd: ['<release>/.venv/bin/python', '-m', 'serve.server', '--engine-bin', '<release>/bin/basalt', '--config', '<repo>/ab/.WATCHA2.resolved.json']
+cwd: <release>
+12 requests in 34s; 13 done lines; median 198.0 tok/s
+rates: ['159.8', '156.3', '167.0', '188.6', '203.7', '183.6', '205.2', '229.9', '198.0', '194.7', '209.5', '203.2', '199.4']
+
+##### watch_a2 2026-12-25 01:19:58 window=25s #####
+gr     min   2775.0  med   2775.0  max   2790.0
+sm     min   2775.0  med   2775.0  max   2790.0
+mem    min  11251.0  med  11251.0  max  11251.0
+temp   min     52.0  med     62.4  max     64.2
+power  min     58.6  med    235.5  max    250.6
+util   min     21.0  med     98.0  max     99.0
+load1  min      7.0  med      7.2  max      7.4
+
+rates first half  med 175.3
+rates second half  med 203.2
+rates all          med 198.0  min 156.3 max 229.9

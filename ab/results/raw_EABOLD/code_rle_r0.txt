@@ -1,0 +1,45 @@
+```python
+def rle_encode(s: str) -> str:
+    """Compress runs of identical letters: 'aaabb' -> 'a3b2', 'abc' -> 'abc'.
+
+    The run length is written only when it is greater than 1.
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i])
+        if run > 1:
+            out.append(str(run))
+        i = j
+    return "".join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Inverse of rle_encode: 'a3b2' -> 'aaabb', 'abc' -> 'abc'.
+
+    A letter followed by digits is repeated that many times;
+    a letter not followed by digits appears once.
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if not ("a" <= ch <= "z"):
+            raise ValueError(f"expected a lowercase letter at index {i}, got {ch!r}")
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        count = int(s[i:j]) if j > i else 1
+        out.append(ch * count)
+        i = j
+    return "".join(out)
+```
+
+Both run in O(len(s)) time and O(len(s)) space. `rle_decode(rle_encode(x)) == x` holds for every lowercase-letter string `x` (including `""`), since the encoder never emits a length of `1` and always emits a letter before any digit run.

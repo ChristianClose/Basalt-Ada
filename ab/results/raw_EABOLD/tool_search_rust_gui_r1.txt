@@ -1,0 +1,9 @@
+
+
+[tool_calls]
+[
+ {
+  "name": "search_web",
+  "arguments": "{\"query\":\"best Rust GUI libraries\",\"max_results\":5}"
+ }
+]

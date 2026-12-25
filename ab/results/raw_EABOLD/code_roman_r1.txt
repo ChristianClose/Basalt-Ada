@@ -1,0 +1,79 @@
+```python
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError("n must be in the range 1..3999")
+
+    table = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+        (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+        (1, "I"),
+    )
+
+    out = []
+    for value, symbol in table:
+        if n >= value:
+            count, n = divmod(n, value)
+            out.append(symbol * count)
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (upper- or lower-case) to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    t = s.strip().upper()
+    if not t:
+        raise ValueError("empty Roman numeral")
+
+    pairs = (("CM", 900), ("CD", 400), ("XC", 90), ("XL", 40), ("IX", 9), ("IV", 4))
+    singles = {"M": 1000, "D": 500, "C": 100, "L": 50, "X": 10, "V": 5, "I": 1}
+
+    values = []
+    i = 0
+    while i < len(t):
+        for prefix, value in pairs:
+            if t.startswith(prefix, i):
+                values.append(value)
+                i += 2
+                break
+        else:
+            ch = t[i]
+            if ch not in singles:
+                raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+            values.append(singles[ch])
+            i += 1
+
+    total = 0
+    for idx, value in enumerate(values):
+        # A smaller value followed by a larger one is subtractive (e.g. IV, CM).
+        if idx + 1 < len(values) and value < values[idx + 1]:
+            total -= value
+        else:
+            total += value
+
+    if not 1 <= total <= 3999:
+        raise ValueError(f"Roman numeral {s!r} is out of the range 1..3999")
+    if to_roman(total) != t:
+        raise ValueError(f"{s!r} is not a valid Roman numeral")
+
+    return total
+```
+
+`to_roman` uses greedy subtraction against the standard symbol table (including the six subtractive forms), so it always produces canonical output. `from_roman` upper-cases and strips the input, tokenizes longest-match-first so subtractive pairs are handled correctly, sums with the "smaller-before-larger means subtract" rule, and then verifies the result by re-encoding it — which rejects malformed input such as `'IIII'` or `'IC'`.

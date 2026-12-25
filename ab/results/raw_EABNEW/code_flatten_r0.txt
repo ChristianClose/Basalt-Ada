@@ -1,0 +1,15 @@
+```python
+def flatten(xs: list) -> list:
+    """Return a flat list containing all non-list elements of `xs` in order."""
+    result = []
+    stack = [iter(xs)]
+    while stack:
+        for item in stack[-1]:
+            if isinstance(item, list):
+                stack.append(iter(item))
+                break
+            result.append(item)
+        else:
+            stack.pop()
+    return result
+```

@@ -1,0 +1,59 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order, starting at
+    the top-left corner and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    (ragged) rows of differing lengths: only cells that actually exist are
+    visited, and each existing cell is emitted exactly once.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    cols = max((len(row) for row in matrix), default=0)
+    if rows == 0 or cols == 0:
+        return []
+
+    result = []
+    visited = set()
+    total = sum(len(row) for row in matrix)
+
+    # Directions: right, down, left, up
+    directions = ((0, 1), (1, 0), (0, -1), (-1, 0))
+    r = c = d = 0
+
+    for _ in range(total):
+        result.append(matrix[r][c])
+        visited.add((r, c))
+
+        moved = False
+        for _ in range(4):
+            dr, dc = directions[d]
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < len(matrix[nr]) and (nr, nc) not in visited:
+                r, c = nr, nc
+                moved = True
+                break
+            d = (d + 1) % 4
+
+        if not moved:
+            # Disconnected remainder (possible only with ragged rows):
+            # continue with the next unvisited cell in row-major order.
+            for _ in range(total):
+                found = False
+                for rr in range(rows):
+                    row = matrix[rr]
+                    for cc in range(len(row)):
+                        if (rr, cc) not in visited:
+                            r, c, d = rr, cc, 0
+                            found = True
+                            break
+                    if found:
+                        break
+                if not found:
+                    break
+
+    return result
+```
