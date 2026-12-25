@@ -29,10 +29,12 @@ from pathlib import Path
 
 # Machine-specific paths are never committed: the repo sits next to the installed
 # release, and BASALT_REPO_DIR / BASALT_RELEASE_DIR override for other layouts.
+# The baseline release is the ADOPTED v0.11.0 install (2026-12-25), so a harness
+# run restores v0.11.0 at the end instead of reverting to the v0.10.0 fallback.
 REPO = Path(os.environ.get("BASALT_REPO_DIR")
             or Path(__file__).resolve().parent.parent)
 INSTALLED = Path(os.environ.get("BASALT_RELEASE_DIR")
-                 or REPO.parent / "basalt-v0.10.0-ada.1-linux-x64")
+                 or REPO.parent / "basalt-v0.11.0-ada.1-linux-x64")
 AB = REPO / "ab"
 RESULTS = AB / "results"
 TASKS_DIR = AB / "tasks"

@@ -21,10 +21,12 @@ subprocess folders — never by the model under test.
 - `inventory.txt` — hardware/driver inventory at study time.
 
 ## Running
-The installed release must be a **sibling** of this repo
-(`../basalt-v0.10.0-ada.1-linux-x64`), or point the harness at it:
+The harness baselines against the installed release, a **sibling** of this repo.
+That is now the adopted **v0.11.0** install (`../basalt-v0.11.0-ada.1-linux-x64`);
+the v0.10.0 install remains beside it as a fallback. To baseline against a
+different release instead, point the harness at it:
 
-    export BASALT_RELEASE_DIR=/path/to/basalt-v0.10.0-ada.1-linux-x64
+    export BASALT_RELEASE_DIR=/path/to/basalt-vX.Y.Z-ada.N-linux-x64
 
 Heavy sweeps are run by the user, not the agent: the agent's own model calls
 route through the server under test, which both contaminates the measured log
@@ -49,7 +51,14 @@ configs in the first full run.
 | E | k8v4 | 4 | v0.11.0 | 60/60 | 203.2 |
 | F | int8 | 4 | v0.11.0 | 58/60 | 174.8 |
 
-Verdict: **keep int8 + spec 4 + the v0.10.0 release engine.** The v0.11.0
-engine helps k8v4 (+20%) but regresses int8 (−17%) — kv mode and engine
-version interact; spec 8 never pays for itself (the model drafts ~2.6 tokens
-regardless of the budget).
+The int8 "−17% v0.11.0 regression" above was a **measurement artifact**, not
+the engine: A2 warm-started from a learned expert profile while F cold-started
+from the bundled one (a harness case-mismatch had made every profile
+pre-placement decorative), plus machine drift. With both engines warm-started
+from the SAME tuned profile, back-to-back at full protocol (`ab/engine_ab.py`):
+v0.10.0 60/60 @ 206.0 tok/s, v0.11.0 59/60 @ 206.0 tok/s — **delta +0.0%**.
+v0.11.0 is strictly equal-or-better (it keeps its +20% k8v4 edge), so
+**v0.11.0 was adopted as the live engine on 2026-12-25** (int8 + spec 4 + the
+tuned profile — the config is unchanged). Spec 8 still never pays for itself
+(the model drafts ~2.6 tokens regardless of the budget). See
+`results/engine_ab.txt` and the correction section of `results/summary.md`.
