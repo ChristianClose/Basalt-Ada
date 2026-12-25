@@ -1,0 +1,86 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_TABLE = (
+    (1000, "M"),
+    (900, "CM"),
+    (500, "D"),
+    (400, "CD"),
+    (100, "C"),
+    (90, "XC"),
+    (50, "L"),
+    (40, "XL"),
+    (10, "X"),
+    (9, "IX"),
+    (5, "V"),
+    (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_TO_INT = {
+    "I": 1,
+    "V": 5,
+    "X": 10,
+    "L": 50,
+    "C": 100,
+    "D": 500,
+    "M": 1000,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    parts = []
+    for value, numeral in _ROMAN_TABLE:
+        count, n = divmod(n, value)
+        if count:
+            parts.append(numeral * count)
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral to an integer.
+
+    Input is case-insensitive (it is upper-cased first) and surrounding
+    whitespace is ignored.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0
+    for ch in reversed(text):
+        value = _ROMAN_TO_INT.get(ch)
+        if value is None:
+            raise ValueError(f"invalid Roman numeral {s!r}: bad character {ch!r}")
+        if value < prev:
+            # A smaller value before a larger one means subtraction (e.g. IV).
+            total -= value
+        else:
+            total += value
+            prev = value
+
+    if total < 1:
+        raise ValueError(f"invalid Roman numeral {s!r}")
+    return total
+```

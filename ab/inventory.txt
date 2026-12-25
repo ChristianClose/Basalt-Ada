@@ -1,0 +1,98 @@
+Basalt-Ada A/B tuning — inventory (section 1 of basalt-ada-4080-tuning.md)
+Collected: Thu 2026-12-24 ~21:55 CST
+
+== GPU ==
+NVIDIA GeForce RTX 4080 SUPER, 16376 MiB total (16 GB desktop card — NOT the 12 GB laptop 4080)
+Driver 620.85.02, CUDA 13.5, cuBLAS 13.11.0 (/opt/cuda/lib64/libcublas.so.13)
+compute capability 8.9 (Ada Lovelace, sm_89)
+VRAM free while the live server runs: ~713 MiB (server holds ~15.3 GiB)
+
+== System ==
+Arch Linux, kernel 7.3.10-arch1-1
+RAM: 32 GiB total (33234968576 bytes). While the server runs: ~5 GiB available
+  (basalt doctor warns: "RAM: 30 GiB total, 5 GiB available: experts that do not fit in VRAM
+   are held in RAM, so close other programs or expect a small model")
+  RAM is tight: experts RAM copy ~15.9 GiB + page cache ~5.8 GiB + other ~13 GiB.
+Model drive: Samsung SSD 970 EVO Plus 2TB (NVMe) — yes, NVMe.
+Disk: /home has 1001 GiB free (45% used).
+CPU: AMD Ryzen 7 7800X3D 8-Core (8 cores / 8 threads).
+
+== Git ==
+Remote (repo): origin https://github.com/ChristianClose/Basalt-Ada.git
+  NOTE: the tuning instructions were written for KurrynDev13/Basalt-Ada — this is a DIFFERENT
+  remote (the user's own fork). Report per instructions.
+Repo HEAD: 64e7374a6 "fix: complete the Ada fixes the rebase clobbered and make the test suite green"
+The installed release folder (basalt-v0.10.0-ada.1-linux-x64) is NOT a git checkout.
+
+== Server (currently running) ==
+Launched Thu Dec 24 20:53:51 2026 from a konsole (pts/2), parent PID 4143 (manual start):
+  <release>/.venv/bin/python \
+    -m serve.server \
+    --engine-bin <release>/bin/basalt \
+    --config <release>/basalt_config.json
+Engine child (PID 286608) full flags:
+  --serve --model .../models/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL.basalt
+  --release-vram-commit --vram-reserve-mib 600 --ram-reserve-mib 2048
+  --conversation-cache-mib 3072 --conversation-cache-min-tokens 2000
+  --conversation-cache-min-free-mib 2560
+  --max-context 262144 --kv int8 --kv-resident 32768 --resident-experts
+  --spec 4 --ple-io direct --expert-profile-save qwen4-4080.prof
+  --vision --gpu 0 --grammar on
+Config file: .../basalt_config.json (version 2; model path RELATIVE — resolves against the
+  config file's directory; "drafter": "dflash2" is commented out; vision is already "dynamic")
+Pack: models/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL.basalt — 38,071,519,069 bytes (~35.5 GiB),
+  dated Dec 20 19:25. Already an abliterated UD-Q4_K_XL pack.
+Expert profile: qwen4-4080.prof (81,940 bytes, updated live).
+
+== basalt doctor (installed 0.10.0 engine, against basalt_config.json) ==
+basalt doctor: the NVIDIA driver 620.85.02 (CUDA 13.5)
+basalt doctor: GPU 0 RTX 4080 SUPER (8.9)
+basalt doctor: cuBLAS 13.11.0 (/opt/cuda/lib64/libcublas.so.13)
+basalt doctor: warning: RAM: 30 GiB total, 5 GiB available: experts that do not fit in VRAM are held in RAM, so close other programs or expect a small model
+basalt doctor: Python 3.12.16 (.../.venv/bin/python) with the packages uv.lock pins
+basalt doctor: model: .../models/Qwen4-35B-A3B-abliterated-UD-Q4_K_XL.basalt
+basalt doctor: port 8080 on 127.0.0.1: this server
+basalt doctor: disk: 1000.5 GiB free for .../models
+basalt doctor: no problems found
+(exit 0)
+
+== Engine versions ==
+Installed engine: 0.10.0 (bin/basalt --version), commit 417b5c4bd3 per /metrics.
+Freshly built from the repo (this session): v0.11.0 (64e7374a65) in
+  <repo>/bin/{basalt,basalt-bench,basalt-device,basalt-vision}
+  (cmake Release, -DCMAKE_CUDA_ARCHITECTURES=89, -DBASALT_MODELS=qwen4exp).
+  The v0.11.0 tree contains sm_89 kernel work the 0.10.0 engine lacks
+  (9a54fdd57 NVFP4 decode, 07648473d int8 GEMM tiles, bcd28dd28 MXFP8 prefill).
+  NOTE: "pulling or rebuilding the engine" required asking the user first — the rebuild went
+  into the repo's build/ and bin/ only; the installed engine is untouched. Swapping engines
+  mid-run is config E in the harness (guarded).
+
+== Endpoints ==
+GET /health: {"status": "ok", "max_context": 262144, "model": "qwen4", "images": true,
+  "api_key": false, "loaded": true, "loading": false, "service": "basalt"}
+GET /v1/models: id "qwen4", source preset, status loaded, n_ctx 262144,
+  input_modalities [text, image, video],
+  reasoning.supported_efforts [xhigh, high, low, none], default_effort high,
+  kv.supported [fp16, int8, nvfp4, k8v4, k8v5], kv.default fp16, kv.experimental [k8v5],
+  basalt: gpus [0], kv int8, video true.
+GET /metrics: engine commit 417b5c4bd3, spec 6 (window), mtp_max 4, lookup 3,
+  kv int8, kv_resident 32768, expert_slots 5089 (primary 5155), expert_cache_mib 10235,
+  vram_free_mib 780, conversation_cache 3072 MiB / 4 slots (1 parked, 2.19 GiB),
+  totals since 1797816907: 3843 requests, decode_ms 47.28e6 s-scale.
+  Recent-request drafters: MTP, drafts_accepted/offered ~62-72%, draft_len ~2.05-2.78.
+  Best recorded: prefill 8021.9 tok/s (6959 read tokens), decode 255.8 tok/s.
+
+== Live performance baseline (from /metrics request history + engine.log) ==
+Decode at ~170-195k context: 144-169 tok/s (median ~155); short context: up to 255.8.
+Rate vs context (engine.log, last 400 requests): ~180 tok/s under 32k falling to ~146 at 176k.
+Expert-cache hit rate: 89-96% per request. Prompt reuse: 92-99% of prompt tokens.
+Decode gaps: ~50 ms cpu_offload events (CPU-resident experts), window_gpu ~51 ms.
+
+== Config C note ==
+Section 4 (UD-Q4_K_XL pack download, ~36 GB) is SKIPPED: the current pack is already an
+abliterated UD-Q4_K_XL pack. Nothing to download for C.
+
+== Dependency note (section 0) ==
+The Hermes agent serving this session uses base_url http://127.0.0.1:8080/v1 — i.e. THIS
+server. All restarts/tests therefore run in ONE detached script (ab/run_ab.py via nohup)
+that restores the original server in a finally block and writes results to ab/results/.

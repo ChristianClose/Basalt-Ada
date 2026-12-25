@@ -1,0 +1,73 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_TABLE = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+    (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+    (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_VALUES = {
+    "I": 1, "V": 5, "X": 10, "L": 50,
+    "C": 100, "D": 500, "M": 1000,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    parts = []
+    for value, numeral in _ROMAN_TABLE:
+        count, n = divmod(n, value)
+        if count:
+            parts.append(numeral * count)
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any letter case) back to an integer.
+
+    Uses the standard subtractive rule: a smaller value preceding a larger
+    one is subtracted (e.g. 'CM' -> 900, 'IV' -> 4).
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0  # value of the digit to the right (0 = none yet)
+    for ch in reversed(text):
+        value = _ROMAN_VALUES.get(ch)
+        if value is None:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+        if value < prev:
+            total -= value
+        else:
+            total += value
+            prev = value
+    return total
+```
+
+How it works:
+
+- `to_roman` walks the value/symbol table from largest to smallest, using `divmod` to emit repeated symbols (`MMM`) and subtractive pairs (`CM`, `XC`, `IV`, …). Since the table includes the six subtractive forms, greedy decomposition always yields canonical output.
+- `from_roman` upper-cases and strips the input, then scans right-to-left. Each symbol is added, unless it is smaller than a symbol already seen to its right, in which case it is subtracted — the standard rule that handles `MCMXCIV` → 1000 − 100 + 1000 − 10 + 100 − 10 + 5 − 1 = 1994. Invalid characters and empty strings raise `ValueError`; out-of-range input to `to_roman` raises `ValueError`.

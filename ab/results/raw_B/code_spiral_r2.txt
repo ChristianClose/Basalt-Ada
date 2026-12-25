@@ -1,0 +1,51 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """Return the elements of a 2D matrix in clockwise spiral order.
+
+    Traversal starts at the top-left cell and moves right.  Works with
+    ragged rows (rows of differing lengths) and with empty input.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    lengths = [len(row) for row in matrix]
+    total = sum(lengths)
+    if total == 0:
+        return []
+
+    visited = [[False] * n for n in lengths]
+
+    # Locate the top-left-most existing cell (leading rows may be empty).
+    start_r = -1
+    for r in range(rows):
+        if lengths[r] > 0:
+            start_r = r
+            break
+    if start_r < 0:
+        return []
+
+    dirs = ((0, 1), (1, 0), (0, -1), (-1, 0))  # right, down, left, up
+
+    r, c = start_r, 0
+    visited[r][c] = True
+    result = [matrix[r][c]]
+    d = 0
+
+    while len(result) < total:
+        moved = False
+        for _ in range(4):
+            dr, dc = dirs[d]
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < rows and 0 <= nc < lengths[nr] and not visited[nr][nc]:
+                r, c = nr, nc
+                visited[r][c] = True
+                result.append(matrix[r][c])
+                moved = True
+                break
+            d = (d + 1) % 4  # blocked: turn clockwise
+        if not moved:
+            break  # no reachable cells remain
+
+    return result
+```

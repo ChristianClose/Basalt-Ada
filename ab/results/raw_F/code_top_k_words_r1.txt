@@ -1,0 +1,40 @@
+```python
+def top_k_words(text: str, k: int) -> list:
+    """
+    Return the k most frequent words of `text` as a list of (word, count)
+    tuples, most frequent first. Ties are broken by first appearance.
+    """
+    if k <= 0:
+        return []
+
+    counts = {}
+
+    for token in text.split():
+        start = 0
+        end = len(token)
+        # strip leading characters that are not letters or digits
+        while start < end and not (token[start].isalpha() or token[start].isdigit()):
+            start += 1
+        # strip trailing characters that are not letters or digits
+        while end > start and not (token[end - 1].isalpha() or token[end - 1].isdigit()):
+            end -= 1
+
+        word = token[start:end].lower()
+        if not word:
+            continue
+
+        if word in counts:
+            counts[word] += 1
+        else:
+            counts[word] = 1  # new key -> recorded at its first appearance
+
+    # dict preserves insertion order == first appearance order
+    first_seen = {word: i for i, word in enumerate(counts)}
+
+    ranked = sorted(
+        counts.items(),
+        key=lambda item: (-item[1], first_seen[item[0]])
+    )
+
+    return ranked[:k]
+```

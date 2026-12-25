@@ -1,0 +1,86 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+# Greedy table: largest value first, including the six subtractive pairs.
+_ROMAN_TABLE = (
+    (1000, "M"),
+    (900, "CM"),
+    (500, "D"),
+    (400, "CD"),
+    (100, "C"),
+    (90, "XC"),
+    (50, "L"),
+    (40, "XL"),
+    (10, "X"),
+    (9, "IX"),
+    (5, "V"),
+    (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_TO_INT = {
+    "M": 1000, "CM": 900, "D": 500, "CD": 400,
+    "C": 100, "XC": 90, "L": 50, "XL": 40,
+    "X": 10, "IX": 9, "V": 5, "IV": 4, "I": 1,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    out = []
+    for value, numeral in _ROMAN_TABLE:
+        while n >= value:
+            out.append(numeral)
+            n -= value
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (upper- or lower-case) to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0  # value of the symbol seen so far (scanning right to left)
+    for ch in reversed(text):
+        value = _ROMAN_TO_INT.get(ch)
+        if value is None:
+            raise ValueError(f"invalid Roman numeral character: {ch!r}")
+        # A smaller value before a larger one means subtraction (e.g. IV, CM).
+        total += value if value >= prev else -value
+        prev = max(prev, value)
+
+    return total
+
+
+if __name__ == "__main__":
+    for i in (1, 4, 9, 40, 58, 399, 1994, 3999):
+        assert to_roman(i) == from_roman(to_roman(i)) == from_roman(to_roman(i).lower())
+    print(to_roman(1994), from_roman("mcmxciv"))
+```
+
+**How it works**
+
+- `to_roman` walks the value table from largest to smallest, greedily appending each symbol while it fits. Because the table includes the subtractive pairs (`CM`, `CD`, `XC`, `XL`, `IX`, `IV`), the greedy result is always the canonical form.
+- `from_roman` upper-cases the input, then scans right-to-left. Each symbol is added, unless it is smaller than a larger symbol already seen — in that case it is subtracted, which correctly handles `IV`, `IX`, `XL`, `XC`, `CD`, and `CM`. Invalid characters raise `ValueError`.

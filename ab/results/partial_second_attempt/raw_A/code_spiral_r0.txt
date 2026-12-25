@@ -1,0 +1,48 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left corner and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    ragged (jagged) rows: only cells that actually exist are visited.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+
+    def valid(r: int, c: int) -> bool:
+        return 0 <= r < rows and 0 <= c < len(matrix[r])
+
+    # Clockwise directions: right, down, left, up
+    directions = ((0, 1), (1, 0), (0, -1), (-1, 0))
+
+    result = []
+    visited = set()
+    r, c = 0, 0
+    d = 0
+
+    while True:
+        # Record the current cell if it exists and hasn't been used yet
+        if valid(r, c) and (r, c) not in visited:
+            visited.add((r, c))
+            result.append(matrix[r][c])
+
+        # Try to step forward; if blocked, turn clockwise and try again.
+        moved = False
+        for _ in range(4):
+            dr, dc = directions[d]
+            nr, nc = r + dr, c + dc
+            if valid(nr, nc) and (nr, nc) not in visited:
+                r, c = nr, nc
+                moved = True
+                break
+            d = (d + 1) % 4
+
+        # No direction leads anywhere new -> spiral complete
+        if not moved:
+            break
+
+    return result
+```

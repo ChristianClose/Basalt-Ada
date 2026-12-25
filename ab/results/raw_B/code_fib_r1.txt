@@ -1,0 +1,17 @@
+```python
+def fib(n: int) -> int:
+    """Return the n-th Fibonacci number, with fib(0) = 0 and fib(1) = 1.
+
+    Uses an iterative bottom-up computation: O(n) additions, O(1) memory.
+    fib(90) = 2880067194370816120 is computed essentially instantly.
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if n < 0:
+        raise ValueError(f"n must be non-negative, got {n}")
+
+    a, b = 0, 1  # a = fib(0), b = fib(1)
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+```

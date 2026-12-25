@@ -1,0 +1,9 @@
+
+
+[tool_calls]
+[
+ {
+  "name": "search_web",
+  "arguments": "{\"query\":\"cuda 13 installation guide\",\"max_results\":3}"
+ }
+]

@@ -1,0 +1,30 @@
+```python
+def top_k_words(text: str, k: int) -> list:
+    """Return the k most frequent words of `text` as (word, count) tuples.
+
+    Words are lowercased; each whitespace-separated token is stripped of
+    leading/trailing characters that are not letters or digits (internal
+    apostrophes and hyphens are preserved). Ties are broken by first
+    appearance in the text.
+    """
+    if k <= 0:
+        return []
+
+    counts = {}
+    for token in text.split():
+        start, end = 0, len(token)
+        while start < end and not token[start].isalnum():
+            start += 1
+        while end > start and not token[end - 1].isalnum():
+            end -= 1
+        if start >= end:
+            continue
+        word = token[start:end].lower()
+        counts[word] = counts.get(word, 0) + 1
+
+    # Insertion order of the dict == first appearance order of each word.
+    first_seen = {word: i for i, word in enumerate(counts)}
+
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], first_seen[item[0]]))
+    return [(word, count) for word, count in ranked[:k]]
+```

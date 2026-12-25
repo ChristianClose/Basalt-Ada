@@ -1,0 +1,93 @@
+{
+ "name": "A",
+ "config": "<repo>/ab/config_a.json",
+ "engine": "old",
+ "started": 1798171766.8560586,
+ "runs": [
+  {
+   "task": "code_top_k_words",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 809,
+   "tok_s": 756.7378162178943,
+   "ttft_s": 3.0380589962005615,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 969,
+   "tok_s": 1054.3129749625737,
+   "ttft_s": 3.9852421283721924,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1087,
+   "tok_s": 1088.2085140367467,
+   "ttft_s": 10.01487398147583,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 294,
+   "tok_s": 244.7711297093554,
+   "ttft_s": 4.693017244338989,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 255,
+   "tok_s": 226.21118493227607,
+   "ttft_s": 8.11668610572815,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 353,
+   "tok_s": 340.56288555408116,
+   "ttft_s": 21.712705612182617,
+   "error": null
+  }
+ ],
+ "server_restarts": 0,
+ "startup_error": null,
+ "passes": 6,
+ "total_runs": 6,
+ "median_tok_s": 548.7,
+ "mean_tok_s": 618.5,
+ "median_ttft_s": 6.4,
+ "median_out_len": 581.0,
+ "error_runs": 0,
+ "per_task": {
+  "code_top_k_words": 3,
+  "code_merge_intervals": 3
+ },
+ "per_task_detail": {
+  "code_top_k_words": [
+   true,
+   true,
+   true
+  ],
+  "code_merge_intervals": [
+   true,
+   true,
+   true
+  ]
+ }
+}

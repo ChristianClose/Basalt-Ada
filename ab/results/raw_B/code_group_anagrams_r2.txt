@@ -1,0 +1,27 @@
+```python
+def group_anagrams(words: list) -> list:
+    """
+    Group words that are anagrams of each other (case-insensitive comparison).
+
+    Each group is a list of the ORIGINAL strings, sorted alphabetically
+    case-insensitively. Groups are ordered by their first element's lowercase
+    value.
+
+    >>> group_anagrams(['eat', 'tea', 'tan', 'nat', 'car'])
+    [['eat', 'tea'], ['nat', 'tan'], ['car']]
+    >>> group_anagrams(['Eat', 'eat'])
+    [['Eat', 'eat']]
+    >>> group_anagrams([])
+    []
+    """
+    groups = {}
+
+    for word in words:
+        key = ''.join(sorted(word.lower()))
+        groups.setdefault(key, []).append(word)
+
+    result = [sorted(group, key=lambda w: w.lower()) for group in groups.values()]
+    result.sort(key=lambda group: group[0].lower())
+
+    return result
+```

@@ -1,0 +1,31 @@
+```python
+import re
+
+_LEADING_NON_ALNUM = re.compile(r'^[^0-9A-Za-z]+')
+_TRAILING_NON_ALNUM = re.compile(r'[^0-9A-Za-z]+$')
+
+
+def top_k_words(text: str, k: int) -> list:
+    """Return the k most frequent words of `text` as (word, count) tuples.
+
+    Words are lowercased; each whitespace-separated token has its leading and
+    trailing non-alphanumeric characters stripped (internal apostrophes and
+    hyphens are preserved). Ties are broken by first appearance in the text.
+    """
+    if k <= 0:
+        return []
+
+    counts = {}
+    for token in text.split():
+        word = _LEADING_NON_ALNUM.sub('', token)
+        word = _TRAILING_NON_ALNUM.sub('', word)
+        if not word:
+            continue
+        word = word.lower()
+        counts[word] = counts.get(word, 0) + 1
+
+    # dict preserves first-appearance order; sorted() is stable, so equal
+    # counts keep their original (first-seen) ordering.
+    ranked = sorted(counts.items(), key=lambda item: -item[1])
+    return ranked[:k]
+```

@@ -1,0 +1,20 @@
+```python
+def is_balanced(s: str) -> bool:
+    """Return True if every bracket in `s` is properly closed and nested.
+
+    Only '(', ')', '[', ']', '{', '}' are considered; all other characters
+    are ignored. An empty string (or a string with no brackets) is balanced.
+    """
+    pairs = {')': '(', ']': '[', '}': '{'}
+    openers = set(pairs.values())
+    stack = []
+
+    for ch in s:
+        if ch in openers:
+            stack.append(ch)
+        elif ch in pairs:
+            if not stack or stack.pop() != pairs[ch]:
+                return False
+
+    return not stack
+```

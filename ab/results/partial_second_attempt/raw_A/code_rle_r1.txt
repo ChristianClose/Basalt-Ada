@@ -1,0 +1,73 @@
+```python
+def rle_encode(s: str) -> str:
+    """Run-length encode a string of lowercase letters.
+
+    Each maximal run of identical letters becomes the letter followed by the
+    run length, but the length is omitted when it is 1.
+
+        'aaabb' -> 'a3b2'
+        'abc'   -> 'abc'
+        'aab'   -> 'a2b'
+    """
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i])
+        if run > 1:
+            out.append(str(run))
+        i = j
+    return ''.join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Inverse of rle_encode.
+
+    A letter followed by digits is repeated that many times; a letter not
+    followed by digits is emitted once.
+
+        'a3b2'  -> 'aaabb'
+        'abc'   -> 'abc'
+        'a2b'   -> 'aab'
+    """
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isdigit():
+            # Digits with no preceding letter: nothing to repeat, just skip.
+            j = i
+            while j < n and s[j].isdigit():
+                j += 1
+            if out:
+                out[-1] = out[-1] * int(s[i:j])
+            i = j
+            continue
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        if j > i:
+            out.append(ch * int(s[i:j]))
+        else:
+            out.append(ch)
+        i = j
+    return ''.join(out)
+
+
+if __name__ == "__main__":
+    assert rle_encode('aaabb') == 'a3b2'
+    assert rle_encode('abc') == 'abc'
+    assert rle_encode('aab') == 'a2b'
+    assert rle_encode('') == ''
+    assert rle_decode('a3b2') == 'aaabb'
+    assert rle_decode('abc') == 'abc'
+    assert rle_decode('a2b') == 'aab'
+    assert rle_decode('') == ''
+    for t in ['', 'a', 'aa', 'abc', 'aaabb', 'zzzzzzzzzzzzzzzzz', 'aabbccddeeff']:
+        assert rle_decode(rle_encode(t)) == t
+    print('all good')
+```

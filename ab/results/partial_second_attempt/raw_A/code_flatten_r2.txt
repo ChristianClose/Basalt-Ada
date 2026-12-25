@@ -1,0 +1,16 @@
+```python
+def flatten(xs: list) -> list:
+    """Return a flat list of all non-list elements of arbitrarily nested lists,
+    preserving their original order."""
+    result = []
+    stack = [iter(xs)]
+    while stack:
+        for item in stack[-1]:
+            if isinstance(item, list):
+                stack.append(iter(item))
+                break
+            result.append(item)
+        else:
+            stack.pop()
+    return result
+```

@@ -1,0 +1,13 @@
+I'll search for that now.
+
+[tool_calls]
+[
+ {
+  "name": "search_web",
+  "arguments": "{\"query\":\"best Rust GUI libraries\",\"max_results\":10}"
+ },
+ {
+  "name": "search_web",
+  "arguments": "{\"query\":\"Rust GUI framework comparison 2025\",\"max_results\":10}"
+ }
+]

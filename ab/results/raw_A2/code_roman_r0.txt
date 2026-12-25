@@ -1,0 +1,89 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_VALUES = {
+    "I": 1,
+    "V": 5,
+    "X": 10,
+    "L": 50,
+    "C": 100,
+    "D": 500,
+    "M": 1000,
+}
+
+_ROMAN_TABLE = (
+    (1000, "M"),
+    (900, "CM"),
+    (500, "D"),
+    (400, "CD"),
+    (100, "C"),
+    (90, "XC"),
+    (50, "L"),
+    (40, "XL"),
+    (10, "X"),
+    (9, "IX"),
+    (5, "V"),
+    (4, "IV"),
+    (1, "I"),
+)
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    parts = []
+    for value, numeral in _ROMAN_TABLE:
+        count, n = divmod(n, value)
+        if count:
+            parts.append(numeral * count)
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any case) to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mmmcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    for ch in text:
+        if ch not in _ROMAN_VALUES:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+
+    total = 0
+    prev = 0
+    for ch in reversed(text):
+        value = _ROMAN_VALUES[ch]
+        if value < prev:
+            total -= value      # subtractive pair, e.g. the 'C' in 'CM'
+        else:
+            total += value
+            prev = value
+
+    if not 1 <= total <= 3999:
+        raise ValueError(f"Roman numeral {s!r} is out of range 1..3999")
+    return total
+```
+
+Notes:
+- `to_roman` uses greedy subtraction against the standard table (including the six subtractive forms `CM, CD, XC, XL, IX, IV`), so it always produces canonical output.
+- `from_roman` upper-cases and strips the input, rejects unknown characters, then scans right-to-left, subtracting any symbol smaller than one already seen — the classic algorithm that handles both additive and subtractive notation.
+- Both functions raise `ValueError` for out-of-range/invalid input and `TypeError` for wrong types.

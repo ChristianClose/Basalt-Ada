@@ -1,0 +1,9 @@
+
+
+[tool_calls]
+[
+ {
+  "name": "send_email",
+  "arguments": "{\"to\":\"alice@example.com\",\"subject\":\"Standup\",\"body\":\"Ready at 10\"}"
+ }
+]

@@ -1,0 +1,58 @@
+```python
+def rle_encode(s: str) -> str:
+    """Run-length encode a string of lowercase letters.
+
+    Each maximal run of identical letters becomes the letter followed by the
+    run length, but the length is omitted when it is 1.
+
+    >>> rle_encode('aaabb')
+    'a3b2'
+    >>> rle_encode('abc')
+    'abc'
+    >>> rle_encode('')
+    ''
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i])
+        if run > 1:
+            out.append(str(run))
+        i = j
+    return ''.join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Decode a string produced by rle_encode.
+
+    A letter followed by digits is repeated that many times; a letter not
+    followed by digits is repeated once.
+
+    >>> rle_decode('a3b2')
+    'aaabb'
+    >>> rle_decode('abc')
+    'abc'
+    >>> rle_decode('')
+    ''
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        count = int(s[i:j]) if j > i else 1
+        out.append(ch * count)
+        i = j
+    return ''.join(out)
+```
+
+Both functions run in O(len(s)) time and handle empty strings, single-character runs, and multi-digit run lengths (e.g. `'a12'` → 12 `a`s), so `rle_decode(rle_encode(x)) == x` for every lowercase-letter string `x`.

@@ -1,0 +1,373 @@
+{
+  "sampling": {
+    "temperature": 0,
+    "reasoning_effort": "high"
+  },
+  "runs_per_task": 3,
+  "tasks": [
+    {
+      "id": "code_top_k_words",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef top_k_words(text: str, k: int) -> list:\n\nIt returns the k most frequent words of `text` as a list of (word, count) tuples, most frequent first.\nRules:\n- Words are lowercased. From each whitespace-separated token, strip any leading/trailing characters that are not letters or digits (keep letters, digits, and internal apostrophes/hyphens). Discard tokens that become empty.\n- Ties in count are broken by first appearance in the text (the word seen first comes first).\n- k <= 0 returns []. k larger than the number of distinct words returns all of them.\nReturn only the function in a single ```python code block. Do not print anything."
+    },
+    {
+      "id": "code_merge_intervals",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef merge_intervals(intervals: list) -> list:\n\n`intervals` is a list of [start, end] integer pairs, possibly unsorted and possibly overlapping.\nReturn the merged list of [start, end] pairs, sorted by start. Intervals that overlap OR TOUCH\n(one interval's end equals another's start) are merged into one. Example: [[1,3],[2,4]] -> [[1,4]],\n[[1,2],[2,3]] -> [[1,3]], [[3,4],[1,2]] -> [[1,2],[3,4]]. An empty input returns [].\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_roman",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write two Python functions with these exact signatures:\n\ndef to_roman(n: int) -> str:\ndef from_roman(s: str) -> int:\n\n`to_roman` converts 1..3999 to a Roman numeral (standard form, e.g. 1994 -> 'MCMXCIV', 3999 -> 'MMMCMXCIX').\n`from_roman` converts a Roman numeral back to an int; it must accept lowercase input (upper-case it first).\nReturn both functions in a single ```python code block."
+    },
+    {
+      "id": "code_fib",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef fib(n: int) -> int:\n\nIt returns the n-th Fibonacci number with fib(0) = 0 and fib(1) = 1. It must be efficient\n(memoization or iteration), because fib(90) must return 2880067194370816120 in well under one second.\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_is_balanced",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef is_balanced(s: str) -> bool:\n\nIt returns True when every bracket in `s` \u2014 the kinds () [] {} \u2014 is properly closed and nested,\nand False otherwise. An empty string is balanced. Characters other than brackets are ignored.\nExamples: '([])' True, '([)]' False, '{[{}]}' True, '(' False.\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_flatten",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef flatten(xs: list) -> list:\n\nIt takes an arbitrarily nested list (lists may contain lists to any depth, plus non-list values)\nand returns one flat list with the elements in their original order.\nExamples: flatten([1,[2,3]]) -> [1,2,3]; flatten([[[]],[1]]) -> [1]; flatten([]) -> [].\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_insert_index",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef insert_index(xs: list, x) -> int:\n\n`xs` is a sorted list (ascending). Return the index at which `x` should be inserted so the list\nstays sorted, choosing the LEFTMOST such position (bisect_left semantics): for duplicates it returns\nthe index of the first equal element. Examples: insert_index([1,3,5,7],4) -> 2;\ninsert_index([2,2,2],2) -> 0; insert_index([],3) -> 0; insert_index([1,2,3],9) -> 3.\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_rle",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write two Python functions with these exact signatures:\n\ndef rle_encode(s: str) -> str:\ndef rle_decode(s: str) -> str:\n\nInputs consist of lowercase letters a-z only. rle_encode replaces each run of identical letters with\nthe letter followed by its run length, but writes the length only when it is greater than 1:\n'aaabb' -> 'a3b2', 'abc' -> 'abc', 'aab' -> 'a2b'. rle_decode is the exact inverse:\na run of digits means repeat the preceding letter that many times; a letter not followed by digits\nmeans once. decode(encode(x)) == x for every lowercase-letter x.\nReturn both functions in a single ```python code block."
+    },
+    {
+      "id": "code_group_anagrams",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef group_anagrams(words: list) -> list:\n\nIt groups words that are anagrams of each other, comparing case-insensitively. Each group is a list\ncontaining the ORIGINAL strings, sorted alphabetically case-insensitively. The groups themselves are\nordered by their first element's lowercase value. Example:\ngroup_anagrams(['eat','tea','tan','nat','car']) -> [['eat','tea'],['nat','tan'],['car']]\ngroup_anagrams(['Eat','eat']) -> [['Eat','eat']]   (original casing preserved inside groups)\ngroup_anagrams([]) -> []\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "code_spiral",
+      "type": "code",
+      "max_tokens": 4000,
+      "prompt": "Write a Python function with this exact signature:\n\ndef spiral_order(matrix: list) -> list:\n\nIt returns the elements of a 2D matrix in clockwise spiral order, starting at the top-left and moving\nright. Example: [[1,2,3],[4,5,6],[7,8,9]] -> [1,2,3,6,9,8,7,4,5]. A single row [[1,2,3]] -> [1,2,3];\na single column [[1],[2],[3]] -> [1,2,3]. An empty matrix [] or a matrix of empty rows -> [].\nRows may have different lengths in principle; just traverse what is there.\nReturn only the function in a single ```python code block."
+    },
+    {
+      "id": "tool_weather_tokyo",
+      "type": "tool",
+      "max_tokens": 700,
+      "prompt": "What is the weather like in Tokyo right now? I want it in Celsius.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string",
+                  "description": "The city name"
+                },
+                "unit": {
+                  "type": "string",
+                  "enum": [
+                    "c",
+                    "f"
+                  ],
+                  "description": "Temperature unit: c for Celsius, f for Fahrenheit"
+                }
+              },
+              "required": [
+                "city",
+                "unit"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "name": "get_weather",
+        "args": {
+          "city": {
+            "norm_eq": "tokyo"
+          },
+          "unit": {
+            "eq": "c"
+          }
+        }
+      }
+    },
+    {
+      "id": "tool_search_rust_gui",
+      "type": "tool",
+      "max_tokens": 700,
+      "prompt": "Search the web for the best Rust GUI libraries. Give me the top 5 results.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_web",
+            "description": "Search the web for a query.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "The search query"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "How many results to return"
+                }
+              },
+              "required": [
+                "query",
+                "max_results"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "name": "search_web",
+        "args": {
+          "query": {
+            "contains_all": [
+              "rust"
+            ]
+          },
+          "max_results": {
+            "eq": 5
+          }
+        }
+      }
+    },
+    {
+      "id": "tool_email_alice",
+      "type": "tool",
+      "max_tokens": 700,
+      "prompt": "Send an email to alice@example.com with the subject 'Standup' and the body 'Ready at 10'.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "send_email",
+            "description": "Send an email message.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "to": {
+                  "type": "string",
+                  "description": "Recipient email address"
+                },
+                "subject": {
+                  "type": "string",
+                  "description": "Email subject line"
+                },
+                "body": {
+                  "type": "string",
+                  "description": "Email body text"
+                }
+              },
+              "required": [
+                "to",
+                "subject",
+                "body"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "name": "send_email",
+        "args": {
+          "to": {
+            "eq": "alice@example.com"
+          },
+          "subject": {
+            "eq": "Standup"
+          },
+          "body": {
+            "contains": "Ready at 10"
+          }
+        }
+      }
+    },
+    {
+      "id": "tool_search_cuda",
+      "type": "tool",
+      "max_tokens": 700,
+      "prompt": "Look up 'cuda 13 installation guide' on the web \u2014 three results please.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_web",
+            "description": "Search the web for a query.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "The search query"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "How many results to return"
+                }
+              },
+              "required": [
+                "query",
+                "max_results"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "name": "search_web",
+        "args": {
+          "query": {
+            "contains_all": [
+              "cuda"
+            ]
+          },
+          "max_results": {
+            "eq": 3
+          }
+        }
+      }
+    },
+    {
+      "id": "tool_email_bob",
+      "type": "tool",
+      "max_tokens": 700,
+      "prompt": "Email bob@test.org for me: subject 'Hello', body 'Hi there, are you free today?'.",
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "send_email",
+            "description": "Send an email message.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "to": {
+                  "type": "string",
+                  "description": "Recipient email address"
+                },
+                "subject": {
+                  "type": "string",
+                  "description": "Email subject line"
+                },
+                "body": {
+                  "type": "string",
+                  "description": "Email body text"
+                }
+              },
+              "required": [
+                "to",
+                "subject",
+                "body"
+              ]
+            }
+          }
+        }
+      ],
+      "expect": {
+        "name": "send_email",
+        "args": {
+          "to": {
+            "eq": "bob@test.org"
+          },
+          "subject": {
+            "eq": "Hello"
+          },
+          "body": {
+            "contains": "free"
+          }
+        }
+      }
+    },
+    {
+      "id": "longctx_codeword",
+      "type": "longctx",
+      "max_tokens": 600,
+      "fact": "The secret codeword for the Zurich audit is ZEBRAFISH-7741.",
+      "fact_position": 0.62,
+      "question": "According to the records above, what is the secret codeword for the Zurich audit? Answer with the codeword only, nothing else.",
+      "accepted": [
+        "zebrafish-7741",
+        "zebrafish 7741"
+      ]
+    },
+    {
+      "id": "longctx_coefficient",
+      "type": "longctx",
+      "max_tokens": 600,
+      "fact": "The calibration coefficient for sensor array 12 is 0.8473.",
+      "fact_position": 0.35,
+      "question": "According to the records above, what is the calibration coefficient for sensor array 12? Answer with the number only, nothing else.",
+      "accepted": [
+        "0.8473"
+      ]
+    },
+    {
+      "id": "longctx_date",
+      "type": "longctx",
+      "max_tokens": 600,
+      "fact": "The Geneva facility was certified on 14 March 2026.",
+      "fact_position": 0.78,
+      "question": "According to the records above, on what date was the Geneva facility certified? Answer with the date only, nothing else.",
+      "accepted": [
+        "14 march 2026",
+        "march 14, 2026",
+        "march 14 2026",
+        "2026-03-14",
+        "14/03/2026",
+        "03/14/2026"
+      ]
+    },
+    {
+      "id": "longctx_reviewer",
+      "type": "longctx",
+      "max_tokens": 600,
+      "fact": "The lead reviewer for the Osaka branch is Dr. Amara Okafor.",
+      "fact_position": 0.5,
+      "question": "According to the records above, who is the lead reviewer for the Osaka branch? Answer with the name only, nothing else.",
+      "accepted": [
+        "amara okafor",
+        "dr. amara okafor",
+        "dr amara okafor",
+        "dr. amara okafor."
+      ]
+    },
+    {
+      "id": "longctx_color",
+      "type": "longctx",
+      "max_tokens": 600,
+      "fact": "The archival color tag for project HELIOS is #4F7CFF.",
+      "fact_position": 0.88,
+      "question": "According to the records above, what is the archival color tag for project HELIOS? Answer with the color code only, nothing else.",
+      "accepted": [
+        "#4f7cff",
+        "4f7cff"
+      ]
+    }
+  ]
+}

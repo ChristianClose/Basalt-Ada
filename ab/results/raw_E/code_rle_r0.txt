@@ -1,0 +1,40 @@
+```python
+def rle_encode(s: str) -> str:
+    """Compress runs of identical lowercase letters.
+
+    Each run becomes the letter followed by its length, but the length is
+    omitted when it is 1.  'aaabb' -> 'a3b2', 'abc' -> 'abc'.
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i] if run == 1 else s[i] + str(run))
+        i = j
+    return "".join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Inverse of rle_encode.
+
+    A letter followed by digits is repeated that many times; a letter not
+    followed by digits appears once.  'a3b2' -> 'aaabb', 'abc' -> 'abc'.
+    """
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        count = int(s[i:j]) if j > i else 1
+        out.append(ch * count)
+        i = j
+    return "".join(out)
+```

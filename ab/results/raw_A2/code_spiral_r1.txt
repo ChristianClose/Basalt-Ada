@@ -1,0 +1,67 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left corner and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    (ragged) rows of differing lengths: only cells that actually exist
+    are visited.
+
+    >>> spiral_order([[1, 2, 3], [4, 5, 6], [7, 8, 9]])
+    [1, 2, 3, 6, 9, 8, 7, 4, 5]
+    >>> spiral_order([[1, 2, 3]])
+    [1, 2, 3]
+    >>> spiral_order([[1], [2], [3]])
+    [1, 2, 3]
+    >>> spiral_order([])
+    []
+    >>> spiral_order([[], []])
+    []
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    lengths = [len(row) for row in matrix]
+    total = sum(lengths)
+    if total == 0:
+        return []
+
+    result = []
+    top, bottom = 0, rows - 1
+    left, right = 0, max(lengths) - 1
+
+    while top <= bottom and left <= right:
+        # Traverse the top row (left -> right)
+        for c in range(left, right + 1):
+            if c < lengths[top]:
+                result.append(matrix[top][c])
+        top += 1
+        if top > bottom:
+            break
+
+        # Traverse the right column (top -> bottom)
+        for r in range(top, bottom + 1):
+            if right < lengths[r]:
+                result.append(matrix[r][right])
+        right -= 1
+        if right < left:
+            break
+
+        # Traverse the bottom row (right -> left)
+        for c in range(right, left - 1, -1):
+            if c < lengths[bottom]:
+                result.append(matrix[bottom][c])
+        bottom -= 1
+        if bottom < top:
+            break
+
+        # Traverse the left column (bottom -> top)
+        for r in range(bottom, top - 1, -1):
+            if left < lengths[r]:
+                result.append(matrix[r][left])
+        left += 1
+
+    return result
+```

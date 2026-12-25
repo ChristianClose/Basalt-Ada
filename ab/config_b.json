@@ -1,0 +1,30 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "Qwen4-35B-A3B-abliterated-UD-Q4_K_XL.basalt",
+      "alias": "qwen4",
+      "gpu": "0",
+      "max-context": 262144,
+      "kv": "int8",
+      "kv-resident": 32768,
+      "resident-experts": true,
+      "vision": "dynamic",
+      "spec": 8,
+      "ple-io": "direct",
+      "expert-profile-save": "prof_b.prof"
+    }
+  ],
+  "engine": {
+    "release-vram-commit": true,
+    "vram-reserve-mib": 600,
+    "ram-reserve-mib": 2048,
+    "conversation-cache-mib": 3072,
+    "conversation-cache-min-tokens": 2000,
+    "conversation-cache-min-free-mib": 2560
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

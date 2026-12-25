@@ -1,0 +1,73 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_TABLE = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+    (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+    (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_TO_INT = {
+    "I": 1, "V": 5, "X": 10, "L": 50,
+    "C": 100, "D": 500, "M": 1000,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    out = []
+    for value, numeral in _ROMAN_TABLE:
+        while n >= value:
+            out.append(numeral)
+            n -= value
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any case) back to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0  # value of the last symbol seen (scanning right to left)
+    for ch in reversed(text):
+        value = _ROMAN_TO_INT.get(ch)
+        if value is None:
+            raise ValueError(f"invalid Roman numeral character: {ch!r}")
+        if value < prev:
+            total -= value      # subtractive pair, e.g. IV, CM
+        else:
+            total += value
+            prev = value
+
+    if total < 1 or total > 3999:
+        raise ValueError(f"Roman numeral out of range 1..3999: {s!r}")
+    return total
+```
+
+How it works:
+
+- `to_roman` greedily peels off the largest values first, including the six subtractive forms (`CM`, `CD`, `XC`, `XL`, `IX`, `IV`), which guarantees the canonical representation.
+- `from_roman` upper-cases the input, then scans right-to-left: a symbol smaller than one already accounted for is subtracted, otherwise added. This handles both additive (`VI` → 6) and subtractive (`CM` → 900) cases, and rejects unknown characters.

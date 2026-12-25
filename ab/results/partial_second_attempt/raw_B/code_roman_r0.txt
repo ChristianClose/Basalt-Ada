@@ -1,0 +1,72 @@
+```python
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be between 1 and 3999, got {n}")
+
+    table = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+        (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+        (1, "I"),
+    )
+
+    out = []
+    for value, numeral in table:
+        count, n = divmod(n, value)
+        if count:
+            out.append(numeral * count)
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (upper- or lower-case) to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    t = s.strip().upper()
+    if not t:
+        raise ValueError("empty string is not a valid Roman numeral")
+
+    subtractive = (("CM", 900), ("CD", 400), ("XC", 90),
+                   ("XL", 40), ("IX", 9), ("IV", 4))
+    single = (("M", 1000), ("D", 500), ("C", 100),
+              ("L", 50), ("X", 10), ("V", 5), ("I", 1))
+
+    total = 0
+    i = 0
+    while i < len(t):
+        for sym, val in subtractive:
+            if t.startswith(sym, i):
+                total += val
+                i += 2
+                break
+        else:
+            for sym, val in single:
+                if t[i] == sym:
+                    total += val
+                    i += 1
+                    break
+            else:
+                raise ValueError(f"invalid Roman numeral: {s!r}")
+
+    # Round-trip check rejects malformed forms such as "IIII" or "VX".
+    if to_roman(total) != t:
+        raise ValueError(f"invalid Roman numeral: {s!r}")
+
+    return total
+```

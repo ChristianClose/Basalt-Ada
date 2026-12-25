@@ -1,0 +1,70 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_TABLE = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+    (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+    (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_VALUES = {
+    "I": 1, "V": 5, "X": 10, "L": 50,
+    "C": 100, "D": 500, "M": 1000,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError("n must be in the range 1..3999")
+
+    parts = []
+    for value, numeral in _ROMAN_TABLE:
+        while n >= value:
+            parts.append(numeral)
+            n -= value
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral to an integer (case-insensitive).
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0
+    for ch in reversed(text):
+        value = _ROMAN_VALUES.get(ch)
+        if value is None:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+        if value < prev:          # subtractive pair, e.g. the 'C' in 'CM'
+            total -= value
+        else:
+            total += value
+            prev = value
+    return total
+```
+
+How it works:
+
+- `to_roman` walks a table of values from largest to smallest (including the six subtractive forms `CM, CD, XC, XL, IX, IV`) and greedily appends each symbol while it fits — this always yields the canonical numeral.
+- `from_roman` upper-cases and strips the input, then scans right-to-left: a symbol smaller than one already seen is subtracted (handling `IV`, `CM`, etc.), otherwise it is added.

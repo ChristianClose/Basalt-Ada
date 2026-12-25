@@ -1,0 +1,11 @@
+```python
+def flatten(xs: list) -> list:
+    """Return a flat list containing all non-list elements of `xs` in order."""
+    result = []
+    for item in xs:
+        if isinstance(item, list):
+            result.extend(flatten(item))
+        else:
+            result.append(item)
+    return result
+```

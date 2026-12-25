@@ -1,0 +1,39 @@
+```python
+def rle_encode(s: str) -> str:
+    """Compress runs of identical letters: 'aaabb' -> 'a3b2', 'abc' -> 'abc'."""
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i])
+        if run > 1:
+            out.append(str(run))
+        i = j
+    return ''.join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Expand 'a3b2' -> 'aaabb'; a letter with no digits counts once."""
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        if j > i:
+            count = int(s[i:j])
+            i = j
+        else:
+            count = 1
+        out.append(ch * count)
+    return ''.join(out)
+```
+
+Both handle the empty string (`'' -> ''`) and are exact inverses: every encoded run is either a bare letter (length 1) or a letter plus a multi-digit count, so decoding reproduces the original input character for character.

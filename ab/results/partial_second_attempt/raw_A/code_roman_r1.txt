@@ -1,0 +1,68 @@
+```python
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n!r}")
+
+    # Greedy table: each value paired with its symbol, subtractive forms first.
+    numerals = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+        (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+        (1, "I"),
+    )
+
+    parts = []
+    for value, symbol in numerals:
+        count, n = divmod(n, value)
+        if count:
+            parts.append(symbol * count)
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral back to an integer (case-insensitive).
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    values = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+
+    total = 0
+    largest_seen = 0
+    for ch in reversed(text):
+        if ch not in values:
+            raise ValueError(f"invalid Roman numeral {s!r}: unexpected {ch!r}")
+        value = values[ch]
+        if value < largest_seen:
+            total -= value          # subtractive pair, e.g. the 'C' in 'CM'
+        else:
+            total += value
+            largest_seen = value
+    return total
+
+
+if __name__ == "__main__":
+    assert to_roman(1) == "I" and to_roman(4) == "IV" and to_roman(1994) == "MCMXCIV"
+    assert to_roman(3999) == "MMMCMXCIX"
+    assert all(from_roman(to_roman(n)) == n for n in range(1, 4000))
+    assert from_roman("mcmxciv") == 1994
+    print("ok")
+```

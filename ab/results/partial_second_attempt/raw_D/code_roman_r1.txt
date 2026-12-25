@@ -1,0 +1,64 @@
+```python
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    table = (
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+        (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+        (1, "I"),
+    )
+
+    out = []
+    for value, symbol in table:
+        count, n = divmod(n, value)
+        out.append(symbol * count)
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any letter case) back to an int.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    t = s.strip().upper()
+    if not t:
+        raise ValueError("empty Roman numeral")
+
+    values = {"I": 1, "V": 5, "X": 10, "L": 50,
+              "C": 100, "D": 500, "M": 1000}
+
+    total = 0
+    prev = 0
+    for ch in reversed(t):
+        if ch not in values:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+        v = values[ch]
+        if v < prev:          # subtractive prefix, e.g. the 'C' in 'CM'
+            total -= v
+        else:
+            total += v
+            prev = v
+
+    # Round-trip check rejects malformed input such as 'IIII' or 'VX'.
+    if not 1 <= total <= 3999 or to_roman(total) != t:
+        raise ValueError(f"invalid Roman numeral {s!r}")
+
+    return total
+```

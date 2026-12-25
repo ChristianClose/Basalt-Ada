@@ -1,0 +1,32 @@
+```python
+def rle_encode(s: str) -> str:
+    """Compress runs of identical letters: 'aaabb' -> 'a3b2', 'abc' -> 'abc'."""
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run = j - i
+        out.append(s[i] if run == 1 else f"{s[i]}{run}")
+        i = j
+    return "".join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Inverse of rle_encode: 'a3b2' -> 'aaabb', 'abc' -> 'abc'."""
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        ch = s[i]
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        count = int(s[i:j]) if j > i else 1
+        out.append(ch * count)
+        i = j
+    return "".join(out)
+```
+
+Both handle the empty string (returning `""`) and guarantee `rle_decode(rle_encode(x)) == x` for any string `x` of lowercase letters, since a run of length 1 is written as a bare letter and every other run is written as letter + its exact length.

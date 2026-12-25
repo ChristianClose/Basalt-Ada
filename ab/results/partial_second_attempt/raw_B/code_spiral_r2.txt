@@ -1,0 +1,62 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    ragged (jagged) rows: only cells that actually exist are traversed.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    total = sum(len(row) for row in matrix)
+    if total == 0:
+        return []
+
+    # Locate the first cell that actually exists (skip leading empty rows).
+    start_r = start_c = None
+    for r in range(rows):
+        if len(matrix[r]) > 0:
+            start_r, start_c = r, 0
+            break
+
+    def valid(r: int, c: int) -> bool:
+        return 0 <= r < rows and 0 <= c < len(matrix[r])
+
+    dirs = ((0, 1), (1, 0), (0, -1), (-1, 0))  # right, down, left, up
+    result = []
+    visited = set()
+    r, c = start_r, start_c
+    d = 0
+
+    while len(result) < total:
+        result.append(matrix[r][c])
+        visited.add((r, c))
+
+        moved = False
+        for _ in range(4):
+            d = (d + 1) % 4
+            nr, nc = r + dirs[d][0], c + dirs[d][1]
+            if valid(nr, nc) and (nr, nc) not in visited:
+                r, c = nr, nc
+                moved = True
+                break
+
+        if not moved:
+            # Ragged matrix can strand cells; jump to the next unvisited one.
+            found = False
+            for rr in range(rows):
+                for cc in range(len(matrix[rr])):
+                    if (rr, cc) not in visited:
+                        r, c, d = rr, cc, 0
+                        found = True
+                        break
+                if found:
+                    break
+            if not found:
+                break
+
+    return result
+```

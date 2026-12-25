@@ -1,0 +1,68 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left cell and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    (ragged) rows of differing lengths by simply skipping cells that
+    do not exist and never emitting duplicates.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    if rows == 0:
+        return []
+
+    # Width of the widest row (0 if every row is empty).
+    right = max((len(row) for row in matrix), default=0) - 1
+    if right < 0:
+        return []
+
+    def exists(r: int, c: int) -> bool:
+        return 0 <= r < rows and 0 <= c < len(matrix[r])
+
+    def take(r: int, c: int) -> None:
+        if exists(r, c) and (r, c) not in visited:
+            visited.add((r, c))
+            result.append(matrix[r][c])
+
+    visited = set()
+    result = []
+    top, bottom = 0, rows - 1
+    left = 0
+
+    while top <= bottom and left <= right:
+        # 1) left -> right along the top row
+        for c in range(left, right + 1):
+            take(top, c)
+        top += 1
+
+        # 2) top -> bottom along the right column
+        for r in range(top, bottom + 1):
+            take(r, right)
+        right -= 1
+
+        # 3) right -> left along the bottom row (if a row remains)
+        if top <= bottom:
+            for c in range(right, left - 1, -1):
+                take(bottom, c)
+            bottom -= 1
+
+        # 4) bottom -> top along the left column (if a column remains)
+        if left <= right:
+            for r in range(bottom, top - 1, -1):
+                take(r, left)
+            left += 1
+
+    return result
+
+
+if __name__ == "__main__":
+    print(spiral_order([[1, 2, 3], [4, 5, 6], [7, 8, 9]]))  # [1, 2, 3, 6, 9, 8, 7, 4, 5]
+    print(spiral_order([[1, 2, 3]]))                        # [1, 2, 3]
+    print(spiral_order([[1], [2], [3]]))                    # [1, 2, 3]
+    print(spiral_order([]))                                 # []
+    print(spiral_order([[], []]))                           # []
+```

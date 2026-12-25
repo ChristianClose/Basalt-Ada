@@ -1,0 +1,24 @@
+```python
+def insert_index(xs: list, x) -> int:
+    """
+    Return the leftmost index at which `x` can be inserted into the
+    ascending-sorted list `xs` so that the list remains sorted.
+
+    Uses bisect_left semantics: for duplicates, the index of the first
+    equal element is returned.
+
+    Examples:
+        insert_index([1, 3, 5, 7], 4) -> 2
+        insert_index([2, 2, 2], 2)    -> 0
+        insert_index([], 3)           -> 0
+        insert_index([1, 2, 3], 9)    -> 3
+    """
+    lo, hi = 0, len(xs)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if xs[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+```

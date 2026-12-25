@@ -1,0 +1,28 @@
+```python
+def merge_intervals(intervals: list) -> list:
+    """
+    Merge overlapping or touching [start, end] integer intervals.
+
+    Args:
+        intervals: list of [start, end] pairs (possibly unsorted, possibly overlapping).
+
+    Returns:
+        A new list of merged [start, end] pairs sorted by start.
+    """
+    if not intervals:
+        return []
+
+    # Normalize to (start, end) tuples and sort by start, then by end.
+    normalized = sorted((int(pair[0]), int(pair[1])) for pair in intervals)
+
+    merged = []
+    for start, end in normalized:
+        if merged and start <= merged[-1][1]:
+            # Overlapping or touching: extend the current interval.
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+
+    return merged
+```

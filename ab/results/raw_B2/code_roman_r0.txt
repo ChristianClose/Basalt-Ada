@@ -1,0 +1,73 @@
+```python
+"""Roman numeral conversion utilities (standard form, 1..3999)."""
+
+_ROMAN_VALUES = {
+    "I": 1, "V": 5, "X": 10, "L": 50,
+    "C": 100, "D": 500, "M": 1000,
+}
+
+_ROMAN_TABLE = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+    (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+    (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+    (1, "I"),
+)
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"n must be an int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError(f"n must be in 1..3999, got {n}")
+
+    parts = []
+    for value, numeral in _ROMAN_TABLE:
+        count, n = divmod(n, value)
+        if count:
+            parts.append(numeral * count)
+    return "".join(parts)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any case) back to an int.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"s must be a str, got {type(s).__name__}")
+
+    t = s.strip().upper()
+    if not t:
+        raise ValueError("empty Roman numeral")
+
+    for ch in t:
+        if ch not in _ROMAN_VALUES:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral")
+
+    total = 0
+    for i, ch in enumerate(t):
+        value = _ROMAN_VALUES[ch]
+        # A smaller value before a larger one is subtracted (e.g. IV, CM).
+        if i + 1 < len(t) and _ROMAN_VALUES[t[i + 1]] > value:
+            total -= value
+        else:
+            total += value
+    return total
+```
+
+How it works:
+
+- `to_roman` greedily peels off the largest value (including the six subtractive forms `CM, CD, XC, XL, IX, IV`) using `divmod`, so each numeral is emitted the correct number of times — this yields standard form for every value in 1..3999.
+- `from_roman` upper-cases and strips the input, rejects unknown characters, then sums each symbol's value, subtracting it whenever a larger symbol follows (the standard subtractive rule).
+
+Quick check: `to_roman(1994) == 'MCMXCIV'`, `from_roman('mcmxciv') == 1994`, and `from_roman(to_roman(n)) == n` for all `n` in 1..3999.

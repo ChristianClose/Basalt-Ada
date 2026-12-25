@@ -1,0 +1,56 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left element and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    (ragged) rows of differing lengths by simply traversing whatever cells
+    actually exist.
+    """
+    if not matrix:
+        return []
+
+    rows = [list(row) for row in matrix]
+    n_rows = len(rows)
+    n_cols = max((len(row) for row in rows), default=0)
+
+    if n_rows == 0 or n_cols == 0:
+        return []
+
+    result = []
+    top, bottom = 0, n_rows - 1
+    left, right = 0, n_cols - 1
+
+    while top <= bottom and left <= right:
+        # 1) Top row, left -> right (clamped to the real row length).
+        for col in range(left, min(right, len(rows[top]) - 1) + 1):
+            result.append(rows[top][col])
+        top += 1
+        if top > bottom:
+            break
+
+        # 2) Right column, top -> bottom (skipping missing cells).
+        for row in range(top, bottom + 1):
+            if right < len(rows[row]):
+                result.append(rows[row][right])
+        right -= 1
+        if right < left:
+            break
+
+        # 3) Bottom row, right -> left (clamped to the real row length).
+        start = min(right, len(rows[bottom]) - 1)
+        for col in range(start, left - 1, -1):
+            result.append(rows[bottom][col])
+        bottom -= 1
+        if bottom < top:
+            break
+
+        # 4) Left column, bottom -> top (skipping missing cells).
+        for row in range(bottom, top - 1, -1):
+            if left < len(rows[row]):
+                result.append(rows[row][left])
+        left += 1
+
+    return result
+```

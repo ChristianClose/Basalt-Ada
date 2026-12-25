@@ -1,0 +1,77 @@
+```python
+"""Roman numeral conversion utilities (1..3999)."""
+
+_ROMAN_TABLE = (
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+    (100, "C"),  (90, "XC"),  (50, "L"),  (40, "XL"),
+    (10, "X"),   (9, "IX"),   (5, "V"),   (4, "IV"),
+    (1, "I"),
+)
+
+_ROMAN_VALUES = {
+    "I": 1, "V": 5, "X": 10, "L": 50,
+    "C": 100, "D": 500, "M": 1000,
+}
+
+
+def to_roman(n: int) -> str:
+    """Convert an integer in 1..3999 to a standard Roman numeral.
+
+    >>> to_roman(1994)
+    'MCMXCIV'
+    >>> to_roman(3999)
+    'MMMCMXCIX'
+    """
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise TypeError(f"expected int, got {type(n).__name__}")
+    if not 1 <= n <= 3999:
+        raise ValueError("n must be in the range 1..3999")
+
+    out = []
+    for value, numeral in _ROMAN_TABLE:
+        while n >= value:
+            out.append(numeral)
+            n -= value
+    return "".join(out)
+
+
+def from_roman(s: str) -> int:
+    """Convert a Roman numeral (any case) back to an integer.
+
+    >>> from_roman("MCMXCIV")
+    1994
+    >>> from_roman("mcmxciv")
+    1994
+    """
+    if not isinstance(s, str):
+        raise TypeError(f"expected str, got {type(s).__name__}")
+
+    text = s.strip().upper()
+    if not text:
+        raise ValueError("empty Roman numeral")
+
+    total = 0
+    prev = 0
+    for ch in reversed(text):
+        value = _ROMAN_VALUES.get(ch)
+        if value is None:
+            raise ValueError(f"invalid character {ch!r} in Roman numeral {s!r}")
+        if value < prev:          # subtractive pair, e.g. the 'C' in 'CM'
+            total -= value
+        else:
+            total += value
+            prev = value
+    return total
+
+
+if __name__ == "__main__":
+    for n in (1, 4, 9, 40, 1994, 2024, 3999):
+        r = to_roman(n)
+        assert from_roman(r) == n and from_roman(r.lower()) == n
+        print(n, r)
+```
+
+**How it works**
+
+- `to_roman` walks a table of values that already includes the six subtractive forms (`CM`, `CD`, `XC`, `XL`, `IX`, `IV`) plus the seven base symbols, greedily appending each symbol while it fits. Because the table is ordered largest-first, the result is always canonical.
+- `from_roman` upper-cases and strips the input, then scans right-to-left. Whenever a symbol's value is smaller than the largest value seen so far, it belongs to a subtractive pair and is subtracted; otherwise it is added and becomes the new reference value. This handles both additive (`VII` → 7) and subtractive (`MCMXCIV` → 1994) cases, and the round-trip is exact for every value in 1..3999.

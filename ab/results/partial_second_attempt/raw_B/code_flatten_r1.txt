@@ -1,0 +1,14 @@
+```python
+def flatten(xs: list) -> list:
+    """Return a flat list containing all non-list elements of the
+    arbitrarily nested list `xs`, in their original order."""
+    result = []
+    stack = list(reversed(xs))
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(reversed(item))
+        else:
+            result.append(item)
+    return result
+```

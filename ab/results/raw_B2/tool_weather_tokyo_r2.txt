@@ -1,0 +1,9 @@
+
+
+[tool_calls]
+[
+ {
+  "name": "get_weather",
+  "arguments": "{\"city\":\"Tokyo\",\"unit\":\"c\"}"
+ }
+]

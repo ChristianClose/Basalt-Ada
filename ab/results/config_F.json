@@ -1,0 +1,748 @@
+{
+ "name": "F",
+ "config": "<repo>/ab/config_f.json",
+ "engine": "new",
+ "started": 1798178422.9560692,
+ "runs": [
+  {
+   "task": "code_top_k_words",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1740,
+   "tok_s": 1119.3540770725244,
+   "ttft_s": 9.779911518096924,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1522,
+   "tok_s": 952.8136858713591,
+   "ttft_s": 7.7153120040893555,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1023,
+   "tok_s": 870.2862141682627,
+   "ttft_s": 4.861855745315552,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 194,
+   "tok_s": 210.38278578830557,
+   "ttft_s": 0.41803765296936035,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 253,
+   "tok_s": 239.59577643033177,
+   "ttft_s": 0.39549922943115234,
+   "error": null
+  },
+  {
+   "task": "code_merge_intervals",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 256,
+   "tok_s": 193.49896622559078,
+   "ttft_s": 0.215317964553833,
+   "error": null
+  },
+  {
+   "task": "code_roman",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1388,
+   "tok_s": 339.42535054127256,
+   "ttft_s": 4.167032480239868,
+   "error": null
+  },
+  {
+   "task": "code_roman",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1252,
+   "tok_s": 387.0121367165598,
+   "ttft_s": 3.9212687015533447,
+   "error": null
+  },
+  {
+   "task": "code_roman",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1286,
+   "tok_s": 309.2573314005353,
+   "ttft_s": 3.0277137756347656,
+   "error": null
+  },
+  {
+   "task": "code_fib",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 144,
+   "tok_s": 211.5031358841092,
+   "ttft_s": 0.41312527656555176,
+   "error": null
+  },
+  {
+   "task": "code_fib",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 132,
+   "tok_s": 230.41089895304495,
+   "ttft_s": 0.15805816650390625,
+   "error": null
+  },
+  {
+   "task": "code_fib",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 132,
+   "tok_s": 219.6569222217858,
+   "ttft_s": 0.12111449241638184,
+   "error": null
+  },
+  {
+   "task": "code_is_balanced",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 175,
+   "tok_s": 181.44516239394835,
+   "ttft_s": 0.33617401123046875,
+   "error": null
+  },
+  {
+   "task": "code_is_balanced",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 169,
+   "tok_s": 196.52352904155748,
+   "ttft_s": 0.1612389087677002,
+   "error": null
+  },
+  {
+   "task": "code_is_balanced",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 169,
+   "tok_s": 199.05028590908924,
+   "ttft_s": 0.13523292541503906,
+   "error": null
+  },
+  {
+   "task": "code_flatten",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 307,
+   "tok_s": 643.7670811956112,
+   "ttft_s": 1.522716760635376,
+   "error": null
+  },
+  {
+   "task": "code_flatten",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 113,
+   "tok_s": 264.4549087965022,
+   "ttft_s": 0.31504249572753906,
+   "error": null
+  },
+  {
+   "task": "code_flatten",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 113,
+   "tok_s": 298.53224004202514,
+   "ttft_s": 0.27619218826293945,
+   "error": null
+  },
+  {
+   "task": "code_insert_index",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 233,
+   "tok_s": 194.74014271244513,
+   "ttft_s": 0.29364919662475586,
+   "error": null
+  },
+  {
+   "task": "code_insert_index",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 169,
+   "tok_s": 218.0654284845867,
+   "ttft_s": 0.3397970199584961,
+   "error": null
+  },
+  {
+   "task": "code_insert_index",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 147,
+   "tok_s": 204.74885631246445,
+   "ttft_s": 0.11757183074951172,
+   "error": null
+  },
+  {
+   "task": "code_rle",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 772,
+   "tok_s": 381.16503478804924,
+   "ttft_s": 2.343163013458252,
+   "error": null
+  },
+  {
+   "task": "code_rle",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 823,
+   "tok_s": 390.02061806282046,
+   "ttft_s": 2.2766377925872803,
+   "error": null
+  },
+  {
+   "task": "code_rle",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 855,
+   "tok_s": 734.4993521647283,
+   "ttft_s": 3.5438742637634277,
+   "error": null
+  },
+  {
+   "task": "code_group_anagrams",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 474,
+   "tok_s": 382.69705374678705,
+   "ttft_s": 1.6911277770996094,
+   "error": null
+  },
+  {
+   "task": "code_group_anagrams",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 601,
+   "tok_s": 406.4792016112257,
+   "ttft_s": 1.9941363334655762,
+   "error": null
+  },
+  {
+   "task": "code_group_anagrams",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 536,
+   "tok_s": 455.72775533073377,
+   "ttft_s": 2.0203492641448975,
+   "error": null
+  },
+  {
+   "task": "code_spiral",
+   "run": 0,
+   "pass": false,
+   "why": "AssertionError: [1, 2, 3, 6, 9, 6, 5, 4]",
+   "n_out": 3411,
+   "tok_s": 1562.9590733482753,
+   "ttft_s": 18.394618272781372,
+   "error": null
+  },
+  {
+   "task": "code_spiral",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 2782,
+   "tok_s": 1101.5375034574818,
+   "ttft_s": 12.517093658447266,
+   "error": null
+  },
+  {
+   "task": "code_spiral",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1938,
+   "tok_s": 689.9917069197706,
+   "ttft_s": 7.903095483779907,
+   "error": null
+  },
+  {
+   "task": "tool_weather_tokyo",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 50,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_weather_tokyo",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 50,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_weather_tokyo",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 50,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_rust_gui",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 60,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_rust_gui",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 41,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_rust_gui",
+   "run": 2,
+   "pass": false,
+   "why": "args mismatch: {\"query\": \"best Rust GUI libraries\", \"max_results\": 10}",
+   "n_out": 95,
+   "tok_s": 198.19703166207228,
+   "ttft_s": 0.02449798583984375,
+   "error": null
+  },
+  {
+   "task": "tool_email_alice",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 62,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_email_alice",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 66,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_email_alice",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 66,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_cuda",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 43,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_cuda",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 43,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_search_cuda",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 43,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_email_bob",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 68,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_email_bob",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 68,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "tool_email_bob",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 68,
+   "tok_s": null,
+   "ttft_s": null,
+   "error": null
+  },
+  {
+   "task": "longctx_codeword",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 29,
+   "tok_s": 464.819192760679,
+   "ttft_s": 24.552960872650146,
+   "error": null
+  },
+  {
+   "task": "longctx_codeword",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 29,
+   "tok_s": 523.7416832442021,
+   "ttft_s": 0.2345747947692871,
+   "error": null
+  },
+  {
+   "task": "longctx_codeword",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 29,
+   "tok_s": 539.9656225584204,
+   "ttft_s": 0.1746828556060791,
+   "error": null
+  },
+  {
+   "task": "longctx_coefficient",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 48,
+   "tok_s": 1102.0784655050663,
+   "ttft_s": 24.955468893051147,
+   "error": null
+  },
+  {
+   "task": "longctx_coefficient",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 48,
+   "tok_s": 1396.2299972952917,
+   "ttft_s": 0.3322131633758545,
+   "error": null
+  },
+  {
+   "task": "longctx_coefficient",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 48,
+   "tok_s": 1103.8731453761884,
+   "ttft_s": 0.29336094856262207,
+   "error": null
+  },
+  {
+   "task": "longctx_date",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 46,
+   "tok_s": 814.6274056121803,
+   "ttft_s": 24.046882390975952,
+   "error": null
+  },
+  {
+   "task": "longctx_date",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 46,
+   "tok_s": 1194.7734092949809,
+   "ttft_s": 0.32013654708862305,
+   "error": null
+  },
+  {
+   "task": "longctx_date",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 46,
+   "tok_s": 807.1199313936706,
+   "ttft_s": 0.28882408142089844,
+   "error": null
+  },
+  {
+   "task": "longctx_reviewer",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 25,
+   "tok_s": 595.1325826371232,
+   "ttft_s": 24.546610355377197,
+   "error": null
+  },
+  {
+   "task": "longctx_reviewer",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 25,
+   "tok_s": 689.045722772017,
+   "ttft_s": 0.14435482025146484,
+   "error": null
+  },
+  {
+   "task": "longctx_reviewer",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 25,
+   "tok_s": 686.3755973031355,
+   "ttft_s": 0.13547372817993164,
+   "error": null
+  },
+  {
+   "task": "longctx_color",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 18,
+   "tok_s": 491.71527755163186,
+   "ttft_s": 24.327937364578247,
+   "error": null
+  },
+  {
+   "task": "longctx_color",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 18,
+   "tok_s": 453.15249842441705,
+   "ttft_s": 0.14662837982177734,
+   "error": null
+  },
+  {
+   "task": "longctx_color",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 18,
+   "tok_s": 475.6105784374252,
+   "ttft_s": 0.1047976016998291,
+   "error": null
+  }
+ ],
+ "server_restarts": 0,
+ "startup_error": null,
+ "passes": 58,
+ "total_runs": 60,
+ "median_tok_s": 454.4,
+ "mean_tok_s": 550.6,
+ "median_ttft_s": 0.4,
+ "median_out_len": 104.0,
+ "error_runs": 0,
+ "per_task": {
+  "code_top_k_words": 3,
+  "code_merge_intervals": 3,
+  "code_roman": 3,
+  "code_fib": 3,
+  "code_is_balanced": 3,
+  "code_flatten": 3,
+  "code_insert_index": 3,
+  "code_rle": 3,
+  "code_group_anagrams": 3,
+  "code_spiral": 2,
+  "tool_weather_tokyo": 3,
+  "tool_search_rust_gui": 2,
+  "tool_email_alice": 3,
+  "tool_search_cuda": 3,
+  "tool_email_bob": 3,
+  "longctx_codeword": 3,
+  "longctx_coefficient": 3,
+  "longctx_date": 3,
+  "longctx_reviewer": 3,
+  "longctx_color": 3
+ },
+ "per_task_detail": {
+  "code_top_k_words": [
+   true,
+   true,
+   true
+  ],
+  "code_merge_intervals": [
+   true,
+   true,
+   true
+  ],
+  "code_roman": [
+   true,
+   true,
+   true
+  ],
+  "code_fib": [
+   true,
+   true,
+   true
+  ],
+  "code_is_balanced": [
+   true,
+   true,
+   true
+  ],
+  "code_flatten": [
+   true,
+   true,
+   true
+  ],
+  "code_insert_index": [
+   true,
+   true,
+   true
+  ],
+  "code_rle": [
+   true,
+   true,
+   true
+  ],
+  "code_group_anagrams": [
+   true,
+   true,
+   true
+  ],
+  "code_spiral": [
+   false,
+   true,
+   true
+  ],
+  "tool_weather_tokyo": [
+   true,
+   true,
+   true
+  ],
+  "tool_search_rust_gui": [
+   true,
+   true,
+   false
+  ],
+  "tool_email_alice": [
+   true,
+   true,
+   true
+  ],
+  "tool_search_cuda": [
+   true,
+   true,
+   true
+  ],
+  "tool_email_bob": [
+   true,
+   true,
+   true
+  ],
+  "longctx_codeword": [
+   true,
+   true,
+   true
+  ],
+  "longctx_coefficient": [
+   true,
+   true,
+   true
+  ],
+  "longctx_date": [
+   true,
+   true,
+   true
+  ],
+  "longctx_reviewer": [
+   true,
+   true,
+   true
+  ],
+  "longctx_color": [
+   true,
+   true,
+   true
+  ]
+ },
+ "server_median_tok_s": 174.8,
+ "server_n_requests": 61,
+ "server_mean_acc_pct": 76.3,
+ "server_mean_dl": 2.66,
+ "peak_vram_mib": 15283,
+ "min_ram_avail_mib": 5127096,
+ "crashed": false
+}

@@ -1,0 +1,57 @@
+{
+ "name": "B",
+ "config": "<repo>/ab/config_b.json",
+ "engine": "old",
+ "started": 1798171565.7805262,
+ "runs": [
+  {
+   "task": "code_top_k_words",
+   "run": 0,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1163,
+   "tok_s": 1187.4753951820098,
+   "ttft_s": 9.565230369567871,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 1,
+   "pass": true,
+   "why": "pass",
+   "n_out": 859,
+   "tok_s": 919.8568162432059,
+   "ttft_s": 8.494671821594238,
+   "error": null
+  },
+  {
+   "task": "code_top_k_words",
+   "run": 2,
+   "pass": true,
+   "why": "pass",
+   "n_out": 1818,
+   "tok_s": 1352.6602331184106,
+   "ttft_s": 30.208361864089966,
+   "error": null
+  }
+ ],
+ "server_restarts": 0,
+ "startup_error": null,
+ "passes": 3,
+ "total_runs": 3,
+ "median_tok_s": 1187.5,
+ "mean_tok_s": 1153.3,
+ "median_ttft_s": 9.57,
+ "median_out_len": 1163,
+ "error_runs": 0,
+ "per_task": {
+  "code_top_k_words": 3
+ },
+ "per_task_detail": {
+  "code_top_k_words": [
+   true,
+   true,
+   true
+  ]
+ }
+}

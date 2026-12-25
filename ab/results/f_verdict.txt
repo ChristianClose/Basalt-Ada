@@ -1,0 +1,1 @@
+KEEP the current config (A: int8 + v0.10.0 + spec 4)

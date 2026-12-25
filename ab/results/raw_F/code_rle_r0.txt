@@ -1,0 +1,54 @@
+```python
+def rle_encode(s: str) -> str:
+    """Run-length encode a string of lowercase letters.
+
+    Each run of identical letters becomes the letter followed by the run
+    length, but the length is omitted when it is 1.
+
+    >>> rle_encode('aaabb')
+    'a3b2'
+    >>> rle_encode('abc')
+    'abc'
+    >>> rle_encode('aab')
+    'a2b'
+    """
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        j = i
+        while j < n and s[j] == s[i]:
+            j += 1
+        run_length = j - i
+        out.append(s[i])
+        if run_length > 1:
+            out.append(str(run_length))
+        i = j
+    return ''.join(out)
+
+
+def rle_decode(s: str) -> str:
+    """Decode a string produced by rle_encode.
+
+    A letter followed by digits is repeated that many times (digits may be
+    multi-digit); a letter not followed by digits appears once.
+
+    >>> rle_decode('a3b2')
+    'aaabb'
+    >>> rle_decode('abc')
+    'abc'
+    >>> rle_decode('a2b')
+    'aab'
+    """
+    out = []
+    i, n = 0, len(s)
+    while i < n:
+        letter = s[i]
+        i += 1
+        j = i
+        while j < n and s[j].isdigit():
+            j += 1
+        count = int(s[i:j]) if j > i else 1
+        out.append(letter * count)
+        i = j
+    return ''.join(out)
+```

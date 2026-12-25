@@ -1,0 +1,65 @@
+```python
+def spiral_order(matrix: list) -> list:
+    """
+    Return the elements of a 2D matrix in clockwise spiral order,
+    starting at the top-left cell and moving right.
+
+    Handles empty matrices, empty rows, single rows, single columns and
+    (ragged) rows of differing lengths: cells that do not exist are simply
+    skipped, and every existing cell is emitted exactly once.
+    """
+    if not matrix:
+        return []
+
+    rows = len(matrix)
+    if rows == 0:
+        return []
+
+    # Width of the widest row; shorter rows simply have fewer cells.
+    right = max((len(row) for row in matrix), default=0)
+    if right == 0:
+        return []
+
+    def cell(r, c):
+        """Return matrix[r][c] if that cell exists, else None."""
+        if 0 <= r < rows and 0 <= c < len(matrix[r]):
+            return matrix[r][c]
+        return None
+
+    result = []
+    top, bottom = 0, rows - 1
+    left = 0
+
+    while top <= bottom and left <= right:
+        # Traverse the top row left -> right.
+        for c in range(left, right + 1):
+            value = cell(top, c)
+            if value is not None:
+                result.append(value)
+        top += 1
+
+        # Traverse the right column top -> bottom.
+        for r in range(top, bottom + 1):
+            value = cell(r, right)
+            if value is not None:
+                result.append(value)
+        right -= 1
+
+        # Traverse the bottom row right -> left.
+        if top <= bottom:
+            for c in range(right, left - 1, -1):
+                value = cell(bottom, c)
+                if value is not None:
+                    result.append(value)
+            bottom -= 1
+
+        # Traverse the left column bottom -> top.
+        if left <= right:
+            for r in range(bottom, top - 1, -1):
+                value = cell(r, left)
+                if value is not None:
+                    result.append(value)
+            left += 1
+
+    return result
+```
