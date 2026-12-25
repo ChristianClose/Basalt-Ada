@@ -482,9 +482,23 @@ def derive_config(base_cfg_path, out_path, prof_name, kv=None, spec=None):
 
 def run_config(name, config_path, engine, tasks, longctx_prompts):
     log(f"=== config {name}: {config_path.name} (engine {engine}) ===")
-    prof = AB / f"prof_{name}.prof"
+    # Pre-place the tuned profile at the path the config ACTUALLY reads
+    # (expert-profile-save). The old code pre-copied to prof_<NAME>.prof
+    # (uppercase) while the committed configs point at prof_<name>.prof
+    # (lowercase), so every pre-copy was decorative: configs cold-started
+    # from the engine's bundled generic profile, or warm-started from a
+    # previous run's learned profile — confounding engine comparisons.
+    try:
+        save = (json.loads(Path(config_path).read_text())
+                .get("models") or [{}])[0].get("expert-profile-save")
+    except Exception:
+        save = None
+    save_path = Path(save) if save else AB / f"prof_{name}.prof"
+    if not save_path.is_absolute():
+        save_path = AB / save_path
     if ORIG_PROF.exists():
-        shutil.copy(ORIG_PROF, prof)
+        shutil.copy(ORIG_PROF, save_path)
+        log(f"  pre-placed tuned profile at {save_path.name}")
     else:
         log(f"  warning: {ORIG_PROF} missing; starting without a pre-placed profile")
 
