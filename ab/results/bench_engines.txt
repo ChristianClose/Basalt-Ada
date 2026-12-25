@@ -1,0 +1,70 @@
+
+===== v0.10.0  rc=1  4s  2026-12-25 00:22:03 =====
+
+[stderr]
+basalt-bench: starting <release>/bin/basalt (log: <home>/.hermes/cache/scratch/basalt-bench-592520/engine.log)
+basalt-bench: engine: RAM ran out loading (886 MiB free); the resident copy is only 0 MiB, so something else is holding the memory (other programs, or file pages read while loading)
+basalt-bench: error: the engine exited before READY
+  basalt: error: RAM ran out loading (886 MiB free); the resident copy is only 0 MiB, so something else is holding the memory (other programs, or file pages read while loading) (engine log: <home>/.hermes/cache/scratch/basalt-bench-592520/engine.log)
+
+===== v0.11.0  rc=1  4s  2026-12-25 00:22:07 =====
+
+[stderr]
+basalt-bench: starting <repo>/bin/basalt (log: <home>/.hermes/cache/scratch/basalt-bench-592551/engine.log)
+basalt-bench: engine: RAM ran out loading (752 MiB free); the resident copy is only 0 MiB, so something else is holding the memory (other programs, or file pages read while loading)
+basalt-bench: error: the engine exited before READY
+  basalt: error: RAM ran out loading (752 MiB free); the resident copy is only 0 MiB, so something else is holding the memory (other programs, or file pages read while loading) (engine log: <home>/.hermes/cache/scratch/basalt-bench-592551/engine.log)
+
+restore: FAILED
+
+===== v0.10.0  attempt 1  rc=0  115s  2026-12-25 00:30:37 =====
+basalt-bench  build 417b5c4bd3  power limit 320 W
+
+| test      |         t/s | accept % | draft len |
+| --------- | ----------: | -------: | --------: |
+| pp16384   | 8956 ± 2147 |        - |         - |
+| tg conv   |    186 ± 11 |     71.3 |      1.60 |
+| tg struct |     235 ± 5 |     76.3 |      2.66 |
+| tg prose  |     171 ± 6 |     64.1 |      1.27 |
+
+[stderr]
+basalt-bench: starting <release>/bin/basalt (log: /tmp/basalt-bench-601694/engine.log)
+basalt-bench: loading 29.0 GiB
+basalt-bench: loading 22.9 / 29.0 GiB (78%)
+basalt-bench: loading weights 29.0 / 29.0 GiB done (14 s)
+basalt-bench: engine ready in 21 s
+  run 1 conv    193.8 tok/s, 1030 tokens
+  run 1 struct  238.7 tok/s, 7230 tokens
+  run 1 prose   175.4 tok/s, 1200 tokens
+  run 1 pp16384 16676 tokens, 7438 t/s engine, 7360 t/s wall
+  run 2 conv    177.7 tok/s, 1082 tokens
+  run 2 struct  232.1 tok/s, 7230 tokens
+  run 2 prose   166.5 tok/s, 1177 tokens
+  run 2 pp16384 16676 tokens, 10475 t/s engine, 10352 t/s wall
+
+===== v0.11.0  attempt 1  rc=0  116s  2026-12-25 00:32:33 =====
+basalt-bench  build 64e7374a65  power limit 320 W
+
+| test      |         t/s | accept % | draft len |
+| --------- | ----------: | -------: | --------: |
+| pp16384   | 9058 ± 2163 |        - |         - |
+| tg conv   |     179 ± 3 |     71.7 |      1.50 |
+| tg struct |     235 ± 2 |     79.9 |      2.42 |
+| tg prose  |     166 ± 6 |     65.6 |      1.17 |
+
+[stderr]
+basalt-bench: starting <repo>/bin/basalt (log: /tmp/basalt-bench-602020/engine.log)
+basalt-bench: loading 28.8 GiB
+basalt-bench: loading 22.8 / 28.8 GiB (79%)
+basalt-bench: loading weights 28.8 / 28.8 GiB done (14 s)
+basalt-bench: engine ready in 21 s
+  run 1 conv    181.2 tok/s, 1200 tokens
+  run 1 struct  234.3 tok/s, 7230 tokens
+  run 1 prose   170.5 tok/s, 1200 tokens
+  run 1 pp16384 16676 tokens, 7529 t/s engine, 7476 t/s wall
+  run 2 conv    177.6 tok/s, 1027 tokens
+  run 2 struct  236.6 tok/s, 7230 tokens
+  run 2 prose   162.0 tok/s, 1132 tokens
+  run 2 pp16384 16676 tokens, 10588 t/s engine, 10486 t/s wall
+
+restore: ok
