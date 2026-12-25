@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 prof_*.prof
+.prof_*.prof
 config_d.json
 config_e.json
 config_f.json
