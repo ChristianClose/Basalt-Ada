@@ -6,5 +6,7 @@ prof_*.prof
 config_d.json
 config_e.json
 config_f.json
+config_EAB*.json
 config_*.totals.json
-.*.resolved.json.*.resolved.totals.json
+.*.resolved.json
+.*.resolved.totals.json

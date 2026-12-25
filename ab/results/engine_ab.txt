@@ -1,0 +1,4 @@
+EABOLD (int8+v0.10.0, tuned profile): 60/60 passes, server median 206.0 tok/s
+EABNEW (int8+v0.11.0, tuned profile): 59/60 passes, server median 206.0 tok/s
+delta +0.0%
+NO ENGINE REGRESSION (v0.11.0 ~= v0.10.0 at fixed profile/state)

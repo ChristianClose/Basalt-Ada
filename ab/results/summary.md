@@ -91,3 +91,49 @@ for >= 18 GiB, matching what every successful load got) — the earlier
 - Revisit the v0.11.0 engine only if (a) a future release improves the int8
   decode path, or (b) a VRAM-tight/long-context setup needs the k8v4 path,
   where the new engine is now the faster option (203.2 vs 169.7).
+
+
+---
+
+## Correction (2026-12-25): the −17% int8 "regression" was an artifact, not the engine
+
+The 2x2 above compared A2 (210.2) against F (174.8), but that comparison was
+confounded three ways at once. A follow-up measurement series resolved it:
+
+1. **GPU throttling ruled out.** `ab/watch_a2.py` polled the GPU at 1 Hz during
+   a re-run of the exact A2 stack: clocks pinned at 2775–2790 MHz, temp 52→64 °C,
+   power 235–250 W against the 320 W limit, util 98–99%. No throttle. It also
+   showed the 12-request protocol is dominated by warm-up state — the SAME
+   stack+profile measured 166.5 and 198.0 eleven minutes apart, with rates
+   ramping 156→230 within a single run. Small protocols cannot resolve 17%.
+
+2. **The tuned profile was never loaded by the sweep (harness bug).**
+   `run_config` pre-copied the tuned profile to `prof_<NAME>.prof` (uppercase)
+   while the committed configs point at `prof_<name>.prof` (lowercase). The case
+   never matched, so every pre-copy was decorative: the sweep's configs
+   cold-started from the engine's bundled generic profile, or warm-started from
+   the previous run's *learned* profile — never from the tuned `qwen4-4080.prof`.
+   A2 (210.2) had warm-started from a profile the earlier A run had learned;
+   F (174.8) cold-started from the bundled profile. Fixed in `7119d2118`:
+   `run_config` now pre-places the tuned profile at the config's actual
+   `expert-profile-save` path.
+
+3. **The clean measurement: `ab/engine_ab.py`.** int8 + spec 4 on BOTH engines,
+   back-to-back, full protocol (60 tasks x 3 runs, scored), each warm-starting
+   from its own working copy of the SAME tuned profile:
+
+   | engine | passes | SERVER med tok/s |
+   |---|---|---|
+   | v0.10.0 (EABOLD) | 60/60 | **206.0** |
+   | v0.11.0 (EABNEW) | 59/60 | **206.0** |
+
+   **Delta +0.0% — no engine regression.** At equal expert placement the two
+   engines are identical on int8. (EABNEW's single miss is the known `code_spiral`
+   temp-0 flake.)
+
+**Corrected verdict:** the v0.11.0 engine is NOT slower on int8 — the earlier
+−17% was a profile cold-start + machine-drift artifact. The live config
+(int8 + spec 4 + tuned profile, ~206–210 tok/s) is optimal. v0.11.0 is strictly
+equal-or-better overall (it keeps its +20% k8v4 advantage: 169.7 → 203.2), so it
+is a safe engine choice; there is no int8 reason to avoid it and no k8v4 reason
+to prefer the old one. The performance question is closed.
