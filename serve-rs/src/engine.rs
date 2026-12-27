@@ -553,6 +553,9 @@ pub struct Engine {
     silent_note: Arc<std::sync::Mutex<Option<String>>>,
     /// Python's `ended` (`process.py:452`): the engine is over — a retirement, a failed wake, a close.
     ended: Arc<AtomicBool>,
+    /// Python's `unloaded` (`process.py:631`): the engine was explicitly unloaded, not crashed — the
+    /// load path tells the two apart.
+    unloaded: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -966,11 +969,12 @@ fn reply_figures(line: &str) -> Map<String, Value> {
 // real engine instead of the trait default's zero tokens. The sleep/wake seam below lands the
 // lifecycle exchange over the real child — the driver's checkpoint/restore with the SLEEP/WAKE
 // commands — and the state reads that go with it (`asleep`/`restore_s`/`death_note`). The unload
-// family (`supports_unload`/`unload`/`close`/`discard`/`reap`/`unloaded`), the live progress reads
-// (`last`/`gen`/`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`) and
-// the rest (`restart`/`apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with the
-// wider EngineControl port; until then the trait's defaults stand in, so an engine that cannot be
-// asked reads as "does not report it", exactly as Python's `getattr` defaults do.
+// family (`supports_unload`/`unload`/`close`/`discard`/`reap`/`unloaded`) lands below too: the
+// QUIT/terminate/kill ladder over the real child. The live progress reads
+// (`last`/`gen`/`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`)
+// and the rest (`restart`/`apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with
+// the wider EngineControl port; until then the trait's defaults stand in, so an engine that cannot
+// be asked reads as "does not report it", exactly as Python's `getattr` defaults do.
 // ---------------------------------------------------------------------------
 impl EngineFacts for Engine {
     /// The context size the engine reported at READY (Python's `engine.max_context`).
@@ -1146,6 +1150,85 @@ impl EngineFacts for Engine {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
             .unwrap_or_default()
+    }
+
+    /// Python's `hasattr(engine, "unload")` (`process.py:628`): the production engine answers the
+    /// unload seam, so the service's unload path runs instead of skipping it.
+    fn supports_unload(&self) -> bool {
+        true
+    }
+
+    /// Python's `getattr(engine, "unloaded", False)` (`process.py:631`): the engine was explicitly
+    /// unloaded, not crashed.
+    fn unloaded(&self) -> bool {
+        self.unloaded.load(Ordering::SeqCst)
+    }
+
+    /// Python's `Engine.unload()` (`process.py:628`): release a loaded engine's resources without
+    /// restarting it — close under the sleep lock, then `unloaded = True`. The `Err` is Python's
+    /// `EngineStuck` from the close.
+    fn unload(&self) -> Result<(), ServerFailure> {
+        // Python: `with self.sleep_lock:` — reentrant into close; the locked inner method stands in
+        // for the reentrancy, as in `sleep`/`wake`.
+        let _sleep_guard = self.sleep_guard();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(async { self.close_locked().await })
+                .map_err(ServerFailure::EngineStuck)
+        })?;
+        self.unloaded.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Python's `Engine.close()` (`process.py:875`): end the engine — QUIT, then terminate, then
+    /// kill, 20 s each; `EngineStuck` if it still runs.
+    fn close(&self) -> Result<(), String> {
+        // Python: `with self.sleep_lock: self._close()`.
+        let _sleep_guard = self.sleep_guard();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async { self.close_locked().await })
+        })
+    }
+
+    /// Python's `Engine.discard()` (`process.py:636`): end a parked engine without giving its GPU
+    /// state back — the VRAM it left is in use by another model, so it is killed where it sleeps
+    /// and its RAM-only conversations are lost. Then the unload, as Python's does.
+    fn discard(&self) -> Result<(), String> {
+        let _sleep_guard = self.sleep_guard();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // Python: `if self.asleep and self.proc is not None: self.asleep = False;
+                //          proc.kill(); proc.wait(20)` — best effort. A parked engine gets no QUIT
+                // (its CUDA state is gone) and no state back; it is killed where it sleeps.
+                if self.asleep.swap(false, Ordering::SeqCst) {
+                    self.signal_child(libc::SIGKILL).await;
+                    let _ = self.wait_exited(QUIT_TIMEOUT).await;
+                }
+                // Python: `self.unload()` — the close under the same lock, then the flag.
+                self.close_locked().await?;
+                self.unloaded.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        })
+    }
+
+    /// Python's `Engine.reap()` (`process.py:855`): collect the child of an engine that already
+    /// ended (a retirement, a stall, a crash) — it may still be releasing GPU/RAM, and the load
+    /// path's free-VRAM check would otherwise blame another program. A live child is left to its
+    /// own end; an already-closed engine has no child left.
+    fn reap(&self) -> Result<(), ServerFailure> {
+        let _sleep_guard = self.sleep_guard();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                // Python: `if self.proc is not None and not self.alive(): self._reaped =
+                //          self.proc; self.close()`. The `_reaped` returncode — kept for the
+                // death note — awaits that port.
+                if self.ended.load(Ordering::SeqCst) || self.alive().await {
+                    return Ok(());
+                }
+                self.close_locked().await.map_err(ServerFailure::EngineStuck)
+            })
+        })
     }
 
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
@@ -1415,6 +1498,7 @@ pub async fn start(
         restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
         silent_note: Arc::new(std::sync::Mutex::new(None)),
         ended: Arc::new(AtomicBool::new(false)),
+        unloaded: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1531,6 +1615,96 @@ impl Engine {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
         }
+    }
+
+    /// The child's PID without the `block_in_place` the sync `pid()` carries — for the lifecycle
+    /// exchanges that already run inside a `block_on`.
+    async fn child_pid(&self) -> Option<u32> {
+        self.child.lock().await.id()
+    }
+
+    /// One signal to the child (Python's `proc.terminate()` / `proc.kill()`). A child already gone
+    /// reads the signal as a no-op, as Python's `except OSError: pass` guard does.
+    async fn signal_child(&self, signal: libc::c_int) {
+        if let Some(pid) = self.child.lock().await.id() {
+            unsafe { libc::kill(pid as i32, signal) };
+        }
+    }
+
+    /// Wait up to `budget` for the child to exit; the result is Python's `proc.poll() is not None`
+    /// after the wait — true when the child exited (or had).
+    async fn wait_exited(&self, budget: Duration) -> bool {
+        let mut child = self.child.lock().await;
+        match tokio::time::timeout(budget, child.wait()).await {
+            Ok(_) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Python's `Engine._close` under the sleep lock (`process.py:875`): end the engine — QUIT,
+    /// then terminate, then kill, 20 s each (Python's `QUIT_S`; its `QUIT_DISK_S` variant waits on
+    /// the engine's arguments, which this engine does not retain yet) — and `EngineStuck` if it
+    /// still runs. Runs inside the caller's `block_in_place`, so every child exchange here is plain
+    /// async — no nested `block_in_place`.
+    async fn close_locked(&self) -> Result<(), String> {
+        // Python: `proc = self.proc; if proc is None: return` — an engine already closed (its
+        // `ended` flag stands in for Python's cleared `proc`) has no child left to end.
+        if self.ended.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // Python: `if self.asleep: self.asleep = False;
+        //          if suspend.resume(proc.pid) is not None: proc.kill(); proc.wait(20)` — its GPU
+        // state back first: QUIT runs CUDA calls, and an engine that cannot be restored cannot
+        // answer QUIT either, so it is killed where it sleeps (best effort, as Python's).
+        if self.asleep.swap(false, Ordering::SeqCst)
+            && suspend::resume(self.child_pid().await.unwrap_or(0) as i32).is_some()
+        {
+            self.signal_child(libc::SIGKILL).await;
+            let _ = self.wait_exited(QUIT_TIMEOUT).await;
+        }
+        // Python: `exited = proc.poll() is not None` — an engine that already ended skips the QUIT.
+        if !matches!(self.child.lock().await.try_wait(), Ok(None)) {
+            self.ended.store(true, Ordering::SeqCst);
+            return Ok(());
+        }
+        // Python: `with wlock: stdin.write("QUIT\n"); stdin.flush(); stdin.close()`, then
+        // `proc.wait(timeout=self.quit_s)` — the engine must see EOF before shutdown. A pipe that
+        // will not take the QUIT is the engine being gone: the except path terminates it.
+        let pipe_broke = {
+            let mut stdin = self.stdin.lock().await;
+            stdin.write_all(QUIT_COMMAND.as_bytes()).await.is_err()
+                || stdin.flush().await.is_err()
+                || stdin.shutdown().await.is_err()
+        };
+        // Python: `except (OSError, ValueError, TimeoutExpired): proc.terminate();
+        //         proc.wait(timeout=20)` — an engine that ignores QUIT is terminated first;
+        // kill is the last resort.
+        if pipe_broke || !self.wait_exited(QUIT_TIMEOUT).await {
+            self.signal_child(libc::SIGTERM).await;
+            // Python: the terminate wait can time out too — the outer except then kills.
+            if !self.wait_exited(QUIT_TIMEOUT).await {
+                // Python: `except (TimeoutExpired, OSError): proc.kill(); proc.wait(20)` — the
+                // last resort, and best effort: a child still unreleasable is not this call's.
+                self.signal_child(libc::SIGKILL).await;
+                let _ = self.wait_exited(QUIT_TIMEOUT).await;
+            }
+        }
+        // Python: `finally: ... if exited: self._run.release(stdin_closed); self.proc = None;
+        //          self.ended = True; progress/last/conversation reset`. The run's queues and the
+        // progress figures land with the line routing and the live progress reads; `proc = None`
+        // is this engine's `ended` flag — a closed engine answers no further command.
+        let exited = !matches!(self.child.lock().await.try_wait(), Ok(None));
+        if exited {
+            self.ended.store(true, Ordering::SeqCst);
+        }
+        // Python: `if not exited and self.proc is proc:
+        //          raise EngineStuck("the engine is still releasing GPU/RAM; ...")`.
+        if !exited {
+            return Err(
+                "the engine is still releasing GPU/RAM; retry unloading after it exits".to_string()
+            );
+        }
+        Ok(())
     }
 
     /// One `ENC`/`ENCM`/`ENCV` round trip (the IO shell of Python's `EngineControl._encode`): the alive check,
@@ -1809,6 +1983,7 @@ mod tests {
             restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
             silent_note: Arc::new(std::sync::Mutex::new(None)),
             ended: Arc::new(AtomicBool::new(false)),
+            unloaded: Arc::new(AtomicBool::new(false)),
         };
         (engine, sender)
     }
@@ -1866,6 +2041,7 @@ mod tests {
                 restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
                 silent_note: Arc::new(std::sync::Mutex::new(None)),
                 ended: Arc::new(AtomicBool::new(false)),
+                unloaded: Arc::new(AtomicBool::new(false)),
             }
         };
 
@@ -2173,6 +2349,42 @@ while True:
         path
     }
 
+    /// A python3 engine double that ignores every command — QUIT included — and survives its
+    /// stdin's EOF: only SIGTERM ends it. The terminate rung's real-process counterpart (Python's
+    /// `test_close_terminates_before_it_kills`: an engine that ignores QUIT is terminated first;
+    /// kill is the last resort).
+    fn stubborn_double() -> std::path::PathBuf {
+        // A unique file per call: tests run in parallel, and rewriting a script another test is
+        // exec'ing fails with ETXTBSY ("Text file busy", os error 26).
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("basalt_stubborn_double_{count}.py"));
+        std::fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import sys
+import time
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        # QUIT's stdin close reads EOF here: keep running — only SIGTERM ends this double.
+        time.sleep(0.05)
+        continue
+    # Every command is ignored, QUIT included: this double is the terminate rung's subject.
+"#,
+        )
+        .expect("writes the stubborn double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the stubborn double executable");
+        }
+        path
+    }
+
     /// The production `Engine` answers its control commands over a real process: the TRIM/VRAM/TRACE/
     /// CACHE CLEAR seams send their command over the engine's stdin and read the engine's reply back,
     /// parsed into the figures Python's `_vram_command`/`trace`/`clear_cache` return. This is the
@@ -2288,6 +2500,7 @@ while True:
             // the driver refused, and the engine woke itself back — asleep was never set.
             let error = EngineFacts::sleep(&engine, &|| Ok(()))
                 .expect_err("the driver cannot suspend here");
+            assert!(matches!(error, ControlFailure::Refused(_)), "{error:?}");
             assert!(!EngineFacts::asleep(&engine), "a failed suspend leaves the engine awake");
             assert!(
                 EngineFacts::trim(&engine).is_ok(),
@@ -2321,6 +2534,93 @@ while True:
         );
 
         engine.shutdown().await;
+    }
+
+    /// The production `Engine` unloads over a real process: `unload` sends QUIT, the child ends and
+    /// `unloaded` reads back true — Python's `unload` is the close plus the flag. The escalation is
+    /// real too: a double that ignores QUIT and survives its stdin's EOF is terminated (SIGTERM),
+    /// and the unload still succeeds — Python's `test_close_terminates_before_it_kills` over a real
+    /// child. `reap` collects a child that died behind the engine's back, and a parked engine's
+    /// `discard` kills it where it sleeps — no QUIT, no state back — then unloads it. `EngineStuck`
+    /// needs a child that survives SIGKILL (Python's D-state); no test double produces one, and
+    /// Python's own lifecycle tests mock that far too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_unloads_over_its_command_channel() {
+        let double = control_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        assert!(
+            EngineFacts::supports_unload(&engine),
+            "the production engine answers the unload seam"
+        );
+        assert!(!EngineFacts::unloaded(&engine), "a loaded engine is not unloaded");
+
+        // The unload: QUIT down the pipe, the child ends, the flag is set.
+        EngineFacts::unload(&engine).expect("the engine unloads");
+        assert!(EngineFacts::unloaded(&engine), "the unload sets the unloaded flag");
+        assert_eq!(
+            EngineFacts::alive(&engine),
+            Some(false),
+            "the child ended with the QUIT"
+        );
+        assert!(!engine.alive().await, "the engine's own alive check agrees");
+
+        // Python: `proc is None` — a second close is the no-op it is, and the flag stands.
+        EngineFacts::close(&engine).expect("the closed engine's close is a no-op");
+        assert!(EngineFacts::unloaded(&engine), "the no-op close keeps the flag");
+
+        // The terminate rung: a double that ignores QUIT is terminated, not killed — SIGTERM is
+        // enough, and the unload succeeds (Python's escalation, over a real child).
+        let stubborn = stubborn_double();
+        let other = start(&stubborn, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the stubborn double starts");
+        EngineFacts::unload(&other).expect("the stubborn engine unloads via the terminate rung");
+        assert!(
+            EngineFacts::unloaded(&other),
+            "the terminated engine reads back unloaded"
+        );
+
+        // The reap: a child that died behind the engine's back — the engine has not closed and the
+        // child is gone. The reap collects it; the unload flag stays false (Python: reap is not an
+        // unload), and the engine now reads as closed — a further close is the no-op.
+        let reaped_double = control_double();
+        let reaped = start(&reaped_double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the reaped double starts");
+        let _ = reaped.child.lock().await.start_kill();
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, reaped.child.lock().await.wait()).await;
+        EngineFacts::reap(&reaped).expect("the ended engine's child is reaped");
+        assert!(!EngineFacts::unloaded(&reaped), "the reap is not an unload");
+        EngineFacts::close(&reaped).expect("the reaped engine's close is a no-op");
+
+        // The discard of a parked engine: it is killed where it sleeps — no QUIT (its CUDA state is
+        // gone), no state back — and then unloaded, as Python's `discard` does.
+        if suspend::available() {
+            let parked_double = control_double();
+            let parked = start(&parked_double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+                .await
+                .expect("the parked double starts");
+            EngineFacts::sleep(&parked, &|| Ok(()))
+                .expect("the driver suspends the double");
+            assert!(EngineFacts::asleep(&parked), "the engine is parked");
+            EngineFacts::discard(&parked).expect("the parked engine discards");
+            assert!(
+                EngineFacts::unloaded(&parked),
+                "the discarded engine reads back unloaded"
+            );
+            assert_eq!(
+                EngineFacts::alive(&parked),
+                Some(false),
+                "the sleeping child was killed where it slept"
+            );
+            assert!(
+                !EngineFacts::asleep(&parked),
+                "the discard gives no state back: the engine is not asleep"
+            );
+        }
     }
 
     // -- GENT construction --------------------------------------------------
