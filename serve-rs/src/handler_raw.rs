@@ -782,11 +782,12 @@ pub async fn completions(
     // The logit bias is checked against the engine's vocabulary facts. Before the engine has started
     // there is nothing to check against, so it passes through unchecked, as Python's `checked_bias`
     // does with an unstarted engine.
-    let (info, batch) = match state.engines.get(index) {
-        Some(engine) => (Some(&engine.info), engine.batch()),
-        None => (None, 0),
-    };
-    match crate::logit_bias::checked(request.get("logit_bias"), info, batch) {
+    let info = state.engines.get(index).map(|engine| engine.info());
+    let batch = state
+        .engines
+        .get(index)
+        .map_or(0, |engine| engine.batch());
+    match crate::logit_bias::checked(request.get("logit_bias"), info.as_ref(), batch) {
         Ok(bias) => {
             sampling.insert(crate::logit_bias::REQUEST_KEY.to_string(), json!(bias));
         }

@@ -1168,7 +1168,7 @@ pub async fn messages(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
     let engine = state.engines[index].clone();
     let tokenizer = Arc::clone(&state.tokenizers[index]);
 
-    let prepared = match prepare_anthropic(&state, &model, engine.max_context, &req) {
+    let prepared = match prepare_anthropic(&state, &model, engine.max_context(), &req) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };

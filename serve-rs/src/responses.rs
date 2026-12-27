@@ -2678,7 +2678,7 @@ pub async fn responses(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
     let engine = state.engines[index].clone();
     let tokenizer = Arc::clone(&state.tokenizers[index]);
 
-    let prepared = match prepare_responses(&state, &model, engine.max_context, &req) {
+    let prepared = match prepare_responses(&state, &model, engine.max_context(), &req) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };

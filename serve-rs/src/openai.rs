@@ -888,7 +888,7 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
     let max_new = if requested > 0 {
         requested as u32
     } else {
-        engine.max_context.saturating_sub(CTX_SLACK) as u32
+        engine.max_context().saturating_sub(CTX_SLACK) as u32
     };
     // When the client left the cap to the server, the text may clip to the room that remains.
     let clip = requested == 0;
@@ -956,9 +956,10 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
     // The request's logit bias, refused when this engine cannot apply it — `checked_bias` in
     // handler_chat.py runs after the engine loads (line 54), because the engine reports its
     // vocabulary size and its slot-bias support in its INFO facts.
+    let info = engine.info();
     let bias = match logit_bias::checked(
         request.logit_bias.as_ref(),
-        Some(&engine.info),
+        Some(&info),
         engine.batch(),
     ) {
         Ok(bias) => bias,

@@ -61,6 +61,27 @@ const READY_TIMEOUT: Duration = Duration::from_secs(900);
 /// How long the engine gets to end after a QUIT before it is left to be reaped. Mirrors `QUIT_S`.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long `_abort_start` gives a child that never came up to exit (the `proc.wait(timeout=5)`
+/// of `process.py:460`).
+const ABORT_START_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long `restart` waits for a failed start's child to exit before blaming a still-releasing
+/// engine (the `proc.wait(timeout=60)` of `process.py:683`).
+const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long `exit_code` waits for an engine that is still running (the `proc.wait(timeout=5)` of
+/// `process.py:624`): a child that outlives it reads `None`, as Python's does.
+const EXIT_CODE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Python's `RESTART_RETRY_S` (`process.py:658`): the seconds between `restart()` tries, for the
+/// GPU/RAM the dead engine holds to be released. The engine carries it as a field so a test can
+/// shorten it, exactly as Python's lifecycle tests patch the class attribute.
+const RESTART_RETRY_S: f64 = 15.0;
+
+/// Python's `restart(tries=3)` default (`process.py:660`): the start-up attempts a restart makes
+/// when the caller states none.
+const RESTART_TRIES: i64 = 3;
+
 /// Prefix the engine prints on its informational fact lines.
 const INFO_PREFIX: &str = "INFO ";
 /// The line that ends start-up and carries the context size.
@@ -540,6 +561,28 @@ struct RunFigures {
     prompt_state: ProgressState,
 }
 
+/// Python's `self.spawn` (`process.py:293`): the spawn configuration kept "to start it again" —
+/// the engine's binary, its arguments and its working directory. `restart` re-launches from it.
+#[derive(Clone)]
+struct SpawnConfig {
+    engine_bin: PathBuf,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    /// Python's `self.log_path` (`process.py:296`): the engine's log file path, `None` when the
+    /// engine runs without one — its stderr then rides the log ring. The log file itself — the
+    /// rotation, the stamped writer and the narrator that fills `load_status` — lands with that
+    /// port; this engine keeps the path the way Python's constructor does.
+    log: Option<PathBuf>,
+}
+
+/// A failed start during a restart, with Python's `EngineStartError`'s two halves: the reason, and
+/// whether the program could not be started at all (Python's `self.proc is None` after `_launch`'s
+/// `OSError`, `process.py:403` — `process.py:680`: a retry cannot help).
+struct StartFailure {
+    message: String,
+    proc_none: bool,
+}
+
 /// A running engine process. Cloning is cheap (an `Arc` bump) and hands out another handle to the same
 /// process, so request handlers can hold a stable reference without borrowing shared state across awaits.
 ///
@@ -556,12 +599,38 @@ pub struct Engine {
     stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
     /// The child process, for shutdown.
     child: Arc<Mutex<Child>>,
-    /// The context size the engine reported at READY.
-    pub max_context: u64,
-    /// Whether the engine honours STOP mid-request.
-    pub can_stop: bool,
-    /// The engine's `INFO` facts gathered during start-up.
-    pub info: HashMap<String, String>,
+    /// The context size the engine reported at READY (Python's `self.max_context`,
+    /// `process.py:365`): zeroed before every launch and stated by the new READY. Python's
+    /// configured `--max-context` value (`process.py:334`) feeds `configured_ctx`, which the
+    /// panel reads — that port lands with the panel's.
+    max_context: Arc<AtomicU64>,
+    /// Whether the engine honours STOP mid-request (Python's `self.can_stop`, `process.py:336`):
+    /// False before every launch, stated by the new READY's `stop` word.
+    can_stop: Arc<AtomicBool>,
+    /// The engine's `INFO` facts (Python's `self.info`): emptied before every launch and gathered
+    /// from the new start-up's INFO lines. A restart restores the preserved facts over it
+    /// (`_restart`'s `setdefault` loop, `process.py:676`).
+    info: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// Python's `self.known_ctx` (`process.py:467`): the context the engine stated when it last
+    /// came up — it "survives a failed restart", so a restart that fails still reads the old
+    /// context (the service's `again` check). Set at every activation, never reset by `_start`.
+    known_ctx: Arc<AtomicU64>,
+    /// Python's `self.spawn` (`process.py:293`): the spawn configuration kept to start the engine
+    /// again — `restart` re-launches from it.
+    spawn: Arc<SpawnConfig>,
+    /// The server's log ring the engine's stderr feeds as `eng` (Python's `stderr_sink`, which
+    /// server.py sets). A restart's child feeds the same ring.
+    logs: Arc<crate::logbuf::LogBuffer>,
+    /// Python's `self.load_status` (`process_run.py:29`): the running load's progress from the
+    /// engine's log — the narrator fills it through `note_load` (`process_run.py:42`) while the
+    /// weights load, and `_restart` resets it (`process.py:670`). This engine runs without a log
+    /// file (its stderr rides the log ring), so the narrator never fills it and it reads the empty
+    /// dict Python's `log=None` engine carries.
+    load_status: Arc<std::sync::Mutex<Map<String, Value>>>,
+    /// Python's `RESTART_RETRY_S` (`process.py:658`), as f64 bits: the seconds between `restart()`
+    /// tries. A field so a test can shorten it, exactly as Python's lifecycle tests patch the
+    /// class attribute.
+    restart_retry_s: Arc<AtomicU64>,
     /// Python's `sleep_lock` (`process.py:300`): the lifecycle exchanges — sleep, wake, unload,
     /// close, discard — run one at a time. Python's lock is reentrant (discard takes it, then
     /// unload, then close); this port models that reentrancy with locked inner methods, so the
@@ -600,12 +669,30 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// The context size the engine reported at READY (Python's `self.max_context`).
+    pub fn max_context(&self) -> u64 {
+        self.max_context.load(Ordering::SeqCst)
+    }
+
+    /// Whether the engine honours STOP mid-request (Python's `self.can_stop`).
+    pub fn can_stop(&self) -> bool {
+        self.can_stop.load(Ordering::SeqCst)
+    }
+
+    /// The engine's `INFO` facts (Python's `self.info`), as the handler's logit-bias check reads
+    /// them; the service's reads go through [`EngineFacts::info`].
+    pub fn info(&self) -> HashMap<String, String> {
+        self.info.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     /// The engine's batch slots: the `batch_slots` INFO fact it reported at start-up (0 when it did
     /// not: one request at a time). Mirrors `ProcessEngine.batch`, which `serve/engine/process.py`
     /// sets from the same fact at start-up; the INFO facts arrive as strings, so this parses the one
     /// that is a slot count.
     pub fn batch(&self) -> usize {
         self.info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get("batch_slots")
             .and_then(|slots| slots.parse().ok())
             .unwrap_or(0)
@@ -615,7 +702,12 @@ impl Engine {
     /// the engine states as `INFO text_prompt=1`). An engine that does not state it takes ids only, and
     /// a text prompt resolves to ids before it is sent.
     fn takes_text_prompt(&self) -> bool {
-        match self.info.get("text_prompt") {
+        match self
+            .info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("text_prompt")
+        {
             Some(value) => match value.parse::<i64>() {
                 Ok(count) => count != 0,
                 // A non-numeric fact is Python's truthy non-empty string.
@@ -1033,7 +1125,7 @@ fn reply_figures(line: &str) -> Map<String, Value> {
 impl EngineFacts for Engine {
     /// The context size the engine reported at READY (Python's `engine.max_context`).
     fn max_context(&self) -> u64 {
-        self.max_context
+        self.max_context()
     }
 
     /// The engine's slot count (Python's `engine.batch`): the `batch_slots` INFO fact it reported at
@@ -1047,18 +1139,18 @@ impl EngineFacts for Engine {
     /// strings.
     fn info(&self) -> Option<Map<String, Value>> {
         let mut info = Map::new();
-        for (key, value) in &self.info {
+        for (key, value) in self.info.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             info.insert(key.clone(), Value::String(value.clone()));
         }
         Some(info)
     }
 
-    /// The context the engine states when it has not stated `max_context` (Python's
-    /// `getattr(engine, "known_ctx", 0)`). serve/engine/process.py sets `self.known_ctx =
-    /// self.max_context` so the context survives a failed restart, and this engine's `max_context`
-    /// is stable for its lifetime, so the two are the same.
+    /// The context the engine stated when it last came up (Python's `self.known_ctx`,
+    /// `process.py:467`): `_activate` sets it from the READY's context and `_start` never resets
+    /// it, so it survives a failed restart — the service's `again` check reads it to tell a first
+    /// load from a load after the engine died.
     fn known_ctx(&self) -> u64 {
-        self.max_context
+        self.known_ctx.load(Ordering::SeqCst)
     }
 
     /// Python's `ProcessEngine.generate` driving `_generate_once`: bridge one pass to
@@ -1460,6 +1552,426 @@ impl EngineFacts for Engine {
             self.control_command(&command, "VRAM", VRAM_REPLY_PREFIX, VRAM_TIMEOUT_S, true)?;
         Ok(reply_figures(&reply))
     }
+
+    /// Python's `engine.restart(tries=...)` (`process.py:660`): start the engine again after it
+    /// died — a start that exits before READY is retried, `RESTART_RETRY_S` apart, for the GPU/RAM
+    /// the dead engine holds to be released. `None` tries is the engine's own default (3). The
+    /// `Err` is Python's `EngineStartError` — and the `EngineStuck` the close and the exit waits
+    /// raise — which read as the `ServerFailure` family here.
+    fn restart(&self, tries: Option<i64>) -> Result<(), ServerFailure> {
+        // Python: `with self.sleep_lock: self._restart(tries)`.
+        let _sleep_guard = self.sleep_guard();
+        let tries = tries.unwrap_or(RESTART_TRIES);
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(async { self.restart_body(tries).await })
+        })
+    }
+
+    /// Python's `engine.vram(reserve_mib)` re-applied after a restart (the service's
+    /// `_ensure_loaded` re-applies the last reserve): resize the expert cache to leave
+    /// `reserve_mib` free. Python's caller catches `(ValueError, EngineDied)`; both read as the
+    /// `ServerFailure` family's `Err` here, the engine's refusal and the death family's message
+    /// riding in `EngineDied`.
+    fn apply_vram_reserve(&self, reserve_mib: i64) -> Result<(), ServerFailure> {
+        self.vram(Some(reserve_mib))
+            .map(|_| ())
+            .map_err(|failure| match failure {
+                ControlFailure::Engine(failure) => failure,
+                // Python's `ValueError` (an ERR reply) and the VRAM family's timeout death.
+                ControlFailure::Refused(message) | ControlFailure::Timeout(message) => {
+                    ServerFailure::EngineDied(message)
+                }
+                // Python catches `ValueError` here too: a RamShort's message is its `str()`.
+                ControlFailure::Ram(ram) => ServerFailure::EngineDied(ram.to_string()),
+            })
+    }
+
+    /// Python's `engine.log_path` (`process.py:296`): the engine's log file path, `None` when the
+    /// engine runs without one — its stderr then rides the log ring. The log file itself — the
+    /// rotation, the stamped writer and the narrator that fills `load_status` — lands with that
+    /// port; this engine keeps the path the way Python's constructor does.
+    fn log_path(&self) -> Option<String> {
+        self.spawn.log.as_ref().map(|path| path.display().to_string())
+    }
+
+    /// Python's `engine.exit_code` (`process.py:619`): the exit code of an engine that ended —
+    /// `proc.wait(timeout=5)`, negative for a signal death as Python's `returncode` is — and
+    /// `None` while it runs or the wait gives up. Python's cleared `proc` (a closed engine) reads
+    /// `None` there; this engine keeps its child for the post-mortem reads (`death_note`, the
+    /// service's death line), so a closed engine reads its reaped child's status — and the service
+    /// reads `exit_code` only for an engine that ended mid-request (its `unloaded` branch precedes
+    /// it), the path where the two agree.
+    fn exit_code(&self) -> Option<i64> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut child = self.child.lock().await;
+                // Python: `proc.wait(timeout=5)` — an already-ended child reads its status at once.
+                match child.try_wait() {
+                    Ok(Some(status)) => Some(py_exit_status(&status)),
+                    Ok(None) => {
+                        match tokio::time::timeout(EXIT_CODE_TIMEOUT, child.wait()).await {
+                            Ok(Ok(status)) => Some(py_exit_status(&status)),
+                            // Python: `except subprocess.TimeoutExpired: return None`.
+                            _ => None,
+                        }
+                    }
+                    Err(_) => None,
+                }
+            })
+        })
+    }
+
+    /// Python's `engine.load_status` (`process_run.py:29`, reached through the engine's `_run_field`
+    /// delegation, `process.py:177`): the running load's progress from the engine's log — the
+    /// narrator fills it through `note_load` (`process_run.py:42`) while the weights load, and
+    /// `_restart` resets it (`process.py:670`). This engine runs without a log file (its stderr
+    /// rides the log ring), so the narrator never fills it and it reads the empty dict Python's
+    /// `log=None` engine carries — the service's `or {}` reads it as no figures.
+    fn load_status(&self) -> Option<Map<String, Value>> {
+        Some(self.load_status.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The restart ladder (Python's `_start`/`_activate`/`_restart`, `process.py:325-697`)
+//
+// Python's `restart` closes the engine and starts it again: a start that exits before READY is
+// retried, for the GPU/RAM the dead engine holds to be released. The launch half
+// (`spawn_engine`) is the start-up half of [`start`] and Python's `_launch`; `relaunch` is
+// `_start`'s reset plus `_activate`; `restart_body` is `_restart`. `starting`/`loading` (Python's
+// `prepare()` 503 flags) and the `slot_cv` notify that wakes the requests waiting through the
+// restart have no seam in this port — the service's own flags answer the 503, and the batched
+// path's admission is what waits on `slot_cv` — so only the engine's own state resets here.
+// ---------------------------------------------------------------------------
+
+/// The child a launch produced: the process, its stdin, and the lifetime reader's channel.
+struct Spawned {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: mpsc::Receiver<EngineLine>,
+}
+
+/// Python's `flag_value` (`serve/engine/flags.py:10`): the word after the last `flag`; `None` when
+/// absent or when no word follows.
+fn flag_value<'a>(words: &'a [String], flag: &str) -> Option<&'a str> {
+    words
+        .iter()
+        .rposition(|word| word == flag)
+        .and_then(|index| words.get(index + 1))
+        .map(String::as_str)
+}
+
+/// Python's `flag_int` (`serve/engine/flags.py:16`): the whole number after the last `flag`; `None`
+/// when absent or when the word is not one (`8k`) — the engine refuses that value by name, so the
+/// server must not stop on it first.
+fn flag_int(words: &[String], flag: &str) -> Option<i64> {
+    flag_value(words, flag)?.parse().ok()
+}
+
+/// The child's exit code the way Python's `Popen.wait()` returns it (`returncode`): the exit code,
+/// or the negative signal that ended it on a signal death.
+fn py_exit_status(status: &std::process::ExitStatus) -> i64 {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => i64::from(code),
+        None => -i64::from(status.signal().unwrap_or(0)),
+    }
+}
+
+/// The launch half of a start (Python's `_launch`, `process.py:394`): spawn
+/// `engine_bin --serve <args>`, take the pipes, and start the stderr pump and the lifetime stdout
+/// reader. The `Err` is Python's `EngineStartError` for a program that could not be started
+/// (`_launch`'s `OSError` path, `process.py:403`): the process stays None, so a restart's retry
+/// cannot help.
+async fn spawn_engine(
+    engine_bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    logs: Arc<crate::logbuf::LogBuffer>,
+) -> Result<Spawned, String> {
+    let mut command = Command::new(engine_bin);
+    command
+        .arg("--serve")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+
+    // ETXTBSY ("Text file busy", os error 26): the engine binary was just written by this
+    // process, and the kernel has not finished releasing the write reference on it yet — the
+    // release is deferred past the write's close, so an immediate exec can still see the file
+    // busy. Give the kernel a moment and retry, a few times at most.
+    let mut spawned = command.spawn();
+    for _ in 1..5 {
+        let busy = matches!(&spawned, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY));
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawned = command.spawn();
+    }
+    let mut child = spawned.map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
+    let stdout = child.stdout.take().ok_or("engine stdout was not piped")?;
+    let stdin = child.stdin.take().ok_or("engine stdin was not piped")?;
+    let stderr = child.stderr.take().ok_or("engine stderr was not piped")?;
+
+    // The engine's stderr feeds the log ring as `eng` for the lifetime of the process (Python's
+    // `err_pump` + `ProcessEngine.stderr_sink`). It ends when the engine exits and the pipe closes.
+    spawn_stderr_pump(stderr, logs.clone());
+
+    // One task drains the engine's stdout into a channel for the lifetime of the process. During start-up
+    // `wait_for_ready` consumes it up to READY; afterwards the same task keeps feeding the channel and the
+    // request in flight reads from it (see `Engine::generate`).
+    let (sender, receiver) = mpsc::channel::<EngineLine>(ENGINE_LINE_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        loop {
+            match reader.next_line().await {
+                Ok(Some(line)) => {
+                    if sender.send(parse_line(&line)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let _ = sender.send(EngineLine::Eof).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    Ok(Spawned {
+        child,
+        stdin,
+        stdout_rx: receiver,
+    })
+}
+
+impl Engine {
+    /// Python's `_start` + `_activate` (`process.py:325`, `:465`) for a restart: reset the
+    /// engine's state to a fresh run, launch the engine again, wait for its READY, and activate
+    /// it — the new generation's facts, the bumped generation, the STATS line. The `Err` carries
+    /// Python's `EngineStartError` reason and whether the program could not be started at all
+    /// (Python's `self.proc is None` — a retry cannot help, `process.py:680`).
+    async fn relaunch(&self) -> Result<(), StartFailure> {
+        // Python's `_start` reset (process.py:327-343): a fresh run — the engine not loaded, the
+        // figures of the run that ended cleared, and the run's state reset. `unloaded` is `lazy`
+        // (`False` here: a restart loads); the new `EngineRun`'s fresh `load_status`
+        // (`process_run.py:29`) and cleared `silent_note` (27) are the engine's.
+        self.asleep.store(false, Ordering::SeqCst);
+        *self.parked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.restore_s.store(0.0f64.to_bits(), Ordering::SeqCst);
+        *self.silent_note.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.load_status.lock().unwrap_or_else(|e| e.into_inner()) = Map::new();
+        {
+            let mut figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+            // Python: `self.last = {}`, `self.prefill_tok_s_mean = None`, `self.progress = None`
+            // (process.py:337-343). The durable rebind counter (`last_gen`) is this port's own:
+            // the counter it stamps must outlive the run it stamped.
+            figs.last = None;
+            figs.progress = None;
+            figs.prefill_tok_s_mean = None;
+        }
+        self.unloaded.store(false, Ordering::SeqCst);
+        // Python: `self.max_context = 0` before the launch (`process.py:365`) — the configured
+        // `--max-context` value (334) feeds `configured_ctx`, which the panel reads; that port
+        // lands with the panel's. The new READY states the engine's own context below.
+        self.max_context.store(0, Ordering::SeqCst);
+        self.can_stop.store(false, Ordering::SeqCst);
+        *self.info.lock().unwrap_or_else(|e| e.into_inner()) = HashMap::new();
+
+        // The launch (Python's `_launch` + the lifetime reader): the new child is the engine's
+        // from now on, before READY (Python: `with self.slot_cv: self.proc = proc`, `process.py:401`).
+        let Spawned {
+            child,
+            stdin,
+            stdout_rx,
+        } = match spawn_engine(
+            &self.spawn.engine_bin,
+            &self.spawn.args,
+            self.spawn.cwd.as_deref(),
+            Arc::clone(&self.logs),
+        )
+        .await
+        {
+            Ok(spawned) => spawned,
+            // Python: `_launch`'s `OSError` — `self.proc` stays None; a retry cannot help.
+            Err(message) => return Err(StartFailure { message, proc_none: true }),
+        };
+        {
+            *self.child.lock().await = child;
+            *self.stdin.lock().await = stdin;
+            *self.stdout_rx.lock().await = stdout_rx;
+        }
+
+        // Python's `_wait_ready` (process.py:416): the new engine's start-up lines.
+        let (max_context, can_stop, info) = {
+            let mut receiver = self.stdout_rx.lock().await;
+            match wait_for_ready(&mut receiver).await {
+                Ok(values) => values,
+                Err(message) => {
+                    // Python's `_abort_start(kill=True)` (process.py:369/451): the start-up lines
+                    // ended without READY — end the child that never came up, so the retry starts
+                    // a fresh one. The engine is over until the next activation.
+                    self.abort_start().await;
+                    return Err(StartFailure {
+                        message,
+                        proc_none: false,
+                    });
+                }
+            }
+        };
+
+        // Python's `_activate` (process.py:465): the engine's state for its new generation.
+        // `known_ctx` survives a failed restart (467); the facts the new start-up gathered stand.
+        self.max_context.store(max_context, Ordering::SeqCst);
+        self.can_stop.store(can_stop, Ordering::SeqCst);
+        *self.info.lock().unwrap_or_else(|e| e.into_inner()) = info;
+        self.known_ctx.store(max_context, Ordering::SeqCst);
+        // Python: the asked-vs-granted words (469-474) — "a solo engine has no batch_slots word
+        // but can still serve one request" (`self.batch or 1`).
+        let asked = flag_int(&self.spawn.args, "--max-running").unwrap_or(0);
+        if asked != 0 {
+            let batch = self.batch();
+            let granted = batch.max(1);
+            let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+            info.insert("batch_slots_asked".to_string(), asked.to_string());
+            info.insert("batch_slots_granted".to_string(), granted.to_string());
+            if granted as i64 != asked {
+                let runs = if batch != 0 {
+                    batch.to_string()
+                } else {
+                    "one".to_string()
+                };
+                println!(
+                    "[server] warning: {asked} running requests asked, the engine runs {runs}"
+                );
+            }
+        }
+        // Python: `self.ran_slots = self.batch or 1` and the slot arrays (475-491) — the slot
+        // bookkeeping is the ported `SlotState`, which the batched path reinitialises per
+        // generation; a solo engine's single slot needs no reinitialisation here.
+        // Python: `with self.slot_cv: self.ended = False; ...; self.gen += 1` (494-497).
+        self.ended.store(false, Ordering::SeqCst);
+        self.gen.fetch_add(1, Ordering::SeqCst);
+        // Python's `_activate` tail (498-503): the console's figures from now on — a best-effort
+        // STATS line; an engine that will not take it is not this call's problem. The first
+        // activation (`start`) does not write it yet — that rides with the batched path, whose
+        // console figures the STATS line switches on.
+        {
+            let mut stdin = self.stdin.lock().await;
+            let _ = stdin.write_all(b"STATS\n").await;
+            let _ = stdin.flush().await;
+        }
+        Ok(())
+    }
+
+    /// Python's `_abort_start` (`process.py:451`): the engine is over — a start that never reached
+    /// READY — and the child that never came up is ended (best effort, 5 s) so a retry starts a
+    /// fresh one. Python's `self._run.release()` — the run's reader shutdown — lands with the run's
+    /// port; this engine's lifetime reader ends when the child's pipe closes.
+    async fn abort_start(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        let mut child = self.child.lock().await;
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(ABORT_START_TIMEOUT, child.wait()).await;
+    }
+
+    /// Python's `_restart` (`process.py:665`): close the engine, then try to start it again — a
+    /// start that exits before READY is retried `tries` times, `RESTART_RETRY_S` apart, for the
+    /// GPU/RAM the dead engine holds to be released. A start error whose program could not be
+    /// started at all (the spawn failed — Python's `self.proc is None`) is raised as it is; an
+    /// engine still releasing after its exit wait is `EngineStuck`; the last try's error, and an
+    /// engine that refused its settings (`SETTINGS_REFUSED_EXIT` — so would a retry), are raised as
+    /// they are. The preserved INFO facts — every non-`batch_slots` one ("a solo start omits
+    /// batch_slots and a full grant omits the reason for a reduction", `process.py:666`) — are
+    /// restored over the new engine's with `setdefault`, exactly as Python's does.
+    async fn restart_body(&self, tries: i64) -> Result<(), ServerFailure> {
+        // Python: `info = {k: v for k, v in self.info.copy().items()
+        //          if not k.startswith("batch_slots")}`.
+        let preserved: HashMap<String, String> = self
+            .info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(key, _)| !key.starts_with("batch_slots"))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        // Python: `self.starting = True` (prepare() answers 503 meanwhile) and
+        // `self.loading, self.load_status = True, {}` — `starting`/`loading` have no seam in this
+        // port (the service's own flags answer the 503); the load status reset is the engine's.
+        *self.load_status.lock().unwrap_or_else(|e| e.into_inner()) = Map::new();
+        // Python: `self.close()` — the engine is over before it starts again; its `EngineStuck`
+        // (a child still releasing) is this call's, as Python's propagates out of the `try`.
+        self.close_locked().await.map_err(ServerFailure::EngineStuck)?;
+        for attempt in 0..tries {
+            match self.relaunch().await {
+                Ok(()) => {
+                    // Python: `for key, value in info.items(): self.info.setdefault(key, value)` —
+                    // the preserved facts stand where the new engine states none.
+                    let mut info = self.info.lock().unwrap_or_else(|e| e.into_inner());
+                    for (key, value) in &preserved {
+                        info.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                    return Ok(());
+                }
+                Err(failure) if failure.proc_none => {
+                    // Python: `if self.proc is None: raise` — the program could not be started: a
+                    // retry cannot help.
+                    return Err(ServerFailure::EngineStartError {
+                        message: failure.message,
+                        log: self.spawn.log.as_ref().map(|path| path.display().to_string()),
+                        shown: false,
+                    });
+                }
+                Err(failure) => {
+                    // Python: `self.proc.wait(timeout=60)` — the dead child's exit is waited for,
+                    // so the retry does not race the GPU/RAM release.
+                    let status = {
+                        let mut child = self.child.lock().await;
+                        match tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait()).await {
+                            Ok(Ok(status)) => Some(status),
+                            // Python: `except (TimeoutExpired, OSError): pass`, then
+                            // `if self.proc.poll() is None: raise EngineStuck(...)`.
+                            _ => None,
+                        }
+                    };
+                    let Some(status) = status else {
+                        return Err(ServerFailure::EngineStuck(
+                            "the engine is still releasing GPU/RAM; retry starting after it exits"
+                                .to_string(),
+                        ));
+                    };
+                    let code = py_exit_status(&status);
+                    if attempt + 1 == tries || code == crate::errors::SETTINGS_REFUSED_EXIT as i64 {
+                        // Python: `if i == tries - 1 or self.proc.returncode ==
+                        // SETTINGS_REFUSED_EXIT: raise` — refused its settings: so would a retry.
+                        return Err(ServerFailure::EngineStartError {
+                            message: failure.message,
+                            log: self.spawn.log.as_ref().map(|path| path.display().to_string()),
+                            shown: false,
+                        });
+                    }
+                    // Python: the warning, then the wait for the GPU/RAM to be released. Its
+                    // `{RESTART_RETRY_S:g}` renders as Rust's Display for the same value
+                    // (15.0 prints 15 in both).
+                    let retry_s = f64::from_bits(self.restart_retry_s.load(Ordering::SeqCst));
+                    println!(
+                        "[server] warning: the engine did not start (try {} of {}): {}; retrying in {} s",
+                        attempt + 1, tries, failure.message, retry_s
+                    );
+                    tokio::time::sleep(Duration::from_secs_f64(retry_s)).await;
+                }
+            }
+        }
+        // Python: `for i in range(tries)` with `tries == 0` runs no try at all — the engine is
+        // closed and nothing is raised.
+        Ok(())
+    }
 }
 
 impl Engine {
@@ -1543,8 +2055,8 @@ impl Engine {
             run: &run,
             is_current: &is_current,
             death_note: &death_note,
-            can_stop: self.can_stop,
-            max_context: self.max_context as i64,
+            can_stop: self.can_stop(),
+            max_context: self.max_context() as i64,
             silence_s: ENGINE_SILENCE_S,
             text_prompt: self.takes_text_prompt(),
         };
@@ -1574,78 +2086,54 @@ impl Engine {
 /// Spawn `engine_bin --serve <args>` and wait for its READY line.
 ///
 /// `cwd` is the engine's working directory (the config's directory, so relative paths such as the expert
-/// profile resolve); `None` inherits the server's. The engine's stderr is piped into `logs` as `eng`
-/// (Python's `err_pump` feeding `ProcessEngine.stderr_sink`); its stdout is the protocol channel.
+/// profile resolve); `None` inherits the server's. `log` is the engine's log file path
+/// (Python's `self.log_path`, `process.py:296`), kept for the `log_path` seam and the start
+/// errors; `None` runs the engine without one — its stderr then rides the log ring. The log file
+/// itself — the rotation, the stamped writer and the narrator that fills `load_status` — lands
+/// with that port. The engine's stderr is piped into `logs` as `eng` (Python's `err_pump` feeding
+/// `ProcessEngine.stderr_sink`); its stdout is the protocol channel.
 pub async fn start(
     engine_bin: &Path,
     args: &[String],
     cwd: Option<&Path>,
+    log: Option<&Path>,
     logs: Arc<crate::logbuf::LogBuffer>,
 ) -> Result<Engine, String> {
-    let mut command = Command::new(engine_bin);
-    command
-        .arg("--serve")
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(dir) = cwd {
-        command.current_dir(dir);
-    }
+    let Spawned {
+        mut child,
+        stdin,
+        stdout_rx,
+    } = spawn_engine(engine_bin, args, cwd, Arc::clone(&logs)).await?;
 
-    // ETXTBSY ("Text file busy", os error 26): the engine binary was just written by this
-    // process, and the kernel has not finished releasing the write reference on it yet — the
-    // release is deferred past the write's close, so an immediate exec can still see the file
-    // busy. Give the kernel a moment and retry, a few times at most.
-    let mut spawned = command.spawn();
-    for _ in 1..5 {
-        let busy = matches!(&spawned, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY));
-        if !busy {
-            break;
+    let mut receiver = stdout_rx;
+    let (max_context, can_stop, info) = match wait_for_ready(&mut receiver).await {
+        Ok(values) => values,
+        Err(message) => {
+            // Python's `_abort_start(kill=True)` on a start that never reached READY
+            // (`process.py:369`): end the child that never came up, so a retry — the first start's
+            // or a restart's — starts a fresh one.
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(ABORT_START_TIMEOUT, child.wait()).await;
+            return Err(message);
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        spawned = command.spawn();
-    }
-    let mut child = spawned.map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
-    let stdout = child.stdout.take().ok_or("engine stdout was not piped")?;
-    let stdin = child.stdin.take().ok_or("engine stdin was not piped")?;
-    let stderr = child.stderr.take().ok_or("engine stderr was not piped")?;
-
-    // The engine's stderr feeds the log ring as `eng` for the lifetime of the process (Python's
-    // `err_pump` + `ProcessEngine.stderr_sink`). It ends when the engine exits and the pipe closes.
-    spawn_stderr_pump(stderr, logs.clone());
-
-    // One task drains the engine's stdout into a channel for the lifetime of the process. During start-up
-    // `wait_for_ready` consumes it up to READY; afterwards the same task keeps feeding the channel and the
-    // request in flight reads from it (see `Engine::generate`).
-    let (sender, mut receiver) = mpsc::channel::<EngineLine>(ENGINE_LINE_CHANNEL_CAPACITY);
-    tokio::spawn(async move {
-        let mut reader = BufReader::new(stdout).lines();
-        loop {
-            match reader.next_line().await {
-                Ok(Some(line)) => {
-                    if sender.send(parse_line(&line)).await.is_err() {
-                        break;
-                    }
-                }
-                Ok(None) | Err(_) => {
-                    let _ = sender.send(EngineLine::Eof).await;
-                    break;
-                }
-            }
-        }
-    });
-
-    let (max_context, can_stop, info) = wait_for_ready(&mut receiver).await?;
+    };
 
     Ok(Engine {
         request_lock: Arc::new(Mutex::new(())),
         stdin: Arc::new(Mutex::new(stdin)),
         stdout_rx: Arc::new(Mutex::new(receiver)),
         child: Arc::new(Mutex::new(child)),
-        max_context,
-        can_stop,
-        info,
+        max_context: Arc::new(AtomicU64::new(max_context)),
+        can_stop: Arc::new(AtomicBool::new(can_stop)),
+        info: Arc::new(std::sync::Mutex::new(info)),
+        known_ctx: Arc::new(AtomicU64::new(max_context)),
+        spawn: Arc::new(SpawnConfig {
+            engine_bin: engine_bin.to_path_buf(),
+            args: args.to_vec(),
+            cwd: cwd.map(PathBuf::from),
+            log: log.map(PathBuf::from),
+        }),
+        logs: Arc::clone(&logs),
         sleep_lock: Arc::new(std::sync::Mutex::new(())),
         asleep: Arc::new(AtomicBool::new(false)),
         parked: Arc::new(std::sync::Mutex::new(None)),
@@ -1654,6 +2142,8 @@ pub async fn start(
         ended: Arc::new(AtomicBool::new(false)),
         unloaded: Arc::new(AtomicBool::new(false)),
         run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+        load_status: Arc::new(std::sync::Mutex::new(Map::new())),
+        restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
         gen: Arc::new(AtomicU64::new(1)),
         console: Arc::new(ConsoleLines::new()),
     })
@@ -1955,6 +2445,8 @@ impl VisionEngine for Engine {
     /// numerically, matching Python's `info_facts`, which stores integers as integers.
     fn registers_media(&self) -> bool {
         self.info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .get("media_cache")
             .and_then(|value| value.parse::<i64>().ok())
             == Some(1)
@@ -1962,7 +2454,11 @@ impl VisionEngine for Engine {
 
     /// The engine's video capability from its start lines (Python's `EngineVision.video_state`).
     fn video_state(&self) -> Option<String> {
-        self.info.get("video").cloned()
+        self.info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("video")
+            .cloned()
     }
 }
 
@@ -2131,9 +2627,17 @@ mod tests {
             stdin: Arc::new(Mutex::new(stdin)),
             stdout_rx: Arc::new(Mutex::new(receiver)),
             child: Arc::new(Mutex::new(child)),
-            max_context: 0,
-            can_stop: false,
-            info,
+            max_context: Arc::new(AtomicU64::new(0)),
+            can_stop: Arc::new(AtomicBool::new(false)),
+            info: Arc::new(std::sync::Mutex::new(info)),
+            known_ctx: Arc::new(AtomicU64::new(0)),
+            spawn: Arc::new(SpawnConfig {
+                engine_bin: PathBuf::from("sleep"),
+                args: Vec::new(),
+                cwd: None,
+                log: None,
+            }),
+            logs: Arc::new(crate::logbuf::LogBuffer::new()),
             sleep_lock: Arc::new(std::sync::Mutex::new(())),
             asleep: Arc::new(AtomicBool::new(false)),
             parked: Arc::new(std::sync::Mutex::new(None)),
@@ -2142,6 +2646,8 @@ mod tests {
             ended: Arc::new(AtomicBool::new(false)),
             unloaded: Arc::new(AtomicBool::new(false)),
             run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+            load_status: Arc::new(std::sync::Mutex::new(Map::new())),
+            restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
             gen: Arc::new(AtomicU64::new(1)),
             console: Arc::new(ConsoleLines::new()),
         };
@@ -2192,9 +2698,17 @@ mod tests {
                 stdin: Arc::new(Mutex::new(stdin)),
                 stdout_rx: Arc::new(Mutex::new(receiver)),
                 child: Arc::new(Mutex::new(child)),
-                max_context,
-                can_stop: false,
-                info,
+                max_context: Arc::new(AtomicU64::new(max_context)),
+                can_stop: Arc::new(AtomicBool::new(false)),
+                info: Arc::new(std::sync::Mutex::new(info)),
+                known_ctx: Arc::new(AtomicU64::new(max_context)),
+                spawn: Arc::new(SpawnConfig {
+                    engine_bin: PathBuf::from("sleep"),
+                    args: Vec::new(),
+                    cwd: None,
+                    log: None,
+                }),
+                logs: Arc::new(crate::logbuf::LogBuffer::new()),
                 sleep_lock: Arc::new(std::sync::Mutex::new(())),
                 asleep: Arc::new(AtomicBool::new(false)),
                 parked: Arc::new(std::sync::Mutex::new(None)),
@@ -2203,6 +2717,8 @@ mod tests {
                 ended: Arc::new(AtomicBool::new(false)),
                 unloaded: Arc::new(AtomicBool::new(false)),
                 run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+                load_status: Arc::new(std::sync::Mutex::new(Map::new())),
+                restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
                 gen: Arc::new(AtomicU64::new(1)),
                 console: Arc::new(ConsoleLines::new()),
             }
@@ -2390,7 +2906,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_serves_tokens_through_the_generate_bridge() {
         let double = engine_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the engine double starts and reports READY");
 
@@ -2564,7 +3080,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_answers_control_commands_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the engine double starts and reports READY");
 
@@ -2614,7 +3130,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_sleeps_and_wakes_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the engine double starts and reports READY");
 
@@ -2680,7 +3196,7 @@ while True:
         // The failed wake, on any machine: an engine that never slept has no GPU state to restore —
         // the driver refuses, the engine is ended, and its death note is the failed wake (Python's
         // `wake` failure path), exactly as a state that cannot come back ends it.
-        let other = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let other = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("a second engine double starts");
         let died = EngineFacts::wake(&other, &|_parked| None)
@@ -2716,7 +3232,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_unloads_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the engine double starts and reports READY");
 
@@ -2743,7 +3259,7 @@ while True:
         // The terminate rung: a double that ignores QUIT is terminated, not killed — SIGTERM is
         // enough, and the unload succeeds (Python's escalation, over a real child).
         let stubborn = stubborn_double();
-        let other = start(&stubborn, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let other = start(&stubborn, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the stubborn double starts");
         EngineFacts::unload(&other).expect("the stubborn engine unloads via the terminate rung");
@@ -2756,7 +3272,7 @@ while True:
         // child is gone. The reap collects it; the unload flag stays false (Python: reap is not an
         // unload), and the engine now reads as closed — a further close is the no-op.
         let reaped_double = control_double();
-        let reaped = start(&reaped_double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let reaped = start(&reaped_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the reaped double starts");
         let _ = reaped.child.lock().await.start_kill();
@@ -2769,7 +3285,7 @@ while True:
         // gone), no state back — and then unloaded, as Python's `discard` does.
         if suspend::available() {
             let parked_double = control_double();
-            let parked = start(&parked_double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            let parked = start(&parked_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
                 .await
                 .expect("the parked double starts");
             EngineFacts::sleep(&parked, &|| Ok(()))
@@ -2831,7 +3347,7 @@ while sys.stdin.readline():
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_reports_its_run_figures_from_real_replies() {
         let double = progress_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the progress double starts and reports READY");
 
@@ -2936,7 +3452,7 @@ while sys.stdin.readline():
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_feeds_its_console_from_real_slot_lines() {
         let double = console_double();
-        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
             .await
             .expect("the console double starts and reports READY");
 
@@ -2991,6 +3507,219 @@ while sys.stdin.readline():
             "the per-position accept rates: {row}"
         );
         engine.shutdown().await;
+    }
+
+    /// A python3 engine double that counts its launches in a marker file and misbehaves on a chosen
+    /// launch: launch `fail_on` exits before READY (a start that exits before READY — what Python's
+    /// `restart` retries), launch `refuse_on` exits `SETTINGS_REFUSED_EXIT` before READY (a settings
+    /// refusal — what Python's `restart` raises as it is, without retrying). `0` means "never".
+    /// Every other launch is a clean start-up. Returns the script and its marker file.
+    fn counting_double(fail_on: i64, refuse_on: i64) -> (std::path::PathBuf, std::path::PathBuf) {
+        // A unique file per call: tests run in parallel, and rewriting a script another test is
+        // exec'ing fails with ETXTBSY ("Text file busy", os error 26).
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stem = format!("basalt_counting_double_{}_{count}", std::process::id());
+        let path = std::env::temp_dir().join(format!("{stem}.py"));
+        let marker = std::env::temp_dir().join(format!("{stem}.count"));
+        std::fs::write(
+            &path,
+            format!(
+                r#"#!/usr/bin/env python3
+import os
+import sys
+marker = "{marker}"
+count = 0
+if os.path.exists(marker):
+    count = int(open(marker).read())
+count += 1
+open(marker, "w").write(str(count))
+if count == {fail_on}:
+    sys.exit(1)
+if count == {refuse_on}:
+    sys.exit(78)
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line or line.strip() == "QUIT":
+        break
+"#,
+                marker = marker.display(),
+                fail_on = fail_on,
+                refuse_on = refuse_on,
+            ),
+        )
+        .expect("writes the counting double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the counting double executable");
+        }
+        (path, marker)
+    }
+
+    /// The production `Engine`'s lifecycle seams over a real child: `restart` closes the engine and
+    /// starts it again — the new generation answers its command channel — and a start that exits
+    /// before READY is retried (the retry wait shortened here), while a settings refusal
+    /// (`SETTINGS_REFUSED_EXIT`) is raised as it is, unretried. `apply_vram_reserve` re-applies the
+    /// VRAM reserve over the command channel; `log_path` reads back the engine's log (None when it
+    /// runs without one); `exit_code` reads None while the engine runs and the ended child's status
+    /// after — negative for a signal death, as Python's `returncode` is; `load_status` degrades to
+    /// the empty map Python's log=None engine carries (its narrator lands with the log port).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_lifecycle_seams_work_over_a_real_child() {
+        let logs = Arc::new(crate::logbuf::LogBuffer::new());
+        let double = control_double();
+        let engine = start(&double, &[], None, None, Arc::clone(&logs))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // The first generation: its facts come from the real start-up handshake.
+        assert_eq!(
+            EngineFacts::gen(&engine),
+            Some(1),
+            "the first activation is generation 1"
+        );
+        assert_eq!(
+            EngineFacts::max_context(&engine),
+            4096,
+            "READY states the context"
+        );
+        assert_eq!(
+            EngineFacts::alive(&engine),
+            Some(true),
+            "the engine runs"
+        );
+
+        // log_path: an engine started without a log reports None (Python's `self.log_path`).
+        assert_eq!(
+            EngineFacts::log_path(&engine),
+            None,
+            "an engine without a log reports None"
+        );
+        // load_status degrades exactly as Python's log=None engine's does: the empty map — the
+        // narrator that fills it lands with the log port.
+        assert_eq!(
+            EngineFacts::load_status(&engine),
+            Some(Map::new()),
+            "the engine without a log narrator carries the empty load status"
+        );
+        // exit_code while the engine runs: Python's `proc.wait(timeout=5)` times out → None.
+        assert_eq!(
+            EngineFacts::exit_code(&engine),
+            None,
+            "a running engine has no exit code"
+        );
+
+        // restart: the engine is closed and started again — the new generation answers.
+        EngineFacts::restart(&engine, Some(2)).expect("the restart starts the engine again");
+        assert_eq!(
+            EngineFacts::gen(&engine),
+            Some(2),
+            "the restart activates a new generation"
+        );
+        assert_eq!(
+            EngineFacts::max_context(&engine),
+            4096,
+            "the new start-up states the context"
+        );
+        assert_eq!(
+            EngineFacts::alive(&engine),
+            Some(true),
+            "the restarted engine runs"
+        );
+        // apply_vram_reserve: the VRAM reserve is re-applied over the new generation's command
+        // channel (the control double answers VRAM with its figures).
+        EngineFacts::apply_vram_reserve(&engine, 512)
+            .expect("the VRAM reserve is re-applied over the restarted engine");
+
+        // The retry path: a double whose second launch exits before READY. Python's restart retries
+        // such a start RESTART_RETRY_S apart; the wait is shortened here.
+        let (flaky, flaky_marker) = counting_double(2, 0);
+        let flaky_engine = start(&flaky, &[], None, None, Arc::clone(&logs))
+            .await
+            .expect("the flaky double starts on its first launch");
+        flaky_engine
+            .restart_retry_s
+            .store(0.05f64.to_bits(), Ordering::SeqCst);
+        EngineFacts::restart(&flaky_engine, Some(3))
+            .expect("the retry starts the engine after the failed launch");
+        assert_eq!(
+            EngineFacts::gen(&flaky_engine),
+            Some(2),
+            "the retried start activates"
+        );
+        let launches: i64 = std::fs::read_to_string(&flaky_marker)
+            .expect("reads the launch count")
+            .trim()
+            .parse()
+            .expect("the launch count is a number");
+        assert_eq!(
+            launches, 3,
+            "three launches: the first start, the failed restart try, the retry"
+        );
+
+        // The settings refusal: a double whose second launch exits SETTINGS_REFUSED_EXIT. Python's
+        // restart does not retry a refusal — it raises as it is.
+        let (refusing, refusing_marker) = counting_double(0, 2);
+        let refusing_engine = start(&refusing, &[], None, None, Arc::clone(&logs))
+            .await
+            .expect("the refusing double starts on its first launch");
+        refusing_engine
+            .restart_retry_s
+            .store(0.05f64.to_bits(), Ordering::SeqCst);
+        let refused = EngineFacts::restart(&refusing_engine, Some(3))
+            .expect_err("the settings refusal is raised, not retried");
+        assert!(
+            matches!(refused, ServerFailure::EngineStartError { .. }),
+            "the refusal is an EngineStartError: {refused:?}"
+        );
+        let launches: i64 = std::fs::read_to_string(&refusing_marker)
+            .expect("reads the launch count")
+            .trim()
+            .parse()
+            .expect("the launch count is a number");
+        assert_eq!(
+            launches, 2,
+            "two launches only: the first start and the refused restart try — no retry followed"
+        );
+
+        // log_path reads back the engine's log: an engine started with one reports it.
+        let log_path =
+            std::env::temp_dir().join(format!("basalt_lifecycle_log_{}.log", std::process::id()));
+        let logged = start(&double, &[], None, Some(&log_path), Arc::clone(&logs))
+            .await
+            .expect("the logged engine double starts");
+        assert_eq!(
+            EngineFacts::log_path(&logged),
+            Some(log_path.display().to_string()),
+            "the engine reports the log it was started with"
+        );
+        logged.shutdown().await;
+
+        // exit_code of an ended engine: the QUIT ended it with 0.
+        engine.shutdown().await;
+        assert_eq!(
+            EngineFacts::exit_code(&engine),
+            Some(0),
+            "the QUIT ended the engine with 0"
+        );
+        // A signal death reads as Python's negative returncode.
+        let signaled = start(&double, &[], None, None, Arc::clone(&logs))
+            .await
+            .expect("a third engine double starts");
+        signaled.signal_child(libc::SIGKILL).await;
+        assert!(
+            signaled.wait_exited(Duration::from_secs(5)).await,
+            "the killed child is reaped"
+        );
+        assert_eq!(
+            EngineFacts::exit_code(&signaled),
+            Some(-9),
+            "a signal death reads as the negative signal, as Python's returncode is"
+        );
     }
 
     // -- GENT construction --------------------------------------------------

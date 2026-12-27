@@ -309,13 +309,13 @@ async fn main() {
     let mut services: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(planned.len());
     for (model, args, vision_plan) in planned {
         tracing::info!("starting engine for {} …", model.model_name);
-        match engine::start(&engine_bin, &args, Some(&config_dir), logs.clone()).await {
+        match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
             Ok(eng) => {
                 tracing::info!(
                     "{} ready: context {} (can_stop {})",
                     model.model_name,
-                    eng.max_context,
-                    eng.can_stop
+                    eng.max_context(),
+                    eng.can_stop()
                 );
                 // The chat handler decodes the engine's tokens with the tokenizer stored in the model pack.
                 let tokenizer = load_tokenizer(&model);
@@ -356,7 +356,7 @@ async fn main() {
                 services.push(Arc::new(service_unit::ServiceUnit::new(core, vision_card)));
                 models.push(ModelInfo {
                     name: model.model_name.clone(),
-                    max_context: eng.max_context,
+                    max_context: eng.max_context(),
                 });
                 engines.push(eng);
                 tokenizers.push(Arc::new(tokenizer));
