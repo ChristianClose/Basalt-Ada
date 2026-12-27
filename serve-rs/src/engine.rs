@@ -43,6 +43,7 @@ use crate::engine_run::{route, EngineProc, EngineRun, Route};
 use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
 };
+use crate::engine_console::ConsoleLines;
 use crate::engine_stats::{ProgressState, PromptProgress, RunState};
 use crate::errors::{ControlFailure, ServerFailure};
 use crate::grammar::{GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY};
@@ -589,6 +590,13 @@ pub struct Engine {
     /// at every activation (`_activate`, `process.py:497`); this engine is constructed once its
     /// process is up, so it starts at 1, and a restart (the wider EngineControl port) would bump it.
     gen: Arc<AtomicU64>,
+    /// Python's `engine._run.console` (`process_run.py:32`, reached through `_run_field("console")`,
+    /// `process.py:172`): the console the slot table, the metrics and the Prometheus snapshot read
+    /// their per-slot and per-expert figures from. Python keeps it on the engine's cached run, so it
+    /// accumulates across requests; this engine's run is per-request, so the console lives here and
+    /// the per-request reader feeds it (a line that arrives between requests waits in the stdout
+    /// channel for the next request's reader, exactly as this engine's TRACE/CACHE lines do).
+    console: Arc<ConsoleLines>,
 }
 
 impl Engine {
@@ -756,7 +764,11 @@ fn logit_bias_from(value: &Value) -> Option<BTreeMap<i64, f64>> {
 /// verifier line — or at the engine's EOF, so the next request's reader can take the stdout channel,
 /// then publishes the EOF sentinel to every queue, as `run_reader`'s `finally` does. INFO/READY/VIDEO
 /// are start-up lines and do not appear mid-request.
-async fn feed_run_stdout(stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>, run: Arc<EngineRun>) {
+async fn feed_run_stdout(
+    stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
+    run: Arc<EngineRun>,
+    console: Arc<ConsoleLines>,
+) {
     let mut receiver = stdout_rx.lock().await;
     let batch = run.queues().slot_q.len();
     let mut last_line: Option<String> = None;
@@ -793,6 +805,13 @@ async fn feed_run_stdout(stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>, run:
                 run.queues().slot_q[*slot].put_line(normalized.clone());
                 false
             }
+            Route::Console => {
+                // Python's reader feeds the engine's console every console line
+                // (`process_run.py:107-108`: `self.console.feed(line)`); the console accumulates on
+                // the engine, so the per-request reader feeds the engine's console here.
+                console.feed(&normalized, monotonic_secs());
+                false
+            }
             Route::Fatal(_) => {
                 // The engine may stay alive but takes no more requests: end it, as `run_reader` does.
                 if let Some(proc) = run.proc() {
@@ -800,7 +819,7 @@ async fn feed_run_stdout(stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>, run:
                 }
                 true
             }
-            // Auto/Info/Console/Conversation/Wait update state only; they are not replies.
+            // Auto/Info/Conversation/Wait update state only; they are not replies.
             _ => false,
         };
         last_line = Some(normalized);
@@ -1004,11 +1023,12 @@ fn reply_figures(line: &str) -> Map<String, Value> {
 // commands — and the state reads that go with it (`asleep`/`restore_s`/`death_note`). The unload
 // family (`supports_unload`/`unload`/`close`/`discard`/`reap`/`unloaded`) lands below too: the
 // QUIT/terminate/kill ladder over the real child. The run figures the generate bridge persists
-// (`last`/`gen`/`progress`/`prefill_tok_s_mean`/`prompt_progress`) land with it; `window_stats`
-// and `queue_depth` — the engine's slot and console machinery — and the rest (`restart`/
-// `apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with the wider EngineControl
-// port; until then the trait's defaults stand in, so an engine that cannot be asked reads as
-// "does not report it", exactly as Python's `getattr` defaults do.
+// (`last`/`gen`/`progress`/`prefill_tok_s_mean`/`prompt_progress`) and the console the slot table
+// and metrics read (`console`, fed by the per-request reader) land with it; `window_stats` and
+// `queue_depth` — the engine's slot machinery — and the rest (`restart`/`apply_vram_reserve`/
+// `log_path`/`exit_code`/`load_status`) follow with the wider EngineControl port; until then the
+// trait's defaults stand in, so an engine that cannot be asked reads as "does not report it",
+// exactly as Python's `getattr` defaults do.
 // ---------------------------------------------------------------------------
 impl EngineFacts for Engine {
     /// The context size the engine reported at READY (Python's `engine.max_context`).
@@ -1315,6 +1335,14 @@ impl EngineFacts for Engine {
         )
     }
 
+    /// Python's `engine.console` (`process.py:172`): the console the slot table, the metrics and the
+    /// Prometheus snapshot read their per-slot and per-expert figures from. Python keeps it on the
+    /// engine's cached run, so it accumulates across requests; this engine's console is its own and
+    /// the per-request reader feeds it (Python's reader feeds it from `process_run.py:107-108`).
+    fn console(&self) -> Option<Arc<ConsoleLines>> {
+        Some(Arc::clone(&self.console))
+    }
+
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
     /// unload's accounting.
     fn pid(&self) -> Option<u32> {
@@ -1466,7 +1494,11 @@ impl Engine {
         // releases the stdout channel for the next request. Awaiting it here would block on an engine
         // that ended the request without a DONE.
         tokio::runtime::Handle::current()
-            .spawn(feed_run_stdout(Arc::clone(&self.stdout_rx), Arc::clone(&run)));
+            .spawn(feed_run_stdout(
+                Arc::clone(&self.stdout_rx),
+                Arc::clone(&run),
+                Arc::clone(&self.console),
+            ));
 
         // The pass's sampling keys rendered into the engine's sampling (Python's `sampling_keys` reads
         // the same request dict); `None` sends no keys.
@@ -1561,9 +1593,20 @@ pub async fn start(
         command.current_dir(dir);
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
+    // ETXTBSY ("Text file busy", os error 26): the engine binary was just written by this
+    // process, and the kernel has not finished releasing the write reference on it yet — the
+    // release is deferred past the write's close, so an immediate exec can still see the file
+    // busy. Give the kernel a moment and retry, a few times at most.
+    let mut spawned = command.spawn();
+    for _ in 1..5 {
+        let busy = matches!(&spawned, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY));
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        spawned = command.spawn();
+    }
+    let mut child = spawned.map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
     let stdout = child.stdout.take().ok_or("engine stdout was not piped")?;
     let stdin = child.stdin.take().ok_or("engine stdin was not piped")?;
     let stderr = child.stderr.take().ok_or("engine stderr was not piped")?;
@@ -1612,6 +1655,7 @@ pub async fn start(
         unloaded: Arc::new(AtomicBool::new(false)),
         run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
         gen: Arc::new(AtomicU64::new(1)),
+        console: Arc::new(ConsoleLines::new()),
     })
 }
 
@@ -2099,6 +2143,7 @@ mod tests {
             unloaded: Arc::new(AtomicBool::new(false)),
             run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
             gen: Arc::new(AtomicU64::new(1)),
+            console: Arc::new(ConsoleLines::new()),
         };
         (engine, sender)
     }
@@ -2159,6 +2204,7 @@ mod tests {
                 unloaded: Arc::new(AtomicBool::new(false)),
                 run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
                 gen: Arc::new(AtomicU64::new(1)),
+                console: Arc::new(ConsoleLines::new()),
             }
         };
 
@@ -2417,10 +2463,13 @@ mod tests {
     /// python3 with `flush=True` pushes every line to the reader as it is written.
     fn control_double() -> std::path::PathBuf {
         // A unique file per call: tests run in parallel, and rewriting a script another test is
-        // exec'ing fails with ETXTBSY ("Text file busy", os error 26).
+        // exec'ing fails with ETXTBSY ("Text file busy", os error 26); the process id keeps the
+        // name unique across runs too, so a child of a previous run still holding the old file
+        // cannot make this run's exec of the reused name fail the same way.
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("basalt_control_double_{count}.py"));
+        let path = std::env::temp_dir()
+            .join(format!("basalt_control_double_{}_{count}.py", std::process::id()));
         std::fs::write(
             &path,
             r#"#!/usr/bin/env python3
@@ -2472,10 +2521,13 @@ while True:
     /// kill is the last resort).
     fn stubborn_double() -> std::path::PathBuf {
         // A unique file per call: tests run in parallel, and rewriting a script another test is
-        // exec'ing fails with ETXTBSY ("Text file busy", os error 26).
+        // exec'ing fails with ETXTBSY ("Text file busy", os error 26); the process id keeps the
+        // name unique across runs too, so a child of a previous run still holding the old file
+        // cannot make this run's exec of the reused name fail the same way.
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("basalt_stubborn_double_{count}.py"));
+        let path = std::env::temp_dir()
+            .join(format!("basalt_stubborn_double_{}_{count}.py", std::process::id()));
         std::fs::write(
             &path,
             r#"#!/usr/bin/env python3
@@ -2748,7 +2800,8 @@ while True:
     fn progress_double() -> std::path::PathBuf {
         static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!("basalt_progress_double_{count}.py"));
+        let path = std::env::temp_dir()
+            .join(format!("basalt_progress_double_{}_{count}.py", std::process::id()));
         std::fs::write(
             &path,
             r#"#!/usr/bin/env python3
@@ -2843,6 +2896,100 @@ while sys.stdin.readline():
         let state = EngineFacts::prompt_progress(&engine).expect("the engine reports its state");
         assert_eq!((state.read, state.total), (Some(140), Some(140)));
         assert_eq!(state.ms, Some(25.0));
+        engine.shutdown().await;
+    }
+
+    /// A real python3 engine double that states its slot's console figures mid-run — an `XSLOT`
+    /// line — exactly as the real engine does during a batch request; the reader routes it to the
+    /// engine's console (Python's reader feeds it from `process_run.py:107-108`). Unique file per
+    /// call for the same reason [`control_double`]'s is.
+    fn console_double() -> std::path::PathBuf {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir()
+            .join(format!("basalt_console_double_{}_{count}.py", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import sys
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+sys.stdin.readline()
+print("XSLOT 0 3 120 40 50 10 2 2/1,1/1", flush=True)
+print("T 65", flush=True)
+print("T 66", flush=True)
+print("DONE 2 140 1.0 1.0 length 0 0 0", flush=True)
+while sys.stdin.readline():
+    pass
+"#,
+        )
+        .expect("write the console double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the console double executable");
+        }
+        path
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_feeds_its_console_from_real_slot_lines() {
+        let double = console_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the console double starts and reports READY");
+
+        let console = EngineFacts::console(&engine).expect("the engine carries a console");
+        let before = console.slot(0, None, monotonic_secs());
+        assert!(
+            before["hit"].is_null(),
+            "slot 0 has no figures before any console line: {before}"
+        );
+
+        // Serve one completion; the run's XSLOT line reaches the engine's console.
+        let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+        let ids = [1u32, 2, 3];
+        let mut pass = EnginePass {
+            prompt: PassPrompt::Ids(&ids),
+            cap: 8,
+            sampling: None,
+            cancel: &cancel,
+            stop_soon: None,
+            embeddings: None,
+            session: None,
+            stamps: None,
+            pin_session: false,
+        };
+        let mut tokens: Vec<i64> = Vec::new();
+        let mut emit = |item: SoloYield| -> SoloFlow {
+            if let SoloYield::Token(token) = item {
+                tokens.push(token.id);
+            }
+            SoloFlow::Continue
+        };
+        let result = EngineFacts::generate(&engine, &mut pass, &mut emit);
+        assert!(result.is_ok(), "the generate bridge failed: {result:?}");
+        assert_eq!(tokens, vec![65, 66]);
+
+        // The /slots row the console now answers with: the run's figures — the drafts the slot's
+        // run accepted and offered, and the per-position accept rates they sum to.
+        let row = console.slot(0, None, monotonic_secs());
+        assert_eq!(
+            row["drafts_accepted"],
+            serde_json::json!(3),
+            "the drafts the run's slot accepted: {row}"
+        );
+        assert_eq!(
+            row["drafts_offered"],
+            serde_json::json!(2),
+            "the drafts the run's slot offered: {row}"
+        );
+        assert_eq!(
+            row["accept_pos"],
+            serde_json::json!([2.0, 1.0]),
+            "the per-position accept rates: {row}"
+        );
         engine.shutdown().await;
     }
 
