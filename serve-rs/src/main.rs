@@ -522,11 +522,10 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/slots", get(slots_page).fallback(unrouted_fallback))
         .route("/v1/status", get(v1_status_page).fallback(unrouted_fallback))
         // The control surface handler.py's `do_POST` answers: the load/unload, sleep/wake and
-        // pause controls, the named-model `/v1/load` family, and the engine's trim/trace/cache
-        // commands. The gate checks their API key like the other non-public paths, as
-        // `_authorized` does in Python; the handlers enforce the own-page/JSON and control-body
-        // gates handler.py's dispatch applies before reading any body. `/v1/vram` is not here:
-        // its production path ties into the VRAM-reserve worker slice.
+        // pause controls, the named-model `/v1/load` family, the VRAM reserve, and the engine's
+        // trim/trace/cache commands. The gate checks their API key like the other non-public
+        // paths, as `_authorized` does in Python; the handlers enforce the own-page/JSON and
+        // control-body gates handler.py's dispatch applies before reading any body.
         .route("/load", post(handler_control::load).fallback(unrouted_fallback))
         .route("/unload", post(handler_control::unload).fallback(unrouted_fallback))
         .route("/sleep", post(handler_control::sleep).fallback(unrouted_fallback))
@@ -539,6 +538,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/trim", post(handler_control::trim).fallback(unrouted_fallback))
         .route("/v1/trace", post(handler_control::trace).fallback(unrouted_fallback))
         .route("/v1/cache/clear", post(handler_control::cache_clear).fallback(unrouted_fallback))
+        .route("/v1/vram", post(handler_control::vram).fallback(unrouted_fallback))
         .route(
             "/v1/chat/completions",
             post(openai::chat_completions).fallback(unrouted_fallback),
@@ -1859,10 +1859,10 @@ mod tests {
         assert_eq!(body["error"]["message"], "control request body is limited to 64 KiB");
     }
 
-    /// test_trim.py, test_trace.py and test_cache_clear.py's refusal mappings: the engine's
-    /// "cannot" answers — a trim refusal is the request's own fault (the outer `except
-    /// ValueError`, handler.py:857-863), while the trace and cache refusals are 409
-    /// server_error (handler.py:779-781, 790-792).
+    /// test_trim.py, test_trace.py, test_cache_clear.py and test_vram_queue.py's refusal
+    /// mappings: the engine's "cannot" answers — a trim and a vram refusal are the request's own
+    /// fault (the outer `except ValueError`, handler.py:857-863), while the trace and cache
+    /// refusals are 409 server_error (handler.py:779-781, 790-792).
     #[tokio::test]
     async fn the_engine_command_routes_map_their_refusals() {
         let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
@@ -1871,6 +1871,29 @@ mod tests {
         assert_eq!(status, 400);
         assert_eq!(body["error"]["type"], "invalid_request_error");
         assert_eq!(body["error"]["message"], "this engine cannot trim its memory");
+        // /v1/vram: the engine cannot resize its VRAM use — the refusal is the request's own
+        // fault (handler.py:764-772 catches only the EngineDied family, like /v1/trim).
+        let (status, body, _) = routed_post_raw(state.clone(), "/v1/vram", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            body["error"]["message"],
+            "this engine cannot resize its VRAM use"
+        );
+        // The body's own gate: a `reserve_mib` that is not a whole number of MiB (handler.py:765-
+        // 767) is refused in the control shape before the engine is asked.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/vram",
+            br#"{"reserve_mib": "x"}"#.to_vec(),
+            &json,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["error"]["message"],
+            "reserve_mib: a whole number of MiB (0 or more), or null for the start's"
+        );
         let (status, body, _) = routed_post_raw(state.clone(), "/v1/trace", b"{}".to_vec(), &json).await;
         assert_eq!(status, 409);
         assert_eq!(body["error"]["type"], "server_error");

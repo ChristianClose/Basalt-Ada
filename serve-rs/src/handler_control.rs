@@ -642,6 +642,59 @@ pub async fn trim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     }
 }
 
+/// The `/v1/vram` body's refusal line (handler.py:767): `reserve_mib` is the start's (`null`) or
+/// a whole number of MiB, 0 or more.
+const RESERVE_MIB_MESSAGE: &str =
+    "reserve_mib: a whole number of MiB (0 or more), or null for the start's";
+
+/// POST /v1/vram (handler.py:764-772): resize the VRAM reserve — keep `reserve_mib` of VRAM free,
+/// `null` for the start's. An applied resize answers 200; a queued one 202 (`pending`), applied
+/// when the running requests finish. The engine's death a plain 503; a refusal the outer
+/// `except ValueError` answers as the request's own fault (400) — Python catches nothing else
+/// here, so a timeout's graceful 504 stands in for its ride-out.
+pub async fn vram(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Some(response) = foreign_page_refusal(&state, &headers, "/v1/vram") {
+        return response;
+    }
+    if let Some(response) = own_page_refusal(&headers, "/v1/vram") {
+        return response;
+    }
+    if let Some(response) = body_limit_refusal(&body) {
+        return response;
+    }
+    let request = match parse_control_object(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // handler.py:765-767: `reserve_mib` is absent or `null` for the start's, else a whole number
+    // of MiB, 0 or more — a bool, a float or a non-number is the request's own fault. serde's
+    // `is_i64()` reads an integer literal as one and a JSON float (`4096.0`) as not, exactly as
+    // Python's `isinstance(r, int)` does.
+    let reserve_mib = match request.get("reserve_mib") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(figure)) if figure.is_i64() => match figure.as_i64() {
+            Some(mib) if mib >= 0 => Some(mib),
+            _ => return invalid_request(RESERVE_MIB_MESSAGE),
+        },
+        Some(_) => return invalid_request(RESERVE_MIB_MESSAGE),
+    };
+    match state.router.vram(reserve_mib) {
+        Ok(out) => {
+            // handler.py:770: a queued resize answers 202, an applied one 200.
+            let pending = out.get("status").and_then(Value::as_str) == Some("pending");
+            let code = if pending { StatusCode::ACCEPTED } else { StatusCode::OK };
+            (code, Json(out)).into_response()
+        }
+        Err(ControlFailure::Engine(failure)) => {
+            server_error(StatusCode::SERVICE_UNAVAILABLE, failure.message())
+        }
+        Err(ControlFailure::Refused(message)) => invalid_request(&message),
+        // Python's `RamShort` is a `ValueError`: the outer `except ValueError` answers 400.
+        Err(ControlFailure::Ram(ram)) => invalid_request(&ram.to_string()),
+        Err(ControlFailure::Timeout(message)) => server_error(StatusCode::GATEWAY_TIMEOUT, &message),
+    }
+}
+
 /// POST /v1/trace (handler.py:773-782): the shown model's flight recorder dump.
 pub async fn trace(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
     if let Some(response) = foreign_page_refusal(&state, &headers, "/v1/trace") {
