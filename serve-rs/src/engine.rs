@@ -43,10 +43,12 @@ use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
 };
 use crate::engine_stats::{PromptProgress, RunState};
+use crate::errors::{ControlFailure, ServerFailure};
 use crate::grammar::{GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY};
 use crate::logit_bias::REQUEST_KEY as BIAS_KEY;
 use crate::logprobs::REQUEST_KEY as LOGPROBS_KEY;
 use crate::service_core::{EngineFacts, EnginePass, PassPrompt};
+use crate::suspend;
 use crate::vision::VisionEngine;
 
 /// How long to wait for the engine's READY line. A cold model load is not a hang, so this is generous; it
@@ -763,6 +765,146 @@ async fn feed_run_stdout(stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>, run:
 }
 
 // ---------------------------------------------------------------------------
+// The engine's control commands: one command line out, its reply line back
+//
+// Python's `EngineControl` (`serve/engine/process_control.py`) sends a control command over the
+// engine's stdin and reads its reply off the shared control lines (`_vram_command`) or off the
+// command's own queue (`trace`, `clear_cache`). Here the reply is read off the engine's stdout
+// channel directly: the exchange holds `request_lock` for its whole duration, so — exactly as a
+// request's read loop does — no other reader is on the channel and the reply cannot be confused
+// with a request's lines. The alive check is inlined rather than routed through `EngineFacts::alive`
+// so the `block_in_place` the seam enters below does not nest.
+// ---------------------------------------------------------------------------
+
+/// The reply prefixes and the timeouts of the control commands, mirroring the `timeout` defaults of
+/// `EngineControl.vram`/`trim`/`trace`/`clear_cache` in `serve/engine/process_control.py`.
+const VRAM_REPLY_PREFIX: &str = "VRAM ";
+const TRIM_REPLY_PREFIX: &str = "TRIM ";
+const TRACE_REPLY_PREFIX: &str = "TRACE ";
+const CACHE_REPLY_PREFIX: &str = "CACHE ";
+const VRAM_TIMEOUT_S: f64 = 120.0;
+const TRIM_TIMEOUT_S: f64 = 300.0;
+const TRACE_TIMEOUT_S: f64 = 15.0;
+const CACHE_TIMEOUT_S: f64 = 300.0;
+
+impl Engine {
+    /// Send one control command and collect the engine's reply line, as Python's `_vram_command` does:
+    /// the engine is alive-checked, the command goes over stdin as one line, and the reply is read off
+    /// the engine's stdout until it carries `reply_prefix`, an `ERR` refusal, the engine ends, or the
+    /// timeout expires. Returns the raw reply line (the caller parses its figures); the `Err` is the
+    /// Python `ValueError` (an `ERR` reply, `ControlFailure::Refused`), `EngineDied`
+    /// (`ControlFailure::Engine`) or `TimeoutError` (`ControlFailure::Timeout`) the command raises.
+    ///
+    /// `retire_on_timeout` is Python's `_retire` on a `_vram_command` timeout — a late reply would leave
+    /// the command stream unsafe to reuse — which the VRAM/TRIM family sets and `trace`/`clear_cache`
+    /// leave off (their late answer is still queued and runs when the engine reaches it). `what` names
+    /// the command in the failure messages: Python's `command.split()[0]` for the `_vram_command`
+    /// family and the whole command for TRACE/CACHE CLEAR.
+    fn control_command(
+        &self,
+        command: &str,
+        what: &str,
+        reply_prefix: &str,
+        timeout_s: f64,
+        retire_on_timeout: bool,
+    ) -> Result<String, ControlFailure> {
+        tokio::task::block_in_place(move || {
+            // Serialise against generation and the other control commands: the engine answers one
+            // control command at a time, and holding the lock is what keeps this exchange's reply off
+            // the interleaving path of a request's lines.
+            let _request_guard = tokio::runtime::Handle::current().block_on(self.request_lock.lock());
+            tokio::runtime::Handle::current().block_on(async {
+                // Python: `if not self.alive(): raise EngineDied("the engine is not running")`.
+                if !matches!(self.child.lock().await.try_wait(), Ok(None)) {
+                    return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                        "the engine is not running".to_string(),
+                    )));
+                }
+                // Python's `_send`: the whole line plus its newline in one write. A broken pipe is the
+                // engine being gone, which `_vram_command` retires and re-raises.
+                {
+                    let mut stdin = self.stdin.lock().await;
+                    let payload = format!("{command}\n");
+                    if stdin.write_all(payload.as_bytes()).await.is_err()
+                        || stdin.flush().await.is_err()
+                    {
+                        self.retire(&format!("the {what} command failed")).await;
+                        return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                            "the engine is not running".to_string(),
+                        )));
+                    }
+                }
+                // The reply loop, as `_vram_command`'s: every line until this command's reply, an `ERR`
+                // refusal, the engine's end, or the deadline. Lines that are not the reply (a late
+                // progress line, console output) are skipped, as Python skips what is not its answer.
+                let mut stdout_rx = self.stdout_rx.lock().await;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout_s);
+                loop {
+                    let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(wait, stdout_rx.recv()).await {
+                        Ok(Some(EngineLine::Other(text))) => {
+                            let line = engine_line(&text);
+                            let trimmed = line.trim();
+                            if trimmed.starts_with(reply_prefix) {
+                                return Ok(trimmed.to_string());
+                            }
+                            if let Some(message) = trimmed.strip_prefix(ERR_KEYWORD) {
+                                let message = message.trim();
+                                return Err(ControlFailure::Refused(
+                                    if message.is_empty() {
+                                        format!("the engine refused the {what} command")
+                                    } else {
+                                        message.to_string()
+                                    },
+                                ));
+                            }
+                        }
+                        // The engine ended without answering: `_vram_command`'s `EngineDied("the engine ended")`.
+                        Ok(Some(EngineLine::Eof)) | Ok(None) => {
+                            return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                                "the engine ended".to_string(),
+                            )));
+                        }
+                        // INFO/READY/VIDEO are start-up lines; they do not appear here.
+                        Ok(Some(_)) => continue,
+                        Err(_) => {
+                            if retire_on_timeout {
+                                self.retire(&format!("the {what} command timed out")).await;
+                                return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                                    format!("the engine did not answer the {what} command"),
+                                )));
+                            }
+                            return Err(ControlFailure::Timeout(format!(
+                                "the engine did not answer the {what} command"
+                            )));
+                        }
+                    }
+                }
+            })
+        })
+    }
+}
+
+/// Parse the `key=value` figures off a control reply's words after its first, as Python's
+/// `_vram_command` and `clear_cache` do: a whole-number value becomes a number, anything else stays
+/// the string it is.
+fn reply_figures(line: &str) -> Map<String, Value> {
+    let mut out = Map::new();
+    for word in line.split_whitespace().skip(1) {
+        if let Some((key, value)) = word.split_once('=') {
+            out.insert(
+                key.to_string(),
+                match value.parse::<i64>() {
+                    Ok(number) => Value::from(number),
+                    Err(_) => Value::String(value.to_string()),
+                },
+            );
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // The engine as the service's engine seam — the facts half of the EngineControl surface.
 //
 // `ServiceCore` reads the engine live through the `EngineFacts` seam (`crate::service_core`), the
@@ -829,6 +971,144 @@ impl EngineFacts for Engine {
         // and the per-request feeder drive the engine on the other workers. The encode seam makes the
         // same crossing from a dedicated blocking thread.
         tokio::task::block_in_place(move || self.generate_blocking(pass, emit))
+    }
+
+    /// Python's `Engine.alive`: whether the engine's process is still running. `ServiceCore::loaded`
+    /// reads it (`alive().unwrap_or(true)`), so an engine that does not answer would read as loaded
+    /// forever; the child's own state is the truth. The `block_in_place` carries the child lock across
+    /// the synchronous seam exactly as [`EngineFacts::generate`] does, and the alive check inside
+    /// [`Engine::control_command`] is inlined for the same reason (it must not nest this).
+    fn alive(&self) -> Option<bool> {
+        Some(tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                matches!(self.child.lock().await.try_wait(), Ok(None))
+            })
+        }))
+    }
+
+    /// Python's `engine.can_sleep`: whether the driver can suspend the process at all — the same read
+    /// `EngineControl.can_sleep` makes (`suspend.available()`), so an engine on a driver without the
+    /// cgroup seam keeps the "cannot sleep" behaviour.
+    fn can_sleep(&self) -> bool {
+        suspend::available()
+    }
+
+    /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
+    /// unload's accounting.
+    fn pid(&self) -> Option<u32> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async { self.child.lock().await.id() })
+        })
+    }
+
+    /// Python's `engine.held_mib()`: the RAM the engine's process holds besides file-backed pages —
+    /// anonymous plus shared, summed from its `/proc/PID/status` — and `None` where that is
+    /// unreadable or missing either figure, exactly as Python's `held_mib` returns `None`.
+    fn held_mib(&self) -> Option<i64> {
+        let pid = self.pid()?;
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let mut total_kb: i64 = 0;
+        let mut found = 0;
+        for line in status.lines() {
+            for key in ["RssAnon", "RssShmem"] {
+                if let Some(rest) = line.strip_prefix(&format!("{key}:")) {
+                    if let Some(kb) = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|value| value.parse::<i64>().ok())
+                    {
+                        total_kb += kb;
+                        found += 1;
+                    }
+                }
+            }
+        }
+        (found == 2).then(|| total_kb >> 10)
+    }
+
+    /// Python's `hasattr(engine, "trim")`: the production engine answers the TRIM command.
+    fn supports_trim(&self) -> bool {
+        true
+    }
+
+    /// Python's `engine.trim()`: the TRIM command's free-RAM figures, parsed off its reply exactly as
+    /// `_vram_command` parses them.
+    fn trim(&self) -> Result<Map<String, Value>, ControlFailure> {
+        let reply = self.control_command("TRIM", "TRIM", TRIM_REPLY_PREFIX, TRIM_TIMEOUT_S, true)?;
+        Ok(reply_figures(&reply))
+    }
+
+    /// Python's `hasattr(engine, "trace")`: the production engine answers the TRACE command.
+    fn supports_trace(&self) -> bool {
+        true
+    }
+
+    /// Python's `engine.trace()`: the flight recorder's answer. `trace` reads `TRACE path=<file>` as
+    /// `{"path": ...}` and `TRACE ERR <reason>` as its `ValueError`.
+    fn trace(&self) -> Result<Map<String, Value>, ControlFailure> {
+        let reply =
+            self.control_command("TRACE", "TRACE", TRACE_REPLY_PREFIX, TRACE_TIMEOUT_S, false)?;
+        let reply = reply.trim();
+        if let Some(path) = reply.strip_prefix("TRACE path=") {
+            let mut out = Map::new();
+            out.insert("path".to_string(), Value::String(path.to_string()));
+            return Ok(out);
+        }
+        let reason = reply.strip_prefix("TRACE ERR").map(str::trim).unwrap_or("");
+        Err(ControlFailure::Refused(
+            if reason.is_empty() {
+                "the engine refused the trace dump".to_string()
+            } else {
+                reason.to_string()
+            },
+        ))
+    }
+
+    /// Python's `hasattr(engine, "clear_cache")`: the production engine has a conversation cache.
+    fn supports_clear_cache(&self) -> bool {
+        true
+    }
+
+    /// Python's `engine.clear_cache()`: the CACHE CLEAR command's emptied figures, parsed off its
+    /// reply exactly as `clear_cache` parses them; `CACHE ERR <reason>` is its `ValueError`.
+    fn clear_cache(&self) -> Result<Map<String, Value>, ControlFailure> {
+        let reply = self.control_command(
+            "CACHE CLEAR",
+            "CACHE CLEAR",
+            CACHE_REPLY_PREFIX,
+            CACHE_TIMEOUT_S,
+            false,
+        )?;
+        let reply = reply.trim();
+        if let Some(reason) = reply.strip_prefix("CACHE ERR") {
+            let reason = reason.trim();
+            return Err(ControlFailure::Refused(
+                if reason.is_empty() {
+                    "the engine refused to clear the cache".to_string()
+                } else {
+                    reason.to_string()
+                },
+            ));
+        }
+        Ok(reply_figures(reply))
+    }
+
+    /// Python's `hasattr(engine, "vram")`: the production engine answers the VRAM command.
+    fn supports_vram(&self) -> bool {
+        true
+    }
+
+    /// Python's `engine.vram(reserve_mib)`: the VRAM command's figures, parsed off its reply exactly
+    /// as `_vram_command` parses them. `Some(reserve)` resizes the expert cache to leave that much
+    /// free; `None` asks for the starting reserve.
+    fn vram(&self, reserve_mib: Option<i64>) -> Result<Map<String, Value>, ControlFailure> {
+        let command = match reserve_mib {
+            Some(reserve) => format!("VRAM {reserve}"),
+            None => "VRAM".to_string(),
+        };
+        let reply =
+            self.control_command(&command, "VRAM", VRAM_REPLY_PREFIX, VRAM_TIMEOUT_S, true)?;
+        Ok(reply_figures(&reply))
     }
 }
 
@@ -1652,6 +1932,96 @@ mod tests {
                 .expect("makes the engine double executable");
         }
         path
+    }
+
+    /// A python3 engine double that speaks the start-up handshake and then answers the control
+    /// commands the production engine's control seams send: TRIM/VRAM reply with their figures, TRACE
+    /// with a dump path, CACHE CLEAR with the emptied-cache figures, and it loops so several commands
+    /// can be driven in one test. As with `engine_double`, python3 with `flush=True` pushes every line
+    /// to the reader as it is written.
+    fn control_double() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join("basalt_control_double.py");
+        std::fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import sys
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if line.startswith("TRIM"):
+        print("TRIM before_mib=1024 after_mib=2048", flush=True)
+    elif line.startswith("VRAM"):
+        print("VRAM expert_slots=8 vram_free_mib=512", flush=True)
+    elif line == "TRACE":
+        print("TRACE path=/tmp/basalt-trace.bin", flush=True)
+    elif line == "CACHE CLEAR":
+        print("CACHE conversations=3 ram_mib=64 disk_conversations=0 disk_mib=0", flush=True)
+    elif line == "QUIT":
+        break
+"#,
+        )
+        .expect("writes the control double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the control double executable");
+        }
+        path
+    }
+
+    /// The production `Engine` answers its control commands over a real process: the TRIM/VRAM/TRACE/
+    /// CACHE CLEAR seams send their command over the engine's stdin and read the engine's reply back,
+    /// parsed into the figures Python's `_vram_command`/`trace`/`clear_cache` return. This is the
+    /// control half of the EngineControl port over the PRODUCTION engine (the `ControlEngine` double
+    /// only proved the service layer's contract), driven on a runtime worker where each seam's
+    /// `block_in_place` carries its blocking exchange. The liveness facts (`alive`/`pid`/`held_mib`)
+    /// read the child and its `/proc` status the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_answers_control_commands_over_its_command_channel() {
+        let double = control_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // The liveness facts: the engine is alive while its process runs, reports its PID, and the
+        // RAM its process holds reads from its /proc status.
+        assert_eq!(EngineFacts::alive(&engine), Some(true), "the running engine is alive");
+        assert!(EngineFacts::pid(&engine).is_some(), "the engine reports its PID");
+        assert!(
+            EngineFacts::held_mib(&engine).is_some(),
+            "the engine's held RAM reads from /proc"
+        );
+
+        // Each control command goes out over stdin and its reply comes back parsed.
+        assert!(EngineFacts::supports_trim(&engine));
+        assert!(EngineFacts::supports_trace(&engine));
+        assert!(EngineFacts::supports_clear_cache(&engine));
+        assert!(EngineFacts::supports_vram(&engine));
+
+        let trim = EngineFacts::trim(&engine).expect("TRIM is answered");
+        assert_eq!(trim.get("before_mib"), Some(&Value::from(1024i64)));
+        assert_eq!(trim.get("after_mib"), Some(&Value::from(2048i64)));
+
+        let vram = EngineFacts::vram(&engine, Some(512)).expect("VRAM is answered");
+        assert_eq!(vram.get("expert_slots"), Some(&Value::from(8i64)));
+        assert_eq!(vram.get("vram_free_mib"), Some(&Value::from(512i64)));
+
+        let trace = EngineFacts::trace(&engine).expect("TRACE is answered");
+        assert_eq!(
+            trace.get("path"),
+            Some(&Value::String("/tmp/basalt-trace.bin".to_string()))
+        );
+
+        let cache = EngineFacts::clear_cache(&engine).expect("CACHE CLEAR is answered");
+        assert_eq!(cache.get("conversations"), Some(&Value::from(3i64)));
+        assert_eq!(cache.get("ram_mib"), Some(&Value::from(64i64)));
+
+        engine.shutdown().await;
     }
 
     // -- GENT construction --------------------------------------------------
