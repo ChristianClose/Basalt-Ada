@@ -509,8 +509,10 @@ pub struct EngineRun {
     wlock: Mutex<()>,
     /// The child's stdin, attached at launch; `None` between a restart's close and the next start.
     stdin: Option<Mutex<Box<dyn Write + Send>>>,
-    /// The child's liveness control, attached at launch (Python's `run.proc`).
-    proc: Option<Box<dyn EngineProc>>,
+    /// The child's liveness control, attached at launch (Python's `run.proc`). The `Send + Sync`
+    /// bounds let a run be shared with the reader task that fills its queues: an `Arc<EngineRun>`
+    /// held across an `await` needs `EngineRun: Send + Sync`, and every `EngineProc` is one.
+    proc: Option<Box<dyn EngineProc + Send + Sync>>,
 }
 
 impl EngineRun {
@@ -528,7 +530,7 @@ impl EngineRun {
 
     /// Attach the child's stdin writer and liveness control (Python sets `run.proc` at launch; an
     /// adapter that supplies a running process directly does the same).
-    pub fn attach(&mut self, stdin: Box<dyn Write + Send>, proc: Box<dyn EngineProc>) {
+    pub fn attach(&mut self, stdin: Box<dyn Write + Send>, proc: Box<dyn EngineProc + Send + Sync>) {
         self.stdin = Some(Mutex::new(stdin));
         self.proc = Some(proc);
     }
@@ -572,7 +574,10 @@ impl EngineRun {
     /// The child's liveness control, attached at launch (Python's `run.proc`): whether it is up, and
     /// the [`EngineProc::kill`]/[`EngineProc::wait`] the silent-engine path ends it with.
     pub fn proc(&self) -> Option<&dyn EngineProc> {
-        self.proc.as_deref()
+        self.proc.as_deref().map(|proc| {
+            let proc: &dyn EngineProc = proc;
+            proc
+        })
     }
 
     /// Whether the engine can take a request (Python's `ProcessEngine.alive`): a child is attached,

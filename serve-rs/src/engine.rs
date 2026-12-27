@@ -23,6 +23,7 @@
 //! injects are not re-tokenized as data) and where tokenization may resume across them.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,7 +37,16 @@ use crate::engine_control::{
     classify_encode_line, encode_images_command, encode_video_command, monotonic_secs, EncodeLine,
     EncodeOutcome, ENC_TIMEOUT_S, ENC_WAIT_FLOOR_S,
 };
-use crate::service_core::EngineFacts;
+use crate::engine_lines::engine_line;
+use crate::engine_run::{route, EngineProc, EngineRun, Route};
+use crate::engine_solo::{
+    generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
+};
+use crate::engine_stats::{PromptProgress, RunState};
+use crate::grammar::{GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY};
+use crate::logit_bias::REQUEST_KEY as BIAS_KEY;
+use crate::logprobs::REQUEST_KEY as LOGPROBS_KEY;
+use crate::service_core::{EngineFacts, EnginePass, PassPrompt};
 use crate::vision::VisionEngine;
 
 /// How long to wait for the engine's READY line. A cold model load is not a hang, so this is generous; it
@@ -58,6 +68,11 @@ const STOP_TOKEN: &str = "stop";
 const QUIT_COMMAND: &str = "QUIT\n";
 /// The command that asks the engine to end the request in flight.
 const STOP_COMMAND: &str = "STOP\n";
+
+/// The silence allowance, seconds: how long a request waits for the engine's next line before the
+/// server ends a silent engine. Mirrors `ENGINE_SILENCE_S` in `serve/engine/process.py` (300.0); `0.0`
+/// waits forever, so a real allowance keeps a wedged engine from holding a request open indefinitely.
+const ENGINE_SILENCE_S: f64 = 300.0;
 
 /// How many parsed lines the engine's stdout task may queue ahead of the reader.
 const ENGINE_LINE_CHANNEL_CAPACITY: usize = 64;
@@ -529,6 +544,222 @@ impl Engine {
             .and_then(|slots| slots.parse().ok())
             .unwrap_or(0)
     }
+
+    /// Whether the engine takes text prompts (Python's truthy `self.info.get("text_prompt")`, which
+    /// the engine states as `INFO text_prompt=1`). An engine that does not state it takes ids only, and
+    /// a text prompt resolves to ids before it is sent.
+    fn takes_text_prompt(&self) -> bool {
+        match self.info.get("text_prompt") {
+            Some(value) => match value.parse::<i64>() {
+                Ok(count) => count != 0,
+                // A non-numeric fact is Python's truthy non-empty string.
+                Err(_) => !value.is_empty(),
+            },
+            None => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The synchronous engine seam: the production `EngineFacts::generate` bridge
+//
+// `engine_solo::generate_once` is synchronous — it writes the prompt under `EngineRun`'s write lock
+// and blocks on the run's line queues (Condvars) — while the resident `Engine` carries tokio-async
+// pipes. The bridge reconciles the two the way the vision encoder's seam already does (`impl
+// VisionEngine for Engine`): a synchronous adapter drives one `block_on` per pipe access on the
+// runtime worker (or blocking thread) the service calls it from, and a task drains the lifetime
+// reader's stdout channel into the run's queues — the role Python's reader thread plays
+// (`process.py`'s `start_reader` filling `EngineRun`'s queues). The run is per request, so its
+// queues never carry a previous request's lines.
+// ---------------------------------------------------------------------------
+
+/// The engine's stdin as a synchronous writer: [`EngineRun::write_stdin`] holds the run's write lock
+/// and writes through this while the engine's pipe is tokio-async, so each write drives one `block_on`
+/// around the async write and flush. The caller is a runtime worker or a blocking thread, as the
+/// vision encoder's seam's is.
+struct EngineStdin {
+    stdin: Arc<Mutex<ChildStdin>>,
+}
+
+impl Write for EngineStdin {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        tokio::runtime::Handle::current().block_on(async {
+            let mut stdin = self.stdin.lock().await;
+            stdin.write_all(buf).await?;
+            stdin.flush().await?;
+            Ok(buf.len())
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        // The write flushes; there is no separate buffer to drain.
+        Ok(())
+    }
+}
+
+/// The engine's child as an [`EngineProc`]: liveness and shutdown over the tokio child, each query
+/// driving one `block_on`. Python's `EngineRun.proc` — `proc.poll()` for [`EngineProc::alive`],
+/// `terminate`/`kill`/`wait` for the rest. `start_kill` ends the child; the engine honours QUIT/STOP
+/// on its own protocol, so this is the server ending a wedged engine, not a normal stop.
+struct EngineChildProc {
+    child: Arc<Mutex<Child>>,
+}
+
+impl EngineProc for EngineChildProc {
+    fn alive(&self) -> bool {
+        tokio::runtime::Handle::current()
+            .block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) })
+    }
+
+    fn terminate(&self) {
+        tokio::runtime::Handle::current().block_on(async {
+            let _ = self.child.lock().await.start_kill();
+        });
+    }
+
+    fn kill(&self) {
+        self.terminate();
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        tokio::runtime::Handle::current().block_on(async {
+            let mut child = self.child.lock().await;
+            matches!(tokio::time::timeout(timeout, child.wait()).await, Ok(Ok(_)))
+        })
+    }
+}
+
+/// Render a pass's sampling keys into the engine's [`Sampling`], the way Python's
+/// `ProcessEngine.sampling_keys` reads the request's dict: every key the pass carries becomes its
+/// field and every absent key stays `None`, so the payload builder omits it from the wire. The client
+/// keys are their own names; the server-internal ones ride their `_`-prefixed request keys. The
+/// projection, reply and script-filter keys follow with the work that owns them.
+fn sampling_from_map(map: &Map<String, Value>) -> Sampling {
+    fn number(map: &Map<String, Value>, key: &str) -> Option<f64> {
+        map.get(key).and_then(Value::as_f64)
+    }
+    fn count(map: &Map<String, Value>, key: &str) -> Option<i64> {
+        map.get(key).and_then(|value| match value {
+            Value::Number(number) => number
+                .as_i64()
+                .or_else(|| number.as_f64().map(|float| float as i64)),
+            _ => None,
+        })
+    }
+    Sampling {
+        temperature: number(map, "temperature"),
+        top_p: number(map, "top_p"),
+        top_k: count(map, "top_k"),
+        min_p: number(map, "min_p"),
+        repetition_penalty: number(map, "repetition_penalty"),
+        frequency_penalty: number(map, "frequency_penalty"),
+        presence_penalty: number(map, "presence_penalty"),
+        penalty_last_n: count(map, "penalty_last_n"),
+        thinking_temperature: number(map, "thinking_temperature"),
+        think_close: count(map, "think_close"),
+        think_close_seq: count(map, "think_close_seq"),
+        seed: count(map, "seed"),
+        tfs: number(map, "tfs"),
+        typical: number(map, "typical"),
+        top_a: number(map, "top_a"),
+        xtc_probability: number(map, "xtc_probability"),
+        xtc_threshold: number(map, "xtc_threshold"),
+        dynatemp_min: number(map, "dynatemp_min"),
+        dynatemp_max: number(map, "dynatemp_max"),
+        dynatemp_exponent: number(map, "dynatemp_exponent"),
+        smoothing_factor: number(map, "smoothing_factor"),
+        smoothing_curve: number(map, "smoothing_curve"),
+        grammar: map.get(GRAMMAR_KEY).cloned(),
+        gprompt: count(map, GPROMPT_KEY),
+        logit_bias: map.get(BIAS_KEY).and_then(logit_bias_from),
+        logprobs: count(map, LOGPROBS_KEY),
+    }
+}
+
+/// The request's checked logit-bias map (`_logit_bias`): token ids as the object's keys, each a bias.
+/// Mirrors `normalize` in `serve/api/logit_bias.py`, which the handler has already run, so an
+/// unparseable key or value is skipped rather than refused.
+fn logit_bias_from(value: &Value) -> Option<BTreeMap<i64, f64>> {
+    let object = value.as_object()?;
+    let mut bias = BTreeMap::new();
+    for (token, weight) in object {
+        let (Ok(id), Some(weight)) = (token.parse::<i64>(), weight.as_f64()) else {
+            continue;
+        };
+        bias.insert(id, weight);
+    }
+    Some(bias)
+}
+
+/// The per-request reader: drain the lifetime reader's stdout channel into the run's queues, routing
+/// each line exactly as [`crate::engine_run::run_reader`] does — the role Python's reader thread
+/// plays (`process.py`'s `start_reader`). It differs from `run_reader` in one way, forced by the
+/// per-request run: it stops at the request's terminal line — a `DONE`/`ERR` reply or a fatal
+/// verifier line — or at the engine's EOF, so the next request's reader can take the stdout channel,
+/// then publishes the EOF sentinel to every queue, as `run_reader`'s `finally` does. INFO/READY/VIDEO
+/// are start-up lines and do not appear mid-request.
+async fn feed_run_stdout(stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>, run: Arc<EngineRun>) {
+    let mut receiver = stdout_rx.lock().await;
+    let batch = run.queues().slot_q.len();
+    let mut last_line: Option<String> = None;
+    loop {
+        let line = match receiver.recv().await {
+            Some(EngineLine::Other(text)) => text,
+            Some(EngineLine::Eof) | None => break,
+            // INFO/READY/VIDEO do not appear mid-request; ignore anything stray rather than fail.
+            Some(_) => continue,
+        };
+        let normalized = engine_line(&line);
+        let routed = route(&normalized, batch);
+        run.state().lock().unwrap().apply(&routed, &normalized, batch, monotonic_secs());
+        let terminal = match &routed {
+            Route::Control => {
+                run.queues().lines.put_line(normalized.clone());
+                // `SoloRun::feed` ends the run on a line starting DONE or ERR; stop here so the next
+                // request's reader can take the stdout channel.
+                normalized.starts_with(DONE_KEYWORD) || normalized.starts_with(ERR_KEYWORD)
+            }
+            Route::Prompt => {
+                run.queues().prompt_q.put_line(normalized.clone());
+                false
+            }
+            Route::Trace => {
+                run.queues().trace_q.put_line(normalized.clone());
+                false
+            }
+            Route::Cache => {
+                run.queues().cache_q.put_line(normalized.clone());
+                false
+            }
+            Route::Slot { slot, .. } => {
+                run.queues().slot_q[*slot].put_line(normalized.clone());
+                false
+            }
+            Route::Fatal(_) => {
+                // The engine may stay alive but takes no more requests: end it, as `run_reader` does.
+                if let Some(proc) = run.proc() {
+                    proc.terminate();
+                }
+                true
+            }
+            // Auto/Info/Console/Conversation/Wait update state only; they are not replies.
+            _ => false,
+        };
+        last_line = Some(normalized);
+        if terminal {
+            break;
+        }
+    }
+    // Python's `finally`: the run has ended; publish EOF to every queue so a waiting request wakes.
+    run.state().lock().unwrap().finish(last_line.as_deref());
+    let queues = run.queues();
+    queues.lines.put_eof();
+    queues.prompt_q.put_eof();
+    queues.trace_q.put_eof();
+    queues.cache_q.put_eof();
+    for queue in &queues.slot_q {
+        queue.put_eof();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,12 +770,14 @@ impl Engine {
 // over the resident `Engine`: the facts the engine states at start-up — the context size from its
 // READY line, its `INFO` facts, and the slot count parsed from `batch_slots`.
 //
-// The mutating lifecycle commands (`asleep`/`restart`/`reap`/`wake`/`apply_vram_reserve`/
-// `restore_s`/`death_note`/`log_path`/`exit_code`/`unloaded`/`load_status`), the live progress reads
-// (`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`), the `last`/`gen`
-// figures and the `generate` bridge land with the wider EngineControl port (p4-engine-control);
-// until then the trait's defaults stand in, so an engine that cannot be asked reads as "does not
-// report it", exactly as Python's `getattr` defaults do.
+// The `generate` bridge below lands the production `EngineFacts::generate` (p4-engine-control): it
+// drives `engine_solo::generate_once` over the live engine, so the server serves a completion over a
+// real engine instead of the trait default's zero tokens. The mutating lifecycle commands
+// (`asleep`/`restart`/`reap`/`wake`/`apply_vram_reserve`/`restore_s`/`death_note`/`log_path`/
+// `exit_code`/`unloaded`/`load_status`), the live progress reads (`window_stats`/`progress`/
+// `queue_depth`/`prefill_tok_s_mean`/`prompt_progress`) and the `last`/`gen` figures follow with the
+// wider EngineControl port; until then the trait's defaults stand in, so an engine that cannot be
+// asked reads as "does not report it", exactly as Python's `getattr` defaults do.
 // ---------------------------------------------------------------------------
 impl EngineFacts for Engine {
     /// The context size the engine reported at READY (Python's `engine.max_context`).
@@ -575,6 +808,105 @@ impl EngineFacts for Engine {
     /// is stable for its lifetime, so the two are the same.
     fn known_ctx(&self) -> u64 {
         self.max_context
+    }
+
+    /// Python's `ProcessEngine.generate` driving `_generate_once`: bridge one pass to
+    /// [`generate_once`] over the live engine. The pass's prompt, cap, sampling and events become the
+    /// [`SoloRequest`]/[`SoloEngine`] the run reads; the engine's stdin and child are reached through
+    /// the synchronous adapters above, and the lifetime reader's stdout channel is drained into the
+    /// per-request run's queues by [`feed_run_stdout`]. This is the production `impl` the trait
+    /// default (an engine that generates nothing and drains at once) stood in for until now.
+    fn generate(
+        &self,
+        pass: &mut EnginePass<'_>,
+        emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    ) -> Result<(), SoloFailure> {
+        // The engine's primitives (the request lock, stdin, the child) are tokio's, and this seam is
+        // synchronous: the service pipeline calls it from a runtime worker — the async handler calls
+        // `run_raw` directly — where a bare `block_on` panics with "cannot start a runtime from within
+        // a runtime". `block_in_place` tells the runtime this worker is blocking, so the bridge's
+        // `block_on` calls and the Condvar wait inside `generate_once` run while the lifetime reader
+        // and the per-request feeder drive the engine on the other workers. The encode seam makes the
+        // same crossing from a dedicated blocking thread.
+        tokio::task::block_in_place(move || self.generate_blocking(pass, emit))
+    }
+}
+
+impl Engine {
+    /// The blocking body of [`EngineFacts::generate`], run inside `block_in_place` on a runtime worker
+    /// (the wrapper above explains why). Python's `ProcessEngine.generate` driving `_generate_once`:
+    /// bridge one pass to [`generate_once`] over the live engine. The pass's prompt, cap, sampling and
+    /// events become the [`SoloRequest`]/[`SoloEngine`] the run reads; the engine's stdin and child are
+    /// reached through the synchronous adapters above, and the lifetime reader's stdout channel is
+    /// drained into the per-request run's queues by [`feed_run_stdout`].
+    fn generate_blocking(
+        &self,
+        pass: &mut EnginePass<'_>,
+        emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    ) -> Result<(), SoloFailure> {
+        // Serialise against the async request path (the OpenAI/Responses handlers) that shares this
+        // engine: the engine produces one completion at a time, exactly as `run_request` does.
+        let _request_guard = tokio::runtime::Handle::current().block_on(self.request_lock.lock());
+
+        // The per-request run over this engine's stdin and child, with the reader that fills its
+        // queues. A fresh run per request means its queues never carry a previous request's lines.
+        let mut run = EngineRun::new(false, 0);
+        run.attach(
+            Box::new(EngineStdin {
+                stdin: Arc::clone(&self.stdin),
+            }),
+            Box::new(EngineChildProc {
+                child: Arc::clone(&self.child),
+            }),
+        );
+        let run = Arc::new(run);
+        // Fire-and-forget: the reader stops at this request's terminal line (or the engine's EOF) and
+        // releases the stdout channel for the next request. Awaiting it here would block on an engine
+        // that ended the request without a DONE.
+        tokio::runtime::Handle::current()
+            .spawn(feed_run_stdout(Arc::clone(&self.stdout_rx), Arc::clone(&run)));
+
+        // The pass's sampling keys rendered into the engine's sampling (Python's `sampling_keys` reads
+        // the same request dict); `None` sends no keys.
+        let sampling = pass.sampling.map(sampling_from_map);
+
+        // The per-request figures the run folds the reply into (Python's `self.progress`/`self.last`).
+        let mut progress = PromptProgress::default();
+        let mut last = RunState::default();
+
+        // A text prompt goes out as GENT and ids as GEN; `generate_once` resolves a text prompt to ids
+        // first when the engine takes ids or the prompt carries embeddings.
+        let (ids, text) = match &mut pass.prompt {
+            PassPrompt::Text(text) => (Vec::new(), Some(&mut **text)),
+            PassPrompt::Ids(ids) => (ids.iter().map(|&id| i64::from(id)).collect(), None),
+        };
+
+        let request = SoloRequest {
+            ids,
+            text,
+            max_new: pass.cap,
+            sampling: sampling.as_ref(),
+            embeddings: pass.embeddings,
+            progress: &mut progress,
+            last: &mut last,
+            stamps: pass.stamps.as_deref_mut(),
+        };
+
+        // The per-request run is always the engine's current one (there is no restart under a request
+        // yet); the death note is the engine's own (empty until the control port records one).
+        let is_current = || true;
+        let death_note = || self.death_note();
+        let engine = SoloEngine {
+            run: &run,
+            is_current: &is_current,
+            death_note: &death_note,
+            can_stop: self.can_stop,
+            max_context: self.max_context as i64,
+            silence_s: ENGINE_SILENCE_S,
+            text_prompt: self.takes_text_prompt(),
+        };
+
+        generate_once(&engine, request, pass.cancel, pass.stop_soon, emit)
     }
 }
 
@@ -1247,6 +1579,79 @@ mod tests {
         assert_eq!(bare.video_state(), None);
         let _ = engine.child.lock().await.start_kill();
         let _ = bare.child.lock().await.start_kill();
+    }
+
+    /// The production `Engine` serves a completion through the `EngineFacts::generate` seam: a real
+    /// child process — a python3 double that speaks the start-up handshake and the GEN reply protocol —
+    /// is driven through `generate`, and the tokens it replies with come out as `SoloYield::Token`s.
+    /// This is what the scripted doubles (ReplayEngine, RawReplayEngine) never proved: the PRODUCTION
+    /// engine over a real process, not a recorded script. It runs on a runtime worker — the shape the
+    /// service pipeline uses — where `block_in_place` inside `generate` carries the blocking bridge
+    /// while the lifetime reader and the per-request feeder drive the engine on the other workers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_serves_tokens_through_the_generate_bridge() {
+        let double = engine_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // An ids prompt: the double answers the GEN it reads with two tokens and a DONE.
+        let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+        let ids = [1u32, 2, 3];
+        let mut pass = EnginePass {
+            prompt: PassPrompt::Ids(&ids),
+            cap: 8,
+            sampling: None,
+            cancel: &cancel,
+            stop_soon: None,
+            embeddings: None,
+            session: None,
+            stamps: None,
+            pin_session: false,
+        };
+
+        let mut tokens: Vec<i64> = Vec::new();
+        let mut emit = |item: SoloYield| -> SoloFlow {
+            if let SoloYield::Token(token) = item {
+                tokens.push(token.id);
+            }
+            SoloFlow::Continue
+        };
+
+        // The trait method, not the inherent `Engine::generate(payload)` (the async request path's).
+        let result = EngineFacts::generate(&engine, &mut pass, &mut emit);
+        assert!(result.is_ok(), "the generate bridge failed: {result:?}");
+        assert_eq!(tokens, vec![65, 66], "the engine's tokens come out through the seam");
+
+        engine.shutdown().await;
+    }
+
+    /// A python3 engine double written to a temp executable: it reports the start-up handshake (an INFO
+    /// fact, then READY with a context and the stop token), reads the one request line the service
+    /// writes, then streams two tokens and a DONE — the exact line shapes `SoloRun::feed` parses. It is
+    /// python3 rather than a shell script because `sh`'s `printf` block-buffers into a pipe, while
+    /// python3 with `flush=True` pushes every line to the reader as it is written.
+    fn engine_double() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join("basalt_generate_bridge_double.py");
+        std::fs::write(
+            &path,
+            "#!/usr/bin/env python3\n\
+             import sys\n\
+             print(\"INFO batch_slots=0\", flush=True)\n\
+             print(\"READY 4096 stop\", flush=True)\n\
+             sys.stdin.readline()\n\
+             print(\"T 65\", flush=True)\n\
+             print(\"T 66\", flush=True)\n\
+             print(\"DONE 2 140 1.0 1.0 length 0 0 99\", flush=True)\n",
+        )
+        .expect("writes the engine double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the engine double executable");
+        }
+        path
     }
 
     // -- GENT construction --------------------------------------------------
