@@ -277,6 +277,11 @@ impl std::fmt::Display for ServerFailure {
 pub enum ControlFailure {
     /// Python's `ValueError`: the engine cannot do it, or refuses.
     Refused(String),
+    /// Python's `RamShort` (a `ValueError` subclass): the RAM check's refusal to hold a sleeping
+    /// engine's GPU state, carrying its numbers (`ram_free_mib`/`state_mib`/`keep_mib`). Python's
+    /// sleep refusal reads them off the exception (`getattr(e, "fields", {})`) and words the
+    /// outcome's reason itself; this variant is what the engine's sleep seam raises for it.
+    Ram(crate::service_core::RamShort),
     /// Python's `TimeoutError`: the engine did not answer the command.
     Timeout(String),
     /// Python's `EngineDied` family: the engine ended mid-command.
@@ -285,10 +290,12 @@ pub enum ControlFailure {
 
 impl ControlFailure {
     /// The message the client sees — Python's `str(exception)`.
-    pub fn message(&self) -> &str {
+    pub fn message(&self) -> String {
         match self {
-            ControlFailure::Refused(message) | ControlFailure::Timeout(message) => message,
-            ControlFailure::Engine(failure) => failure.message(),
+            ControlFailure::Refused(message) | ControlFailure::Timeout(message) => message.clone(),
+            // Python's `str(RamShort)`: the numbers it carries.
+            ControlFailure::Ram(ram) => ram.to_string(),
+            ControlFailure::Engine(failure) => failure.message().to_string(),
         }
     }
 
@@ -297,7 +304,7 @@ impl ControlFailure {
     /// A timeout is not caught there, so it rides out of the router's fan-out.
     pub fn is_refused_or_death(&self) -> bool {
         match self {
-            ControlFailure::Refused(_) => true,
+            ControlFailure::Refused(_) | ControlFailure::Ram(_) => true,
             ControlFailure::Engine(failure) => failure.is_engine_death(),
             ControlFailure::Timeout(_) => false,
         }

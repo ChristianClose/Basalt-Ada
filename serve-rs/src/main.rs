@@ -1789,9 +1789,10 @@ mod tests {
 
     /// test_pause_control.py's test_pause_refuses_new_requests_with_retry_after and
     /// test_wake_resumes_acceptance, and test_sleep_control.py's unsupported mapping: the pause
-    /// stands and answers, the unload it was asked for answers its status, and the wake maps the
-    /// engine's answer. RowEngine carries no sleep/wake seam, so the controls answer the trait's
-    /// "unsupported" refusals — the handler's status mapping is what these test.
+    /// stands and answers, the unload it was asked for answers its status, a sleep on an engine
+    /// without the seam answers its refusal, and the wake answers the service's own wake — the
+    /// loaded engine is already awake, so the wake succeeds (test_pause_control.py:139-142). The
+    /// handler's status mapping is what these test.
     #[tokio::test]
     async fn the_pause_and_wake_controls_answer_the_router() {
         let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
@@ -1807,12 +1808,18 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(body["status"], "paused");
         assert_eq!(body["unload"], "not loaded");
-        // POST /wake: the engine cannot reclaim the GPU — the refusal's reason rides the body
-        // (handler.py:657-659), and 501 is the unsupported control's code (handler.py:655).
-        let (status, body, _) = routed_post_raw(state.clone(), "/wake", b"{}".to_vec(), &json).await;
+        // POST /sleep: RowEngine carries no sleep seam, so the service answers the engine's
+        // "cannot sleep" refusal — the reason rides the body (handler.py:657-659), and 501 is the
+        // unsupported control's code (handler.py:655; test_sleep_control.py:101-107's shape).
+        let (status, body, _) = routed_post_raw(state.clone(), "/sleep", b"{}".to_vec(), &json).await;
         assert_eq!(status, 501);
         assert_eq!(body["status"], "unsupported");
-        assert_eq!(body["reason"], "this engine cannot reclaim the GPU");
+        assert_eq!(body["reason"], "this engine cannot sleep");
+        // POST /wake: the service's own wake — the loaded engine is already awake, so the wake
+        // answers it (test_pause_control.py's test_wake_resumes_acceptance: 200 {"status":"awake"}).
+        let (status, body, _) = routed_post_raw(state.clone(), "/wake", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "status": "awake" }));
     }
 
     /// handler.py's /load, /unload and the /v1/load family: the shown model loads ahead of a

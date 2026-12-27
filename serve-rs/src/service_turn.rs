@@ -29,6 +29,7 @@
 //!   an owned `Map` clone behind the mutex (the resize route sets it; the gate waits on it).
 #![allow(dead_code)] // staged module: the Service.run generator that consumes these is not ported yet.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -118,16 +119,23 @@ impl Drop for FifoGuard {
 /// here while a VRAM resize is queued (Python's `_vram_gate`).
 #[derive(Default)]
 pub struct VramQueue {
-    queued: Mutex<Option<Map<String, Value>>>,
+    /// The queued resize, as a shared cell: Python's `vram_queued` is one dict object the resize
+    /// route holds (`mine`) AND the queue holds, so the worker's `_apply_vram` writes its
+    /// `error`/`result` into the very dict `vram()` reads back when it finds the queue empty. The
+    /// `Arc<Mutex<..>>` is that identity; [`Self::clear_job`] clears the queue only while it still
+    /// holds this exact cell (Python's `if self.vram_queued is job`).
+    queued: Mutex<Option<Arc<Mutex<Map<String, Value>>>>>,
     /// Python's `self.vram_applied` (`service_core.py:333`): the last applied resize,
     /// `{"reserve_mib": N, "at": int(time.time())}`, and Python's `self.vram_error`
     /// (`service_core.py:335`): the last resize's error, `None` when it succeeded or none ran.
     /// Python guards all three figures under the one `vram_cv` Condition; here `queued`'s mutex is
     /// held across [`Self::wait`]'s Condvar waits, so the two records get their own mutexes — the
-    /// worker's writes must not block a request waiting for its turn. The `_vram_worker` that
-    /// writes them is itself unported (`service_load.rs`'s REMAINS note), so they default to `None`.
+    /// worker's writes must not block a request waiting for its turn.
     applied: Mutex<Option<Map<String, Value>>>,
     error: Mutex<Option<String>>,
+    /// Python's `self.vram_worker` (None when no worker runs): the `_vram_worker` slot, taken by
+    /// [`Self::take_worker`] and released by [`Self::stop_worker`].
+    worker: AtomicBool,
     cv: Condvar,
 }
 
@@ -138,7 +146,11 @@ impl VramQueue {
 
     /// The queued resize, if one is waiting to be applied (Python's `vram_queued`).
     pub fn queued(&self) -> Option<Map<String, Value>> {
-        self.queued.lock().unwrap().clone()
+        self.queued
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|job| job.lock().unwrap().clone())
     }
 
     /// The last applied resize (Python's `self.vram_applied`), `None` when none has been applied.
@@ -164,8 +176,57 @@ impl VramQueue {
     /// Set or clear the queued resize and wake the waiting requests (Python's
     /// `self.vram_queued = ...` under `with self.vram_cv`, then `vram_cv.notify_all()`).
     pub fn set(&self, value: Option<Map<String, Value>>) {
-        *self.queued.lock().unwrap() = value;
+        *self.queued.lock().unwrap() = value.map(|map| Arc::new(Mutex::new(map)));
         self.cv.notify_all();
+    }
+
+    /// Queue the shared job cell (Python's `self.vram_queued = mine` under `with self.vram_cv`,
+    /// where `mine` is the dict the resize route keeps) and wake the waiting requests. Returns
+    /// whether a job was already queued — Python's `replaced = self.vram_queued is not None`, read
+    /// under the same hold of the queue's lock.
+    pub fn set_job(&self, job: Arc<Mutex<Map<String, Value>>>) -> bool {
+        let mut queued = self.queued.lock().unwrap();
+        let replaced = queued.is_some();
+        *queued = Some(job);
+        drop(queued);
+        self.cv.notify_all();
+        replaced
+    }
+
+    /// The queued job cell, without taking it (Python's `job = self.vram_queued` under
+    /// `with self.vram_cv`): the resize route's own cell once queued, so its `error`/`result`
+    /// writes are the queue's.
+    pub fn peek_job(&self) -> Option<Arc<Mutex<Map<String, Value>>>> {
+        self.queued.lock().unwrap().clone()
+    }
+
+    /// Clear the queue when it still holds this exact cell (Python's
+    /// `if self.vram_queued is job: self.vram_queued = None` + `notify_all`): a newer resize that
+    /// replaced it stays queued. `true` when this cell was the queued one.
+    pub fn clear_job(&self, job: &Arc<Mutex<Map<String, Value>>>) -> bool {
+        let mut queued = self.queued.lock().unwrap();
+        let held = queued
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, job));
+        if held {
+            *queued = None;
+        }
+        drop(queued);
+        if held {
+            self.cv.notify_all();
+        }
+        held
+    }
+
+    /// Python's `if self.vram_worker is None: self.vram_worker = Thread(...)`: take the worker
+    /// slot. `true` when this caller must start the worker (none ran); `false` when one is alive.
+    pub fn take_worker(&self) -> bool {
+        !self.worker.swap(true, Ordering::SeqCst)
+    }
+
+    /// Python's `self.vram_worker = None` (the `_vram_worker`'s `finally`).
+    pub fn stop_worker(&self) {
+        self.worker.store(false, Ordering::SeqCst);
     }
 
     /// Python's `self.vram_cv.wait(timeout=...)`: wait up to `timeout` for the queue to empty, then
@@ -184,7 +245,7 @@ impl VramQueue {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard = next;
             if result.timed_out() && guard.is_some() {
-                return guard.clone();
+                return guard.as_ref().map(|job| job.lock().unwrap().clone());
             }
         }
     }

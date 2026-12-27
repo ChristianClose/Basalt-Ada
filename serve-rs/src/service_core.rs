@@ -39,7 +39,7 @@ use crate::engine_run::ConversationTotals;
 use crate::engine_slots::SlotView;
 use crate::engine_solo::{SoloFlow, SoloFailure, SoloYield};
 use crate::engine_stats::{ProgressState, RunState, RunStats};
-use crate::errors::{ServerFailure, CTX_SLACK};
+use crate::errors::{ControlFailure, ServerFailure, CTX_SLACK};
 use crate::frontend::{anthropic_to_messages, mark_think_literals, media_of, unmark_think_literals};
 use crate::live::LiveRequest;
 use crate::prompt::PromptText;
@@ -288,7 +288,7 @@ impl std::fmt::Display for Outcome {
 
 /// The RAM check's refusal to hold a sleeping engine's GPU state: the message and the numbers in `fields`
 /// (Python's `RamShort(ValueError)`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RamShort {
     pub free_mib: i64,
     pub state_mib: i64,
@@ -937,6 +937,104 @@ pub trait EngineFacts: Send + Sync {
     fn load_status(&self) -> Option<Map<String, Value>> {
         None
     }
+    // ─── the engine's control commands (Python's engine `can_sleep`/`sleep`/`trim`/`trace`/
+    // ─── `clear_cache`/`vram`/`unload`/`discard`/`close`/`held_mib`/`pid`) ───
+    // Python reaches these with `hasattr(engine, ...)` and raises `ValueError` for an engine without
+    // the command; the defaults here are those. The `supports_*` booleans are the `hasattr` reads the
+    // service makes BEFORE its own load/asleep/busy checks (Python's check order stands: an engine
+    // without the command refuses before the service reads its state); the command seams themselves
+    // answer the engine's figures, or the refusal/timeout/death the control endpoints map. The
+    // production engine implements them over its command channel.
+
+    /// Python's `engine.can_sleep`: whether this engine can be slept at all. The default says no —
+    /// an engine that does not answer the seam keeps the "cannot sleep" behaviour.
+    fn can_sleep(&self) -> bool {
+        false
+    }
+    /// Python's `engine.sleep(ram_check=...)`: the SLEEP command (the expert cache's VRAM back), then
+    /// the driver moves the rest of the GPU state to host memory and releases the VRAM. `ram_check`,
+    /// asked once the cache is down, says why the rest would not fit in RAM (`Ok(())`: it fits); on
+    /// `Err` the engine wakes itself back and returns the refusal, keeping the engine as it was. The
+    /// default refuses — `can_sleep` says no by default too, so an engine that does not answer the
+    /// seam never reaches it.
+    fn sleep(&self, _ram_check: &dyn Fn() -> Result<(), ControlFailure>) -> Result<(), ControlFailure> {
+        Err(ControlFailure::Refused(
+            "this engine has no sleep command".to_string(),
+        ))
+    }
+    /// Python's `hasattr(engine, "trim")`: the service reads it before its own load/asleep checks.
+    fn supports_trim(&self) -> bool {
+        false
+    }
+    /// Python's `engine.trim()`: parked and live conversations go to the disk tier and the engine
+    /// gives back the RAM it can; the answer carries its `before_mib`/`after_mib` free-RAM figures.
+    fn trim(&self) -> Result<Map<String, Value>, ControlFailure> {
+        Err(ControlFailure::Refused(
+            "this engine cannot trim its memory".to_string(),
+        ))
+    }
+    /// Python's `hasattr(engine, "trace")`: the service reads it before calling the engine.
+    fn supports_trace(&self) -> bool {
+        false
+    }
+    /// Python's `engine.trace()`: the flight recorder dump's answer, `{"path": the file}`.
+    fn trace(&self) -> Result<Map<String, Value>, ControlFailure> {
+        Err(ControlFailure::Refused(
+            "this engine cannot dump a trace".to_string(),
+        ))
+    }
+    /// Python's `hasattr(engine, "clear_cache")`: the service reads it after its loaded/asleep checks.
+    fn supports_clear_cache(&self) -> bool {
+        false
+    }
+    /// Python's `engine.clear_cache()`: the conversation cache's emptied figures.
+    fn clear_cache(&self) -> Result<Map<String, Value>, ControlFailure> {
+        Err(ControlFailure::Refused(
+            "this engine has no conversation cache".to_string(),
+        ))
+    }
+    /// Python's `hasattr(engine, "vram")`: the service reads it before queueing a resize.
+    fn supports_vram(&self) -> bool {
+        false
+    }
+    /// Python's `engine.vram(reserve_mib)`: resize the expert cache to leave `reserve_mib` free
+    /// (None: the starting reserve); the answer is the engine's figures.
+    fn vram(&self, _reserve_mib: Option<i64>) -> Result<Map<String, Value>, ControlFailure> {
+        Err(ControlFailure::Refused(
+            "this engine cannot resize its VRAM use".to_string(),
+        ))
+    }
+    /// Python's `hasattr(engine, "unload")`: the unload path reads it before taking the turn.
+    fn supports_unload(&self) -> bool {
+        false
+    }
+    /// Python's `engine.unload()`: release a loaded engine's resources without restarting it. The
+    /// `Err` is the engine's own answer (`EngineStuck` stands in for Python's `close` failing).
+    fn unload(&self) -> Result<(), ServerFailure> {
+        Err(ServerFailure::EngineStuck(
+            "this engine has no unload command".to_string(),
+        ))
+    }
+    /// Python's `engine.discard()`: release a parked engine's resources. The default is a no-op —
+    /// an engine that does not answer the seam keeps the state the park left behind, which the
+    /// router's swap teardown tolerates.
+    fn discard(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Python's `engine.close()`: stop the engine process. The default is a no-op, like `discard`.
+    fn close(&self) -> Result<(), String> {
+        Ok(())
+    }
+    /// Python's `engine.held_mib()`: the RAM the engine's process holds besides file-backed pages
+    /// (anonymous + shared, from /proc/PID/status); None where that is unreadable.
+    fn held_mib(&self) -> Option<i64> {
+        None
+    }
+    /// Python's `engine.proc.pid` (via `engine.proc`): the engine process's PID, for the sleep's
+    /// RAM check and the unload's accounting. None for an engine without a process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
     // ─── the live progress reads (the `getattr(engine, ...)` figures the live line reports) ───
     // Python reaches each as `getattr(engine, ...)` and skips it when the engine does not carry it,
     // so every one defaults to "the engine does not report it". The production `impl` lands with
@@ -1199,6 +1297,14 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// Python's `external_sleep`: POST /sleep parked the model by hand; POST /wake before using it
     /// (`load`/`ensure_loaded` refuse while it is set).
     pub external_sleep: bool,
+    /// Python's `sleep_refused_at`: when the engine's RAM check last refused to hold a sleeping
+    /// engine's GPU state. A refusal is only reported while the caller is still the same one —
+    /// Python compares this against `last_request_at or started_at` (`sleep_refused_at == (...)`);
+    /// a request that started since the refusal clears it. `None`: never refused.
+    pub sleep_refused_at: Option<f64>,
+    /// Python's `idle_unload_s` (config): the seconds an idle model is unloaded after, 0 when the
+    /// operator has not set one. The sleep refusal's hint reads it to point at the flag.
+    pub idle_unload_s: f64,
     /// The failed start-up's error, kept for the requests queued behind it (Python's `boot_error`):
     /// they get its `EngineStartError` instead of a second try.
     pub boot_error: Option<ServerFailure>,
@@ -1304,6 +1410,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             request_ctx: RequestCtx::default(),
             embeddings: RefCell::new(None),
             external_sleep: false,
+            sleep_refused_at: None,
+            idle_unload_s: 0.0,
             boot_error: None,
             load_kind: LoadKind::default(),
             loading: false,

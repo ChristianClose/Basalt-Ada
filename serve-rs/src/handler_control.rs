@@ -248,6 +248,9 @@ fn parse_control_object(body: &[u8]) -> Result<Value, Response> {
 fn control_failure_response(failure: &ControlFailure, stopping: bool) -> Response {
     match failure {
         ControlFailure::Refused(message) => invalid_request(message),
+        // Python's `RamShort` is a `ValueError`: the outer `except ValueError` reads it as the
+        // request's own fault, exactly like a plain refusal.
+        ControlFailure::Ram(ram) => invalid_request(&ram.to_string()),
         ControlFailure::Timeout(message) => server_error(StatusCode::GATEWAY_TIMEOUT, message),
         ControlFailure::Engine(failure) => handler_raw::server_failure_response(failure, stopping),
     }
@@ -601,6 +604,8 @@ fn engine_command_response(result: Result<Value, ControlFailure>) -> Response {
         Err(ControlFailure::Timeout(message)) => server_error(StatusCode::GATEWAY_TIMEOUT, &message),
         Err(ControlFailure::Engine(failure)) => server_error(StatusCode::SERVICE_UNAVAILABLE, failure.message()),
         Err(ControlFailure::Refused(message)) => server_error(StatusCode::CONFLICT, &message),
+        // Python's `RamShort` is a `ValueError`: the 409 clause, like a plain refusal.
+        Err(ControlFailure::Ram(ram)) => server_error(StatusCode::CONFLICT, &ram.to_string()),
     }
 }
 
@@ -631,6 +636,8 @@ pub async fn trim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
             server_error(StatusCode::SERVICE_UNAVAILABLE, failure.message())
         }
         Err(ControlFailure::Refused(message)) => invalid_request(&message),
+        // Python's `RamShort` is a `ValueError`: the outer `except ValueError` answers 400.
+        Err(ControlFailure::Ram(ram)) => invalid_request(&ram.to_string()),
         Err(ControlFailure::Timeout(message)) => server_error(StatusCode::GATEWAY_TIMEOUT, &message),
     }
 }
