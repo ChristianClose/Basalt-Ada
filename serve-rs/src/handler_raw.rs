@@ -588,8 +588,9 @@ impl Drop for TurnGuard {
 /// Wait for the turn to be granted, which may take a swap (Python's `_take_turn`'s wait loop:
 /// `router.wait` / `poll_s` / `check_timeout`). The client-cancel check — `cancel.is_set()` raising
 /// `ClientGone` — and the stream's keep-alive beat are deferred: this path buffers the whole answer,
-/// so there is no socket to watch or write to while the request queues.
-fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), ServerFailure> {
+/// so there is no socket to watch or write to while the request queues. The control routes' loads
+/// (handler.py's `/load`, `/v1/load`) take their turns through the same loop.
+pub(crate) fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), ServerFailure> {
     if !router.wait(turn, Some(0.0))? {
         loop {
             if router.wait(turn, Some(router.poll_s(turn, crate::handler_routes::TURN_POLL_S)))? {
@@ -657,8 +658,9 @@ fn server_failure_parts(failure: &ServerFailure, stopping: bool) -> (StatusCode,
 }
 
 /// [`server_failure_parts`] as the answer: the 4xx/5xx with its OpenAI-shaped error body, plus the
-/// Retry-After the starting and queue refusals carry.
-fn server_failure_response(failure: &ServerFailure, stopping: bool) -> Response {
+/// Retry-After the starting and queue refusals carry. The control routes' handlers map their
+/// engine failures through it as well (Python's `do_POST` outer except clauses).
+pub(crate) fn server_failure_response(failure: &ServerFailure, stopping: bool) -> Response {
     let (status, error, retry) = server_failure_parts(failure, stopping);
     let mut response = (status, Json(json!({ "error": error }))).into_response();
     if retry {

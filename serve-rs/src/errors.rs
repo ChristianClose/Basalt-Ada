@@ -256,6 +256,11 @@ impl ServerFailure {
     }
 }
 
+/// Python's `ModelBusy("a request is running or queued")`: the message a busy model control
+/// refuses with — the `/v1/load` family's FIFO and status checks (handler.py:694, 698) and the
+/// busy unload's 409 (handler.py:685) all raise it worded this way.
+pub const MODEL_BUSY_MESSAGE: &str = "a request is running or queued";
+
 /// Python's `str(exception)`: the message the client sees.
 impl std::fmt::Display for ServerFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

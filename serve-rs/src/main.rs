@@ -37,6 +37,7 @@ mod gemma4;
 mod glm5next;
 mod grammar;
 mod handler_body;
+mod handler_control;
 mod handler_pages;
 mod handler_raw;
 mod handler_routes;
@@ -520,6 +521,24 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics_page).fallback(unrouted_fallback))
         .route("/slots", get(slots_page).fallback(unrouted_fallback))
         .route("/v1/status", get(v1_status_page).fallback(unrouted_fallback))
+        // The control surface handler.py's `do_POST` answers: the load/unload, sleep/wake and
+        // pause controls, the named-model `/v1/load` family, and the engine's trim/trace/cache
+        // commands. The gate checks their API key like the other non-public paths, as
+        // `_authorized` does in Python; the handlers enforce the own-page/JSON and control-body
+        // gates handler.py's dispatch applies before reading any body. `/v1/vram` is not here:
+        // its production path ties into the VRAM-reserve worker slice.
+        .route("/load", post(handler_control::load).fallback(unrouted_fallback))
+        .route("/unload", post(handler_control::unload).fallback(unrouted_fallback))
+        .route("/sleep", post(handler_control::sleep).fallback(unrouted_fallback))
+        .route("/wake", post(handler_control::wake).fallback(unrouted_fallback))
+        .route("/pause", post(handler_control::pause).fallback(unrouted_fallback))
+        .route("/models/load", post(handler_control::model_load).fallback(unrouted_fallback))
+        .route("/models/unload", post(handler_control::model_unload).fallback(unrouted_fallback))
+        .route("/v1/load", post(handler_control::v1_load).fallback(unrouted_fallback))
+        .route("/v1/unload", post(handler_control::v1_unload).fallback(unrouted_fallback))
+        .route("/v1/trim", post(handler_control::trim).fallback(unrouted_fallback))
+        .route("/v1/trace", post(handler_control::trace).fallback(unrouted_fallback))
+        .route("/v1/cache/clear", post(handler_control::cache_clear).fallback(unrouted_fallback))
         .route(
             "/v1/chat/completions",
             post(openai::chat_completions).fallback(unrouted_fallback),
@@ -1182,7 +1201,7 @@ fn json_status_response(status: StatusCode, body: &Value) -> Response {
 /// `_starting`: a `server_error` naming the start-up progress, with `Retry-After`. handler.py's
 /// `@starting_guard` wraps the whole `do_GET`, and the router's `shown` stands in for the
 /// `ServerStarting` it raises before a model is registered.
-fn starting_refusal(state: &Arc<AppState>) -> Response {
+pub(crate) fn starting_refusal(state: &Arc<AppState>) -> Response {
     handler_raw::model_failure_response(&errors::ServerFailure::ServerStarting(
         state.router.starting_text(),
     ))
@@ -1650,6 +1669,253 @@ mod tests {
         let status = resp.status().as_u16();
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A POST through the real router with a raw body and headers: the control routes' gates
+    /// (content type, Origin, body size) are header-level, so the body is bytes rather than
+    /// serialised JSON, and the answer's headers are read alongside its body.
+    async fn routed_post_raw(
+        state: Arc<AppState>,
+        uri: &str,
+        body: Vec<u8>,
+        headers: &[(&str, &str)],
+    ) -> (u16, Value, axum::http::HeaderMap) {
+        use tower::ServiceExt; // for `oneshot`
+        let mut builder = Request::builder().method("POST").uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req = builder.body(Body::from(body)).unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null), headers)
+    }
+
+    /// test_sleep_control.py's test_controls_require_auth_and_safe_json_origin, for the gates
+    /// every control route shares: a foreign Origin is 403 in the route's own words, a non-JSON
+    /// content type (or none) is 415, and the same host's page passes to the dispatch.
+    #[tokio::test]
+    async fn the_control_routes_gate_on_json_and_the_own_page() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        // A foreign Origin: the route's own description words the refusal (test_sleep_control.py:173).
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/sleep",
+            b"{}".to_vec(),
+            &[("Content-Type", "application/json"), ("Origin", "https://foreign.invalid")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "the model can be put to sleep or woken only from the server's own page"
+        );
+        // The same host's page: the gate passes and the dispatch answers (the engine cannot
+        // sleep, so the control's unsupported refusal, 501, is what comes back).
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/sleep",
+            b"{}".to_vec(),
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 501);
+        assert_eq!(body["status"], "unsupported");
+        // A non-JSON content type: 415 (test_sleep_control.py:174) — and no content type at all.
+        for headers in [
+            vec![("Content-Type", "text/plain")],
+            vec![],
+        ] {
+            let (status, body, _) = routed_post_raw(state.clone(), "/wake", b"{}".to_vec(), &headers).await;
+            assert_eq!(status, 415, "{headers:?}");
+            assert_eq!(body["error"]["message"], "send application/json");
+        }
+        // A GET on a control route is not found, as handler.py's `do_GET` tail answers it.
+        let (status, body, _) = routed(state, "GET", "/sleep").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "not found");
+    }
+
+    /// The control routes' body validation (test_sleep_control.py:175-179 and
+    /// test_pause_control.py's shapes): a body that is not an object, not JSON, not shaped
+    /// right, or oversized is refused before the dispatch runs.
+    #[tokio::test]
+    async fn the_control_routes_reject_malformed_bodies() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        // Not an object (test_sleep_control.py:175).
+        let (status, body, _) = routed_post_raw(state.clone(), "/sleep", b"[]".to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "send a JSON object");
+        // Not JSON (test_sleep_control.py:176).
+        let (status, body, _) = routed_post_raw(state.clone(), "/sleep", b"{bad".to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        // The wrong shape (test_sleep_control.py:177).
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/sleep", br#"{"model":"other","x":1}"#.to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "send an empty JSON object, or {\"model\": NAME}");
+        // A named model that is not configured: the dispatch's 404 (test_sleep_control.py:178).
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/sleep", br#"{"model":"other"}"#.to_vec(), &json).await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "model not found");
+        // Oversized: 413 in the API's error shape (test_sleep_control.py:179).
+        let (status, body, _) = routed_post_raw(state.clone(), "/sleep", vec![b' '; 65537], &json).await;
+        assert_eq!(status, 413);
+        assert_eq!(body["error"]["message"], "the request body is larger than 64 KiB");
+        // /pause's shapes differ (handler.py:662-666).
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/pause", br#"{"model":"x"}"#.to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "send an empty JSON object, or {\"unload\": true|false}");
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/pause", br#"{"unload":"yes"}"#.to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "unload: true or false");
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/pause", br#"{"unload":null}"#.to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "unload: true or false");
+    }
+
+    /// test_pause_control.py's test_pause_refuses_new_requests_with_retry_after and
+    /// test_wake_resumes_acceptance, and test_sleep_control.py's unsupported mapping: the pause
+    /// stands and answers, the unload it was asked for answers its status, and the wake maps the
+    /// engine's answer. RowEngine carries no sleep/wake seam, so the controls answer the trait's
+    /// "unsupported" refusals — the handler's status mapping is what these test.
+    #[tokio::test]
+    async fn the_pause_and_wake_controls_answer_the_router() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        // POST /pause: the pause stands (test_pause_control.py:66).
+        let (status, body, _) = routed_post_raw(state.clone(), "/pause", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "status": "paused" }));
+        // The unload it was asked for: nothing loaded answers "not loaded" either way
+        // (test_pause_control.py:100-106's shape).
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/pause", br#"{"unload": true}"#.to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "paused");
+        assert_eq!(body["unload"], "not loaded");
+        // POST /wake: the engine cannot reclaim the GPU — the refusal's reason rides the body
+        // (handler.py:657-659), and 501 is the unsupported control's code (handler.py:655).
+        let (status, body, _) = routed_post_raw(state.clone(), "/wake", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 501);
+        assert_eq!(body["status"], "unsupported");
+        assert_eq!(body["reason"], "this engine cannot reclaim the GPU");
+    }
+
+    /// handler.py's /load, /unload and the /v1/load family: the shown model loads ahead of a
+    /// request, the unload answers the engine's status, a named model that is not configured is
+    /// the caller's 404, and the named load answers the status, the model's v1_status and the
+    /// engine's version.
+    #[tokio::test]
+    async fn the_load_family_loads_and_answers_the_models_status() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        // POST /load: the shown model loads (handler.py:616-621).
+        let (status, body, _) = routed_post_raw(state.clone(), "/load", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "status": "loaded" }));
+        // POST /unload: the engine's unload answer, worded as Python's `{"status": r}` (handler.py:614).
+        let (status, body, _) = routed_post_raw(state.clone(), "/unload", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "status": "unsupported" }));
+        // The named family: a model that is not configured is the caller's 404 (handler.py:679-681).
+        for path in ["/v1/load", "/models/load", "/v1/unload", "/models/unload"] {
+            let (status, body, _) =
+                routed_post_raw(state.clone(), path, br#"{"model":"ghost"}"#.to_vec(), &json).await;
+            assert_eq!(status, 404, "{path}");
+            assert_eq!(body, json!({ "error": { "message": "model not found" } }), "{path}");
+        }
+        // The named load: the status, the model's v1_status and the engine's version
+        // (handler.py:705-706). The engine version is null without a build to read.
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/v1/load", br#"{"model":"basalt"}"#.to_vec(), &json).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "loaded");
+        assert!(body.get("engine").is_some());
+        // The control-body gate: /load's oversized body is refused in the control shape
+        // (handler_pages.py:72-74), not the API's.
+        let (status, body, _) = routed_post_raw(state.clone(), "/load", vec![b' '; 65537], &json).await;
+        assert_eq!(status, 413);
+        assert_eq!(body["error"]["message"], "control request body is limited to 64 KiB");
+    }
+
+    /// test_trim.py, test_trace.py and test_cache_clear.py's refusal mappings: the engine's
+    /// "cannot" answers — a trim refusal is the request's own fault (the outer `except
+    /// ValueError`, handler.py:857-863), while the trace and cache refusals are 409
+    /// server_error (handler.py:779-781, 790-792).
+    #[tokio::test]
+    async fn the_engine_command_routes_map_their_refusals() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        let (status, body, _) = routed_post_raw(state.clone(), "/v1/trim", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "this engine cannot trim its memory");
+        let (status, body, _) = routed_post_raw(state.clone(), "/v1/trace", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "this engine cannot dump a trace");
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/v1/cache/clear", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["message"], "this engine has no conversation cache");
+    }
+
+    /// handler.py:597's foreign-page check, for a /v1 control route: without an API key another
+    /// site's page is refused in the forbidden shape before the own-page gate's 403; with one,
+    /// the foreign-page check stands down and the own-page gate answers instead.
+    #[tokio::test]
+    async fn a_foreign_page_cannot_reach_a_v1_control_route_without_a_key() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/load",
+            br#"{"model":"basalt"}"#.to_vec(),
+            &[("Content-Type", "application/json"), ("Origin", "https://foreign.invalid")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(body["error"]["type"], "forbidden");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("web pages of https://foreign.invalid may not use this server without an API key"),
+            "{}",
+            body["error"]["message"]
+        );
+        // With a key the foreign-page check stands down; the own-page gate's 403 answers.
+        let keyed = state_with_access("s3cret", "https://chat.example.com");
+        let (status, body, _) = routed_post_raw(
+            keyed,
+            "/v1/load",
+            br#"{"model":"basalt"}"#.to_vec(),
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "https://foreign.invalid"),
+                ("Authorization", "Bearer s3cret"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "the model can be loaded or unloaded only from the server's own page"
+        );
     }
 
     /// A state whose one service carries the real qwen chat template and whose `models` lists it —

@@ -218,6 +218,14 @@ pub trait RouterUnit: Send + Sync {
     /// Start the replica's engine (Python's `replica.load`); the `Err` is the load's failure,
     /// which fails the swap's waiting batch (Python's `except` in `_swap`).
     fn load(&self) -> Result<(), ServerFailure>;
+    /// Start the replica's engine without waiting for its FIFO — Python's `/v1/load` non-pool
+    /// load (handler.py:691-703): the request's turn is already held, so the service's FIFO is
+    /// taken without waiting and a held FIFO, or a busy/queued status, is
+    /// [`ServerFailure::ModelBusy`]; the load itself is the service's ensure, not [`RouterUnit::load`]'s
+    /// timeout-bound wait. The Service implements it over its core; the default is the plain load.
+    fn control_load(&self) -> Result<(), ServerFailure> {
+        self.load()
+    }
     /// End the replica's engine (Python's `svc.stop`), the router's shutdown.
     fn stop(&self);
     /// End a parked replica's engine without waking it (Python's `svc.evict()`): the Service

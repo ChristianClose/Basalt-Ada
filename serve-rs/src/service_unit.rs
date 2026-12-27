@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
 use crate::engine_solo::SoloFailure;
-use crate::errors::ServerFailure;
+use crate::errors::{ServerFailure, MODEL_BUSY_MESSAGE};
 use crate::prompt::{PromptText, PromptTokenizer};
 use crate::router::RouterUnit;
 use crate::service_core::{CoreTokenizer, LoadKind, ServiceCore};
@@ -106,6 +106,31 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     fn load(&self) -> Result<(), ServerFailure> {
         self.core.lock().unwrap().load()
+    }
+
+    /// Python's `/v1/load` non-pool load (handler.py:691-703): the request's turn is already
+    /// held, so the service's FIFO is taken without waiting — a held FIFO is
+    /// [`ServerFailure::ModelBusy`] — then a busy/queued status refuses the same way, and the
+    /// load is the core's ensure, with the idle clock touched as Python's
+    /// `target.last_request_at = time.time()` does.
+    fn control_load(&self) -> Result<(), ServerFailure> {
+        let mut core = self.core.lock().unwrap();
+        if !core.fifo.try_acquire() {
+            return Err(ServerFailure::ModelBusy(MODEL_BUSY_MESSAGE.to_string()));
+        }
+        let result = (|| {
+            {
+                let status = core.status.lock().unwrap();
+                if status.busy || status.queued > 0 {
+                    return Err(ServerFailure::ModelBusy(MODEL_BUSY_MESSAGE.to_string()));
+                }
+            }
+            core.ensure_loaded()?;
+            core.last_request_at = Some(crate::service_finish::now());
+            Ok(())
+        })();
+        core.fifo.release();
+        result
     }
 
     fn stop(&self) {
