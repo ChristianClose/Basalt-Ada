@@ -220,12 +220,13 @@ impl<'a> SoloRun<'a> {
 /// The base wait for the next engine line, seconds (Python's `wait = 10.0`).
 const WAIT_BASE_S: f64 = 10.0;
 /// The heartbeat interval, seconds: a request that hears nothing for this long gets a heartbeat
-/// (Python's `time.monotonic() - beat >= 10.0`).
-const HEARTBEAT_S: f64 = 10.0;
+/// (Python's `time.monotonic() - beat >= 10.0`). The control-line wait heartbeats at the same
+/// interval (`_take_control`), so the batched path reuses this.
+pub(crate) const HEARTBEAT_S: f64 = 10.0;
 /// The run's silent note once the server has ended a silent engine (Python's `_mark_silent`).
-const SILENT_NOTE: &str = "the engine and the server lost step (engine_silence_s, 0 = wait forever)";
+pub(crate) const SILENT_NOTE: &str = "the engine and the server lost step (engine_silence_s, 0 = wait forever)";
 /// How long the silent-engine path waits for the killed child (Python's `proc.wait(timeout=20)`).
-const KILL_WAIT_S: u64 = 20;
+pub(crate) const KILL_WAIT_S: u64 = 20;
 
 /// How a solo run ends when it does not complete: Python's `EngineDied`, `EngineSilent` (a subclass
 /// of `EngineDied`) and the `request_err` of the engine's `ERR` line.

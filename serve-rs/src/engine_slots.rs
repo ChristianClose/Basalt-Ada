@@ -163,6 +163,14 @@ pub const SOLO_AGAIN_MAX: i64 = 2;
 /// ... and only with this many tokens still allowed. Python's `SOLO_AGAIN_MIN_LEFT`.
 pub const SOLO_AGAIN_MIN_LEFT: i64 = 32;
 
+/// A leaving consumer waits this long for its slot's BDONE (the request's draft counts). Python's
+/// `EngineSlots.BDONE_WAIT_S` (`process_slots.py:205`).
+pub const BDONE_WAIT_S: f64 = 2.0;
+
+/// Times one prompt read may give way to a shorter waiting one. Python's
+/// `EngineSlots.YIELDS_MAX` (`process_slots.py:207`).
+pub const YIELDS_MAX: i64 = 2;
+
 /// Python's `str.isdigit` for the engine's ASCII token counts: non-empty and all digits. The
 /// engine never sends Unicode digit characters, so the ASCII check is equivalent (the same
 /// trade `errors.rs::split_err` makes).
@@ -253,13 +261,30 @@ fn thread_ident() -> u64 {
 }
 
 /// One control-line waiter's prompt length and whether its read gave way. Python's `wait_lens`
-/// entry (`[plen, int(after_epoch is not None)]`).
+/// entry (`[plen, int(after_epoch is not None)]`), plus this port's own identity (`id`): Python's
+/// `_take_control` excludes the waiter itself from its `shorter()` check by object identity
+/// (`e is not entry`), which a copied value cannot express — the id stands in for it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WaitEntry {
+    /// This waiter's identity, so `shorter()` can exclude it (Python's `e is not entry`).
+    pub id: u64,
     /// The prompt's token count.
     pub plen: usize,
     /// This read gave way to a shorter one (`_take_control`'s `after_epoch`).
     pub gave_way: bool,
+}
+
+impl WaitEntry {
+    /// A fresh waiter's line entry. The id is this port's own — Python's entry object is its own
+    /// identity; the `(plen, gave_way)` pair is what Python compares for removal.
+    pub fn new(plen: usize, gave_way: bool) -> Self {
+        static NEXT_WAIT_IDENT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_WAIT_IDENT.fetch_add(1, Ordering::Relaxed),
+            plen,
+            gave_way,
+        }
+    }
 }
 
 /// Per batch slot: the thread whose request runs in it (`None` when idle) and the tokens it holds
@@ -1373,7 +1398,7 @@ mod tests {
     #[test]
     fn a_shorter_waiting_prompt_gives_way_only_when_a_slot_is_free() {
         let mut state = SlotState::new(2, 0);
-        state.wait_lens = vec![WaitEntry { plen: 10, gave_way: false }];
+        state.wait_lens = vec![WaitEntry { id: 0, plen: 10, gave_way: false }];
         // both slots free: a shorter waiting prompt (10 * 2 <= 100) gives way
         assert!(state.shorter_waiting(100, 1));
         // no slot free
