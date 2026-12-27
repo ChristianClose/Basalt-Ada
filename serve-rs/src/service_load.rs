@@ -1711,4 +1711,315 @@ mod tests {
         assert!(who.contains("GPU 0 needs"), "{who}");
         assert!(who.contains("the model stays asleep until that is free"), "{who}");
     }
+
+    // ─── the control commands: the ported service operations over a scripted engine ───
+
+    /// A scripted engine for the control operations: every command's answer is set by the test, and
+    /// every call is recorded (Python's `ControlledEngine` in test_sleep.py).
+    struct ControlEngine {
+        alive: bool,
+        asleep: bool,
+        can_sleep: bool,
+        sleep_result: Result<(), ControlFailure>,
+        sleep_calls: Mutex<usize>,
+        trim_answer: Result<Map<String, Value>, ControlFailure>,
+        trace_answer: Result<Map<String, Value>, ControlFailure>,
+        clear_cache_answer: Result<Map<String, Value>, ControlFailure>,
+        vram_answer: Result<Map<String, Value>, ControlFailure>,
+        unload_result: Result<(), ServerFailure>,
+        unload_calls: Mutex<usize>,
+        held: Option<i64>,
+    }
+
+    impl ControlEngine {
+        /// A loaded, awake engine that answers every control command successfully.
+        fn new() -> ControlEngine {
+            ControlEngine {
+                alive: true,
+                asleep: false,
+                can_sleep: true,
+                sleep_result: Ok(()),
+                sleep_calls: Mutex::new(0),
+                trim_answer: Ok(Map::new()),
+                trace_answer: Ok(Map::new()),
+                clear_cache_answer: Ok(Map::new()),
+                vram_answer: Ok(Map::new()),
+                unload_result: Ok(()),
+                unload_calls: Mutex::new(0),
+                held: None,
+            }
+        }
+        fn sleep_count(&self) -> usize {
+            *self.sleep_calls.lock().unwrap()
+        }
+        fn unload_count(&self) -> usize {
+            *self.unload_calls.lock().unwrap()
+        }
+    }
+
+    impl EngineFacts for ControlEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive)
+        }
+        fn asleep(&self) -> bool {
+            self.asleep
+        }
+        fn can_sleep(&self) -> bool {
+            self.can_sleep
+        }
+        fn sleep(&self, _ram_check: &dyn Fn() -> Result<(), ControlFailure>) -> Result<(), ControlFailure> {
+            *self.sleep_calls.lock().unwrap() += 1;
+            self.sleep_result.clone()
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn trim(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.trim_answer.clone()
+        }
+        fn supports_trace(&self) -> bool {
+            true
+        }
+        fn trace(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.trace_answer.clone()
+        }
+        fn supports_clear_cache(&self) -> bool {
+            true
+        }
+        fn clear_cache(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.clear_cache_answer.clone()
+        }
+        fn supports_vram(&self) -> bool {
+            true
+        }
+        fn vram(&self, _reserve_mib: Option<i64>) -> Result<Map<String, Value>, ControlFailure> {
+            self.vram_answer.clone()
+        }
+        fn supports_unload(&self) -> bool {
+            true
+        }
+        fn unload(&self) -> Result<(), ServerFailure> {
+            *self.unload_calls.lock().unwrap() += 1;
+            self.unload_result.clone()
+        }
+        fn held_mib(&self) -> Option<i64> {
+            self.held
+        }
+    }
+
+    /// A service over a [`ControlEngine`]; the second half is the same engine for assertions.
+    fn control_core(engine: ControlEngine) -> (ServiceCore<ByteTokenizer>, Arc<ControlEngine>) {
+        let eng = Arc::new(engine);
+        let facts: Arc<dyn EngineFacts> = eng.clone();
+        let core = ServiceCore::new(facts, ByteTokenizer, Box::new(Qwen::new()), "m", None);
+        (core, eng)
+    }
+
+    /// test_sleep.py's sleeping engine: the SLEEP command runs and the model answers "asleep"; an
+    /// external sleep holds the GPU until POST /wake, a held one does not.
+    #[test]
+    fn a_sleeping_engine_answers_asleep() {
+        let (mut core, eng) = control_core(ControlEngine::new());
+        let out = core.sleep(None, None, false).unwrap();
+        assert_eq!(out.status, "asleep");
+        assert_eq!(eng.sleep_count(), 1);
+        assert!(!core.external_sleep, "a held sleep does not hold the GPU");
+
+        let (mut core, eng) = control_core(ControlEngine::new());
+        let out = core.sleep(None, None, true).unwrap();
+        assert_eq!(out.status, "asleep");
+        assert!(core.external_sleep, "an external sleep holds the GPU until POST /wake");
+        assert_eq!(eng.sleep_count(), 1);
+    }
+
+    /// test_sleep.py:182-184's unsupported engine: an engine without the sleep command answers the
+    /// refusal, and the engine is never asked.
+    #[test]
+    fn an_engine_without_the_sleep_command_is_unsupported() {
+        let (mut core, eng) = control_core(ControlEngine {
+            can_sleep: false,
+            ..ControlEngine::new()
+        });
+        let out = core.sleep(None, None, false).unwrap();
+        assert_eq!(out.status, "unsupported");
+        assert_eq!(out.reason.as_deref(), Some("this engine cannot sleep"));
+        assert_eq!(eng.sleep_count(), 0, "the engine is never asked");
+    }
+
+    /// test_sleep_control.py:101-107's RAM refusal: a RamShort leaves the model awake, and the
+    /// outcome carries the refusal's numbers (Python's `.fields`).
+    #[test]
+    fn a_ram_refusal_leaves_the_model_awake() {
+        let (mut core, _) = control_core(ControlEngine {
+            sleep_result: Err(ControlFailure::Ram(RamShort::new(1, 2, 3, false))),
+            ..ControlEngine::new()
+        });
+        let out = core.sleep(None, None, false).unwrap();
+        assert_eq!(out.status, "no ram");
+        assert_eq!(out.reason.as_deref(), Some("the GPU state would not fit in RAM"));
+        assert_eq!(out.fields.get("ram_free_mib").and_then(Value::as_i64), Some(1));
+        assert_eq!(out.fields.get("state_mib").and_then(Value::as_i64), Some(2));
+        assert_eq!(out.fields.get("keep_mib").and_then(Value::as_i64), Some(3));
+    }
+
+    /// test_sleep_control.py:108's engine that ended: a sleep of nothing answers "not loaded".
+    #[test]
+    fn a_sleep_of_nothing_answers_not_loaded() {
+        let (mut core, eng) = control_core(ControlEngine {
+            alive: false,
+            ..ControlEngine::new()
+        });
+        let out = core.sleep(None, None, false).unwrap();
+        assert_eq!(out.status, "not loaded");
+        assert_eq!(eng.sleep_count(), 0);
+    }
+
+    /// test_sleep.py:255-269's idle sleep: before the idle clock runs out the engine is left awake
+    /// ("busy"); a refused idle sleep is remembered, and the next one answers without asking the
+    /// engine again.
+    #[test]
+    fn an_idle_sleep_waits_for_the_idle_clock() {
+        let (mut core, eng) = control_core(ControlEngine::new());
+        core.last_request_at = Some(now());
+        let out = core.sleep(Some(60.0), None, false).unwrap();
+        assert_eq!(out.status, "busy");
+        assert_eq!(out.reason.as_deref(), Some("not idle for 60 s yet"));
+        assert_eq!(eng.sleep_count(), 0);
+
+        // The idle clock has run out: the engine sleeps, and the refusal is remembered.
+        let (mut core, eng) = control_core(ControlEngine {
+            sleep_result: Err(ControlFailure::Refused("the engine refused".into())),
+            ..ControlEngine::new()
+        });
+        core.last_request_at = Some(now() - 120.0);
+        let out = core.sleep(Some(60.0), None, false).unwrap();
+        assert_eq!(out.status, "unsupported");
+        assert_eq!(out.reason.as_deref(), Some("the engine refused"));
+        let out = core.sleep(Some(60.0), None, false).unwrap();
+        assert_eq!(out.status, "unsupported");
+        assert_eq!(
+            out.reason.as_deref(),
+            Some("the engine refused an idle sleep after the last request")
+        );
+        assert_eq!(eng.sleep_count(), 1, "the remembered refusal is not asked again");
+    }
+
+    /// test_lifecycle.py's unload: a loaded engine stops ("unloaded"), and nothing loaded answers
+    /// "not loaded" without the engine being asked.
+    #[test]
+    fn the_unload_answers_the_engine() {
+        let (mut core, eng) = control_core(ControlEngine::new());
+        let out = core.unload(None).unwrap();
+        assert_eq!(out.status, "unloaded");
+        assert_eq!(eng.unload_count(), 1);
+
+        let (mut core, eng) = control_core(ControlEngine {
+            alive: false,
+            ..ControlEngine::new()
+        });
+        let out = core.unload(None).unwrap();
+        assert_eq!(out.status, "not loaded");
+        assert_eq!(eng.unload_count(), 0);
+    }
+
+    /// test_trim.py's trim: the engine's answer rides the outcome, nothing loaded answers "not
+    /// loaded", and an asleep engine does not trim.
+    #[test]
+    fn the_trim_answers_the_engine() {
+        let (mut core, _) = control_core(ControlEngine {
+            trim_answer: Ok({
+                let mut answer = Map::new();
+                answer.insert("before_mib".into(), Value::from(100));
+                answer.insert("after_mib".into(), Value::from(200));
+                answer
+            }),
+            ..ControlEngine::new()
+        });
+        let out = core.trim(Duration::from_secs_f64(TRIM_FIFO_WAIT_S)).unwrap();
+        assert_eq!(out.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(out.get("before_mib").and_then(Value::as_i64), Some(100));
+        assert_eq!(out.get("after_mib").and_then(Value::as_i64), Some(200));
+
+        let (mut core, _) = control_core(ControlEngine {
+            alive: false,
+            ..ControlEngine::new()
+        });
+        let out = core.trim(Duration::from_secs_f64(TRIM_FIFO_WAIT_S)).unwrap();
+        assert_eq!(out.get("status").and_then(Value::as_str), Some("not loaded"));
+
+        let (mut core, _) = control_core(ControlEngine {
+            asleep: true,
+            ..ControlEngine::new()
+        });
+        let out = core.trim(Duration::from_secs_f64(TRIM_FIFO_WAIT_S)).unwrap();
+        assert_eq!(out.get("status").and_then(Value::as_str), Some("asleep"));
+    }
+
+    /// test_trace.py and test_cache_clear.py's answers: the engine's dump and the cache's figures
+    /// ride the outcome; a cache clear of nothing is refused.
+    #[test]
+    fn the_trace_and_cache_clear_answer_the_engine() {
+        let (core, _) = control_core(ControlEngine {
+            trace_answer: Ok({
+                let mut answer = Map::new();
+                answer.insert("path".into(), Value::String("/tmp/trace.json".into()));
+                answer
+            }),
+            clear_cache_answer: Ok({
+                let mut answer = Map::new();
+                answer.insert("cleared".into(), Value::from(7));
+                answer
+            }),
+            ..ControlEngine::new()
+        });
+        let out = core.trace().unwrap();
+        assert_eq!(out.get("path").and_then(Value::as_str), Some("/tmp/trace.json"));
+        let out = core.clear_cache().unwrap();
+        assert_eq!(out.get("cleared").and_then(Value::as_i64), Some(7));
+
+        let (core, _) = control_core(ControlEngine {
+            alive: false,
+            ..ControlEngine::new()
+        });
+        let err = core.clear_cache().unwrap_err();
+        assert!(
+            matches!(err, ControlFailure::Refused(ref message) if message.contains("not loaded")),
+            "{err:?}"
+        );
+    }
+
+    /// test_vram_queue.py's resize: with no request running the reserve applies at once, the engine
+    /// is asked, and the reserve is remembered.
+    #[test]
+    fn a_vram_resize_applies_at_once_when_nothing_runs() {
+        let (mut core, _) = control_core(ControlEngine {
+            vram_answer: Ok({
+                let mut answer = Map::new();
+                answer.insert("vram_free_mib".into(), Value::from(4096));
+                answer
+            }),
+            ..ControlEngine::new()
+        });
+        let (out, starts_worker) = core.vram(Some(2048)).unwrap();
+        assert_eq!(out.get("status").and_then(Value::as_str), Some("ok"));
+        assert_eq!(out.get("vram_free_mib").and_then(Value::as_i64), Some(4096));
+        assert!(!starts_worker, "an applied resize needs no worker");
+        assert_eq!(core.vram_reserve, Some(2048), "the reserve is remembered");
+    }
+
+    /// test_vram_queue.py's queued resize: with a request running the resize queues and the worker
+    /// must take it; the reserve is not applied yet.
+    #[test]
+    fn a_vram_resize_during_a_request_is_queued() {
+        let (mut core, _) = control_core(ControlEngine::new());
+        core.status.lock().unwrap().busy = true;
+        let (out, starts_worker) = core.vram(Some(2048)).unwrap();
+        assert_eq!(out.get("status").and_then(Value::as_str), Some("pending"));
+        assert_eq!(out.get("reserve_mib").and_then(Value::as_i64), Some(2048));
+        assert!(starts_worker, "the queued resize needs the worker");
+        assert_eq!(core.vram_reserve, None, "the queued resize is not applied yet");
+    }
 }
