@@ -40,6 +40,7 @@ use crate::engine_control::{
 };
 use crate::engine_lines::engine_line;
 use crate::engine_run::{route, EngineProc, EngineRun, Route};
+use crate::engine_slots::SlotState;
 use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
 };
@@ -559,6 +560,15 @@ struct RunFigures {
     /// read — so a read during a pass sees the previous pass's state until the pass completes; the
     /// engine-level seam reports the latest run's. Empty until a PP/PL/RESUME line fills it.
     prompt_state: ProgressState,
+    /// Python's `tl.windows` (`process.py:203-213`): the batch windows of the engine run in
+    /// progress, counted from its `BT` lines. The batched path counts them (`_count_window` on a
+    /// `BT` line, `process_batch.py:461`) and resets them at a run's start (`_reset_windows`,
+    /// `process_batch.py:29`) — that port lands with the batched path. A solo engine never
+    /// counts: [`EngineFacts::window_stats`] then reads `(0, 0)`, the `getattr` default Python's
+    /// own solo engine returns.
+    windows: i64,
+    /// Python's `tl.tokens` (`process.py:203-213`): the tokens those windows hold. Same story.
+    tokens: i64,
 }
 
 /// Python's `self.spawn` (`process.py:293`): the spawn configuration kept "to start it again" —
@@ -666,6 +676,12 @@ pub struct Engine {
     /// the per-request reader feeds it (a line that arrives between requests waits in the stdout
     /// channel for the next request's reader, exactly as this engine's TRACE/CACHE lines do).
     console: Arc<ConsoleLines>,
+    /// The engine's slot bookkeeping — Python's `EngineSlots` state (`slot_busy`, `slot_held`,
+    /// `waiting`, `admission`, ...), a mixin on `ProcessEngine`, so it lives on the engine object;
+    /// `_activate` rebuilds the per-slot arrays per generation (`process.py:476-491`).
+    /// [`SlotState`] is the ported pure half: [`EngineFacts::queue_depth`] answers from it, and
+    /// the batched path (a later slice) drives it against the engine's pipe.
+    slots: Arc<std::sync::Mutex<SlotState>>,
 }
 
 impl Engine {
@@ -690,12 +706,7 @@ impl Engine {
     /// sets from the same fact at start-up; the INFO facts arrive as strings, so this parses the one
     /// that is a slot count.
     pub fn batch(&self) -> usize {
-        self.info
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get("batch_slots")
-            .and_then(|slots| slots.parse().ok())
-            .unwrap_or(0)
+        batch_from_info(&self.info.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether the engine takes text prompts (Python's truthy `self.info.get("text_prompt")`, which
@@ -1134,6 +1145,15 @@ impl EngineFacts for Engine {
         self.batch() as u64
     }
 
+    /// Python's `EngineSlots.queue_depth` (`process_slots.py:366-369`): requests waiting for the
+    /// engine or a free slot — the held [`SlotState`]'s real count, `waiting + admission.len()`.
+    /// What fills that count is the batched path's admission (`_take_control`, the
+    /// `AdmissionQueue.join` line, `process_batch.py:246`) — a later slice; a solo engine's line
+    /// is always empty, so this reads `Some(0)`, the real figure Python's solo engine states.
+    fn queue_depth(&self) -> Option<i64> {
+        Some(self.slots.lock().unwrap_or_else(|e| e.into_inner()).queue_depth() as i64)
+    }
+
     /// The engine's `INFO` facts gathered during start-up (Python's `engine.info`, which the engine
     /// always carries). The start-up parses each fact into a string, so they are handed on as JSON
     /// strings.
@@ -1425,6 +1445,19 @@ impl EngineFacts for Engine {
                 .prompt_state
                 .clone(),
         )
+    }
+
+    /// Python's `ProcessEngine.window_stats` (`process.py:203-205`): the `(windows, tokens)` of
+    /// the batch windows the engine run in progress counted off its `BT` lines. Python keeps them
+    /// thread-local (`tl.windows`/`tl.tokens`) and the batched path fills them — `_count_window`
+    /// on a `BT` line (`process_batch.py:461`), `_reset_windows` at a run's start
+    /// (`process_batch.py:29`) — and that port lands with the batched path; this engine-level
+    /// seam then reports the latest run's, exactly as it does for `prompt_progress` above. Until
+    /// then a solo engine never counts a window: the figures read `(0, 0)`, the
+    /// `getattr(tl, "windows", 0)` default Python's own solo engine returns.
+    fn window_stats(&self) -> Option<(i64, i64)> {
+        let figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+        Some((figs.windows, figs.tokens))
     }
 
     /// Python's `engine.console` (`process.py:172`): the console the slot table, the metrics and the
@@ -1852,9 +1885,28 @@ impl Engine {
                 );
             }
         }
-        // Python: `self.ran_slots = self.batch or 1` and the slot arrays (475-491) — the slot
-        // bookkeeping is the ported `SlotState`, which the batched path reinitialises per
-        // generation; a solo engine's single slot needs no reinitialisation here.
+        // Python's `_activate` (process.py:475-491): `self.ran_slots = self.batch or 1` and a
+        // fresh generation's slot arrays, sized by the batch the new start-up reported
+        // (`self.batch`, set from the new READY's `batch_slots` fact, process.py:448). The
+        // waiters and the admission queue belong to the server across restarts (process.py:298:
+        // "Waiters and their locks belong to the server, including across failed launch
+        // attempts"; they are `__init__`-set at 304-309 and `_activate` never touches them), so
+        // only the per-slot arrays are rebuilt here. The `SlotState`'s `gen` moves with the
+        // engine's, so a slot hint from the previous engine does not survive the restart.
+        {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let batch = self.batch();
+            slots.gen = self.gen.load(Ordering::SeqCst) as usize + 1;
+            slots.batch = batch;
+            slots.order = (0..batch).collect();
+            slots.busy = vec![false; batch];
+            slots.held = vec![0; batch];
+            slots.used = vec![0.0; batch];
+            slots.epoch = vec![0; batch];
+            slots.cancelled = vec![false; batch];
+            slots.owner = HashMap::new();
+            slots.thread = vec![None; batch];
+        }
         // Python: `with self.slot_cv: self.ended = False; ...; self.gen += 1` (494-497).
         self.ended.store(false, Ordering::SeqCst);
         self.gen.fetch_add(1, Ordering::SeqCst);
@@ -2083,6 +2135,14 @@ impl Engine {
     }
 }
 
+/// The `batch_slots` INFO fact as a slot count — 0 when the engine stated none or it does not
+/// parse. Python's `self.batch`, set from the same fact at READY (`process.py:441-448`).
+fn batch_from_info(info: &HashMap<String, String>) -> usize {
+    info.get("batch_slots")
+        .and_then(|slots| slots.parse().ok())
+        .unwrap_or(0)
+}
+
 /// Spawn `engine_bin --serve <args>` and wait for its READY line.
 ///
 /// `cwd` is the engine's working directory (the config's directory, so relative paths such as the expert
@@ -2118,6 +2178,9 @@ pub async fn start(
         }
     };
 
+    // Python's `_activate` (process.py:476-491): the engine's slot bookkeeping starts from the
+    // batch this start-up reported (`self.batch`, process.py:448), on its first generation.
+    let batch = batch_from_info(&info);
     Ok(Engine {
         request_lock: Arc::new(Mutex::new(())),
         stdin: Arc::new(Mutex::new(stdin)),
@@ -2146,6 +2209,7 @@ pub async fn start(
         restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
         gen: Arc::new(AtomicU64::new(1)),
         console: Arc::new(ConsoleLines::new()),
+        slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
     })
 }
 
@@ -2622,6 +2686,7 @@ mod tests {
             .expect("spawn a sleep to stand in for the engine");
         let stdin = child.stdin.take().expect("the sleep's stdin");
         let (sender, receiver) = mpsc::channel::<EngineLine>(8);
+        let batch = batch_from_info(&info);
         let engine = Engine {
             request_lock: Arc::new(Mutex::new(())),
             stdin: Arc::new(Mutex::new(stdin)),
@@ -2650,6 +2715,7 @@ mod tests {
             restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
             gen: Arc::new(AtomicU64::new(1)),
             console: Arc::new(ConsoleLines::new()),
+            slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
         };
         (engine, sender)
     }
@@ -2693,6 +2759,7 @@ mod tests {
                 .expect("spawn a sleep to stand in for the engine");
             let stdin = child.stdin.take().expect("the sleep's stdin");
             let (_sender, receiver) = mpsc::channel::<EngineLine>(8);
+            let batch = batch_from_info(&info);
             Engine {
                 request_lock: Arc::new(Mutex::new(())),
                 stdin: Arc::new(Mutex::new(stdin)),
@@ -2721,6 +2788,7 @@ mod tests {
                 restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
                 gen: Arc::new(AtomicU64::new(1)),
                 console: Arc::new(ConsoleLines::new()),
+                slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
             }
         };
 
@@ -3720,6 +3788,97 @@ while True:
             Some(-9),
             "a signal death reads as the negative signal, as Python's returncode is"
         );
+    }
+
+    /// The production `Engine`'s slot-observability seams over a real child: `queue_depth` reads
+    /// the held `SlotState`'s real count — the waiters and admission places Python's
+    /// `EngineSlots.queue_depth` (`process_slots.py:366-369`) counts — and a solo engine's line
+    /// reads `Some(0)`, the real figure (its admission is only filled by the batched path's
+    /// `_take_control`/`admission.join`, a later slice). `window_stats` reads the engine's window
+    /// figures — `(0, 0)` on a solo engine, the `getattr` default Python's own solo engine returns
+    /// (`process.py:205`); the batched path's `BT`-line counting (`_count_window`,
+    /// `process_batch.py:461`) fills them when that port lands. A restart rebuilds the per-slot
+    /// arrays for the new generation (Python's `_activate`, `process.py:476-491`) from the batch
+    /// the new start-up reported, and leaves the server's waiters (`process.py:298`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_answers_its_queue_depth_and_window_figures() {
+        let logs = Arc::new(crate::logbuf::LogBuffer::new());
+        let double = control_double();
+        let engine = start(&double, &[], None, None, Arc::clone(&logs))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // A solo engine (the double reports `batch_slots=0`): its admission line is empty and its
+        // windows uncounted — the real figures, and the ones Python's solo engine states.
+        assert_eq!(
+            EngineFacts::queue_depth(&engine),
+            Some(0),
+            "a solo engine's line is empty"
+        );
+        assert_eq!(
+            EngineFacts::window_stats(&engine),
+            Some((0, 0)),
+            "a solo engine counts no windows"
+        );
+
+        // The seam reads the held `SlotState`'s real count: a waiter and an admission place move
+        // it, exactly as Python's `waiting + len(self.admission)` does
+        // (`process_slots.py:366-369`).
+        {
+            let mut slots = engine.slots.lock().unwrap();
+            slots.waiting += 1;
+            slots.admission.join(None);
+        }
+        assert_eq!(
+            EngineFacts::queue_depth(&engine),
+            Some(2),
+            "the seam reports the held SlotState's real count"
+        );
+
+        // The window figures are the run's: the batched path's `BT`-line counting fills them, and
+        // the seam reports what the engine holds.
+        {
+            let mut figs = engine.run_figs.lock().unwrap();
+            figs.windows = 2;
+            figs.tokens = 5;
+        }
+        assert_eq!(
+            EngineFacts::window_stats(&engine),
+            Some((2, 5)),
+            "the seam reports the engine's window figures"
+        );
+
+        // A restart rebuilds the per-slot arrays for the new generation from the batch the new
+        // start-up reported (Python's `_activate`, `process.py:476-491`), and leaves the server's
+        // waiters (`process.py:298`): the depth survives, the generation moves with the engine's.
+        EngineFacts::restart(&engine, Some(2)).expect("the restart starts the engine again");
+        assert_eq!(
+            EngineFacts::gen(&engine),
+            Some(2),
+            "the restart activates a new generation"
+        );
+        {
+            let slots = engine.slots.lock().unwrap();
+            assert_eq!(
+                slots.gen, 2,
+                "the slot bookkeeping moves to the new generation"
+            );
+            assert_eq!(
+                slots.batch, 0,
+                "the arrays are sized by the new start-up's reported batch"
+            );
+            assert!(
+                slots.busy.is_empty() && slots.order.is_empty(),
+                "a zero-slot engine's arrays are empty"
+            );
+        }
+        assert_eq!(
+            EngineFacts::queue_depth(&engine),
+            Some(2),
+            "the server's waiters survive the restart"
+        );
+
+        engine.shutdown().await;
     }
 
     // -- GENT construction --------------------------------------------------
