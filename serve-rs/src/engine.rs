@@ -1,0 +1,1482 @@
+//! The resident `basalt --serve` engine process and its line protocol.
+//!
+//! The full protocol is documented in `serve/engine/process.py`. This module covers both halves:
+//!
+//! * **Start-up** — spawn the engine, collect its `INFO k=v` facts, wait for `READY <ctx> [stop]`.
+//! * **Per-request** — write a `GENT` line to the engine's stdin and read the `T`/`PT`/`PP`/`RESUME`/
+//!   `DONE`/`ERR` lines it answers with (see [`Engine::generate`]).
+//!
+//! A background task owns the engine's stdout for the whole lifetime of the process so the pipe never
+//! fills and the engine never blocks on a write; post-READY lines are delivered to whichever request is
+//! in flight through a channel the request holds the engine's lock over.
+//!
+//! # The GENT wire format
+//!
+//! ```text
+//! GENT <max_new><sampling keys><clip> <nbytes><header words>\n<body>
+//! ```
+//!
+//! where *sampling keys* are the ` k=v` words from [`sampling_keys`], *clip* is ` clip=1` when the text
+//! is allowed to clip to the remaining context room, *nbytes* is the UTF-8 byte length of *body*, and
+//! *header words* are the ` plain=`/` cut=` spans from [`build_gent_payload`]. The engine tokenizes
+//! *body* itself; `plain`/`cut` tell it which byte spans are verbatim client text (so control tokens it
+//! injects are not re-tokenized as data) and where tokenization may resume across them.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{mpsc, Mutex};
+
+use crate::engine_control::{
+    classify_encode_line, encode_images_command, encode_video_command, monotonic_secs, EncodeLine,
+    EncodeOutcome, ENC_TIMEOUT_S, ENC_WAIT_FLOOR_S,
+};
+use crate::service_core::EngineFacts;
+use crate::vision::VisionEngine;
+
+/// How long to wait for the engine's READY line. A cold model load is not a hang, so this is generous; it
+/// mirrors `ENGINE_READY_S` in `serve/engine/process.py`.
+const READY_TIMEOUT: Duration = Duration::from_secs(900);
+
+/// How long the engine gets to end after a QUIT before it is left to be reaped. Mirrors `QUIT_S`.
+const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Prefix the engine prints on its informational fact lines.
+const INFO_PREFIX: &str = "INFO ";
+/// The line that ends start-up and carries the context size.
+const READY_KEYWORD: &str = "READY";
+/// Prefix of the line reporting whether the in-engine encoder reads video.
+const VIDEO_PREFIX: &str = "VIDEO ";
+/// The token that marks an engine as honouring STOP mid-request.
+const STOP_TOKEN: &str = "stop";
+/// The command that asks the engine to end.
+const QUIT_COMMAND: &str = "QUIT\n";
+/// The command that asks the engine to end the request in flight.
+const STOP_COMMAND: &str = "STOP\n";
+
+/// How many parsed lines the engine's stdout task may queue ahead of the reader.
+const ENGINE_LINE_CHANNEL_CAPACITY: usize = 64;
+
+/// The penalty window reported for a request that sets a penalty but no `penalty_last_n`. Mirrors
+/// `PENALTY_LAST_N_DEFAULT` in `serve/engine/process.py` (llama.cpp's default).
+const PENALTY_LAST_N_DEFAULT: i64 = 64;
+
+/// Prefix of a token line (`T <id>`).
+const TOKEN_PREFIX: &str = "T ";
+/// The keyword that ends a generation successfully (`DONE ...`).
+const DONE_KEYWORD: &str = "DONE";
+/// The keyword that ends a generation with an error (`ERR ...`).
+const ERR_KEYWORD: &str = "ERR";
+
+// ---------------------------------------------------------------------------
+// Start-up line classification
+// ---------------------------------------------------------------------------
+
+/// A parsed engine stdout line. Only the start-up variants are interpreted here; anything else is kept
+/// verbatim for the request protocol to classify later.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EngineLine {
+    Info(Vec<(String, String)>),
+    Ready { context: u64, can_stop: bool },
+    Video(String),
+    Other(String),
+    /// The engine's output closed (it exited, or the pipe broke).
+    Eof,
+}
+
+/// Classify one engine stdout line.
+fn parse_line(line: &str) -> EngineLine {
+    if let Some(rest) = line.strip_prefix(INFO_PREFIX) {
+        let facts = rest
+            .split_whitespace()
+            .filter_map(|pair| pair.split_once('='))
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        return EngineLine::Info(facts);
+    }
+    if line == READY_KEYWORD || line.starts_with(&format!("{READY_KEYWORD} ")) {
+        let mut fields = line.split_whitespace();
+        fields.next(); // the READY keyword
+        let context = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let can_stop = fields.any(|field| field == STOP_TOKEN);
+        return EngineLine::Ready { context, can_stop };
+    }
+    if let Some(rest) = line.strip_prefix(VIDEO_PREFIX) {
+        return EngineLine::Video(rest.trim().to_string());
+    }
+    EngineLine::Other(line.to_string())
+}
+
+/// Consume start-up lines until READY, returning `(context, can_stop, info facts)`.
+///
+/// Split out from `start` so the handshake is testable by feeding a channel, without spawning a process.
+pub async fn wait_for_ready(
+    receiver: &mut mpsc::Receiver<EngineLine>,
+) -> Result<(u64, bool, HashMap<String, String>), String> {
+    let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+    let mut info = HashMap::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let next = match tokio::time::timeout(remaining, receiver.recv()).await {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err("the engine's output channel closed before READY".to_string()),
+            Err(_) => {
+                return Err(format!(
+                    "the engine did not report READY within {} s",
+                    READY_TIMEOUT.as_secs()
+                ))
+            }
+        };
+        match next {
+            EngineLine::Info(facts) => {
+                for (key, value) in facts {
+                    info.insert(key, value);
+                }
+            }
+            EngineLine::Video(state) => {
+                info.insert("video".to_string(), state);
+            }
+            EngineLine::Ready { context, can_stop } => {
+                if context == 0 {
+                    return Err("the engine reported an invalid READY (context 0)".to_string());
+                }
+                return Ok((context, can_stop, info));
+            }
+            EngineLine::Other(_) => {}
+            EngineLine::Eof => return Err("the engine exited before it was ready".to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GENT request construction (pure functions)
+// ---------------------------------------------------------------------------
+
+/// The sampling parameters of a single request, as the OpenAI/Anthropic APIs express them. A field left
+/// as `None` is not sent to the engine, which then applies its own default — mirroring how
+/// `ProcessEngine.sampling_keys` in `serve/engine/process.py` omits absent keys.
+///
+/// The remaining server-internal keys (`_clip`, `_reply`, `_gprompt`, grammar, bias, logprobs) are set
+/// by the server, not the client. Clip is the separate word on the GENT line; the structured-output
+/// keys below are the ones the request's tools and response format resolve to. The projection, reply
+/// and script-filter keys follow with the work that owns them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sampling {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f64>,
+    pub repetition_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub penalty_last_n: Option<i64>,
+    pub thinking_temperature: Option<f64>,
+    pub think_close: Option<i64>,
+    pub think_close_seq: Option<i64>,
+    pub seed: Option<i64>,
+    pub tfs: Option<f64>,
+    pub typical: Option<f64>,
+    pub top_a: Option<f64>,
+    pub xtc_probability: Option<f64>,
+    pub xtc_threshold: Option<f64>,
+    pub dynatemp_min: Option<f64>,
+    pub dynatemp_max: Option<f64>,
+    pub dynatemp_exponent: Option<f64>,
+    pub smoothing_factor: Option<f64>,
+    pub smoothing_curve: Option<f64>,
+    /// The request's grammar spec (the `_grammar` key of `serve/api/grammar.py`): what the engine
+    /// builds its constraint from. `None` sends no grammar.
+    pub grammar: Option<Value>,
+    /// The token count of the original prompt when generated or forced tokens already follow it (the
+    /// `_gprompt` key of `serve/api/grammar.py`): the engine enforces the grammar from that token on.
+    /// Sent only when a grammar is sent.
+    pub gprompt: Option<i64>,
+    /// The request's checked logit-bias map (the `_logit_bias` key of `serve/api/logit_bias.py`).
+    pub logit_bias: Option<BTreeMap<i64, f64>>,
+    /// The request's checked count of alternatives (the `_logprobs` key of `serve/api/logprobs.py`):
+    /// the engine sends a `P` line per pick when it is set. `None` sends no key.
+    pub logprobs: Option<i64>,
+}
+
+/// Format a float the way Python's `repr` does, so the value the engine receives is byte-identical to the
+/// value the Python server would have sent.
+///
+/// Python's `repr` always shows a fractional part or exponent (`1.0`, never `1`), and uses the shortest
+/// representation that round-trips. Rust's `{}` already produces the shortest round-trip form, so the only
+/// correction needed is appending `.0` to a whole number. (Values outside roughly `1e-4 .. 1e16` would
+/// also need scientific notation to match `repr` exactly; sampling parameters live well inside that range.)
+pub fn py_float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf".to_string() } else { "-inf".to_string() };
+    }
+    let shortest = format!("{value}");
+    if shortest.contains('.') || shortest.contains('e') || shortest.contains('E') {
+        shortest
+    } else {
+        format!("{shortest}.0")
+    }
+}
+
+/// Build the ` k=v` sampling words for a GEN/GENT line, each value formatted as the Python server would
+/// send it. A field left as `None` (or one that changes nothing — a repetition penalty of 1, a frequency
+/// or presence penalty of 0) is omitted, so the engine applies its own default. Mirrors
+/// `ProcessEngine.sampling_keys` in `serve/engine/process.py`.
+///
+/// The `Err` is the Python's `ValueError` when a key carries a line break or a NUL byte, which would
+/// end the GENT header line early.
+pub fn sampling_keys(sampling: &Sampling) -> Result<String, String> {
+    let mut keys = String::new();
+
+    if let Some(temperature) = sampling.temperature {
+        // A temperature of 0 is greedy, the same as an absent one, so it is not sent.
+        if temperature > 0.0 {
+            keys.push_str(&format!(" temperature={}", py_float_repr(temperature)));
+        }
+    }
+    if let Some(top_p) = sampling.top_p {
+        keys.push_str(&format!(" top_p={}", py_float_repr(top_p)));
+    }
+    if let Some(top_k) = sampling.top_k {
+        keys.push_str(&format!(" top_k={top_k}"));
+    }
+    if let Some(min_p) = sampling.min_p {
+        keys.push_str(&format!(" min_p={}", py_float_repr(min_p)));
+    }
+
+    let repetition_on = sampling.repetition_penalty.map_or(false, |value| value != 1.0);
+    let frequency_on = sampling.frequency_penalty.map_or(false, |value| value != 0.0);
+    let presence_on = sampling.presence_penalty.map_or(false, |value| value != 0.0);
+    if repetition_on {
+        keys.push_str(&format!(
+            " penalty_repeat={}",
+            py_float_repr(sampling.repetition_penalty.unwrap())
+        ));
+    }
+    if frequency_on {
+        keys.push_str(&format!(
+            " penalty_freq={}",
+            py_float_repr(sampling.frequency_penalty.unwrap())
+        ));
+    }
+    if presence_on {
+        keys.push_str(&format!(
+            " penalty_present={}",
+            py_float_repr(sampling.presence_penalty.unwrap())
+        ));
+    }
+    if repetition_on || frequency_on || presence_on {
+        // The window the penalties count over: the request's, else llama.cpp's default.
+        let last_n = sampling.penalty_last_n.unwrap_or(PENALTY_LAST_N_DEFAULT);
+        keys.push_str(&format!(" penalty_last_n={last_n}"));
+    }
+
+    if let (Some(thinking_temperature), Some(think_close)) =
+        (sampling.thinking_temperature, sampling.think_close)
+    {
+        if thinking_temperature >= 0.0 && think_close >= 0 {
+            keys.push_str(&format!(
+                " think_temp={} think_close={think_close}",
+                py_float_repr(thinking_temperature)
+            ));
+            if let Some(think_close_seq) = sampling.think_close_seq {
+                keys.push_str(&format!(" think_close_seq={think_close_seq}"));
+            }
+        }
+    }
+
+    if let Some(seed) = sampling.seed {
+        keys.push_str(&format!(" seed={seed}"));
+    }
+
+    // The horde/koboldcpp filters and the dynamic temperature + smoothing.
+    if let Some(tfs) = sampling.tfs {
+        if tfs > 0.0 && tfs < 1.0 {
+            keys.push_str(&format!(" tfs={}", py_float_repr(tfs)));
+        }
+    }
+    if let Some(typical) = sampling.typical {
+        if typical > 0.0 && typical < 1.0 {
+            keys.push_str(&format!(" typ={}", py_float_repr(typical)));
+        }
+    }
+    if let Some(top_a) = sampling.top_a {
+        if top_a > 0.0 {
+            keys.push_str(&format!(" top_a={}", py_float_repr(top_a)));
+        }
+    }
+    if let Some(xtc_probability) = sampling.xtc_probability {
+        if xtc_probability > 0.0 {
+            keys.push_str(&format!(" xtc_p={}", py_float_repr(xtc_probability)));
+            if let Some(xtc_threshold) = sampling.xtc_threshold {
+                if xtc_threshold > 0.0 {
+                    keys.push_str(&format!(" xtc_t={}", py_float_repr(xtc_threshold)));
+                }
+            }
+        }
+    }
+    if let (Some(min), Some(max)) = (sampling.dynatemp_min, sampling.dynatemp_max) {
+        if min != max {
+            keys.push_str(&format!(
+                " dyna_lo={} dyna_hi={}",
+                py_float_repr(min),
+                py_float_repr(max)
+            ));
+            if let Some(exponent) = sampling.dynatemp_exponent {
+                if exponent > 0.0 {
+                    keys.push_str(&format!(" dyna_exp={}", py_float_repr(exponent)));
+                }
+            }
+        }
+    }
+    if let Some(smoothing_factor) = sampling.smoothing_factor {
+        if smoothing_factor > 0.0 {
+            keys.push_str(&format!(" sm_f={}", py_float_repr(smoothing_factor)));
+            if let Some(smoothing_curve) = sampling.smoothing_curve {
+                keys.push_str(&format!(" sm_c={}", py_float_repr(smoothing_curve)));
+            }
+        }
+    }
+
+    // The structured-output keys, in the order the Python appends them after the sampling words: the
+    // token bias, then the grammar, then the gprompt — the gprompt only when a grammar is sent, because
+    // it tells the engine where in the prompt the grammar starts. The logprobs key is last, as in the
+    // Python; the projection, reply and script-filter keys slot in before it with the work that owns
+    // them.
+    let bias = crate::logit_bias::engine_key(sampling.logit_bias.as_ref());
+    let gram = crate::grammar::engine_key(sampling.grammar.as_ref());
+    let gp = if !gram.is_empty() {
+        crate::grammar::gprompt_key(sampling.gprompt)
+    } else {
+        String::new()
+    };
+    let logprobs = crate::logprobs::engine_key(sampling.logprobs);
+    let out = format!("{keys}{bias}{gram}{gp}{logprobs}");
+
+    // A line break or a NUL byte would end the GENT header line early.
+    check_keys_on_one_line(&out)?;
+    Ok(out)
+}
+
+/// The Python's guard at the end of `ProcessEngine.sampling_keys`: a key carrying a line break or a
+/// NUL byte would end the GENT header line early, so the whole word is refused. No current key can
+/// produce one (the grammar JSON escapes its control characters), so this is a guard for the keys that
+/// come later — tested directly rather than through an unreachable path.
+fn check_keys_on_one_line(out: &str) -> Result<(), String> {
+    if out.contains('\r') || out.contains('\n') || out.contains('\0') {
+        return Err("engine sampling keys must not contain line breaks or NUL bytes".to_string());
+    }
+    Ok(())
+}
+
+/// Build the complete GENT payload for a text-generation request.
+///
+/// `plain` and `cuts` are the byte spans/offsets from [`crate::qwen4::render_spans`]; they are already in
+/// UTF-8 byte offsets (Rust `String` indices), which is exactly what the `plain=`/`cut=` header words need.
+/// `clip` is whether the text may clip to the remaining context room (`text.clip` in the Python server).
+pub fn build_gent_payload(
+    max_new: u32,
+    sampling: &Sampling,
+    body: &str,
+    plain: &[(usize, usize)],
+    cuts: &[usize],
+    clip: bool,
+) -> Result<String, String> {
+    let nbytes = body.len(); // UTF-8 byte length, matching `len(body.encode("utf-8"))`
+    let clip_word = if clip { " clip=1" } else { "" };
+
+    let mut header_words = String::new();
+    if !plain.is_empty() {
+        let spans: Vec<String> = plain
+            .iter()
+            .map(|(start, end)| format!("{start}:{end}"))
+            .collect();
+        header_words.push_str(&format!(" plain={}", spans.join(",")));
+    }
+    if !cuts.is_empty() {
+        let cut_words: Vec<String> = cuts.iter().map(|cut| cut.to_string()).collect();
+        header_words.push_str(&format!(" cut={}", cut_words.join(",")));
+    }
+
+    let keys = sampling_keys(sampling)?;
+    Ok(format!(
+        "GENT {max_new}{keys}{clip_word} {nbytes}{header_words}\n{body}"
+    ))
+}
+
+/// Build the `GEN`/`GENI` payload for an ids-generation request — the non-text branch of
+/// `process_solo.py::_generate_once`. A plain `GEN` carries the prompt's token ids; a `GENI` adds the
+/// request's embeddings handle between the sampling keys and the ids. `embeddings` is that handle
+/// stringified exactly as Python's f-string would stringify it (`str(embeddings)`); `None` is Python's
+/// falsy `embeddings`, which sends a plain `GEN`. Each id goes out as `int(t)` — token ids are whole,
+/// so an `i64` formats byte-identically to Python's `str(int(t))`.
+pub fn build_ids_payload(
+    max_new: u32,
+    sampling: &Sampling,
+    ids: &[i64],
+    embeddings: Option<&str>,
+) -> Result<String, String> {
+    let keys = sampling_keys(sampling)?;
+    let ids_csv: Vec<String> = ids.iter().map(|token| token.to_string()).collect();
+    let ids_csv = ids_csv.join(",");
+    let payload = match embeddings {
+        Some(embeddings) => format!("GENI {max_new}{keys} {embeddings} {ids_csv}\n"),
+        None => format!("GEN {max_new}{keys} {ids_csv}\n"),
+    };
+    Ok(payload)
+}
+
+// ---------------------------------------------------------------------------
+// Engine response parsing (pure functions)
+// ---------------------------------------------------------------------------
+
+/// What the engine reported on a `DONE` line. Mirrors the fields `ProcessEngine` reads out of the DONE
+/// line in `serve/engine/process.py` (the generation count, the prompt token count, and the two timings);
+/// `finish` is the engine's own stop reason, mapped to an OpenAI `finish_reason` by [`finish_reason`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DoneInfo {
+    pub generated: u32,
+    pub prompt_tokens: u32,
+    pub prompt_ms: f64,
+    pub decode_ms: f64,
+    pub finish: String,
+}
+
+/// Parse a `DONE` line: `DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> ...`.
+///
+/// The trailing fields (draft acceptances, cache hits, file reads, offload and window figures) are
+/// monitoring-only and are not parsed here. A missing or unparseable field reads as zero/empty rather than
+/// failing the request, matching the defensive indexing in `_parse_done`.
+pub fn parse_done(line: &str) -> DoneInfo {
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    let number_at = |index: usize| -> Option<f64> { fields.get(index)?.parse().ok() };
+    DoneInfo {
+        generated: number_at(1).unwrap_or(0.0) as u32,
+        prompt_tokens: number_at(2).unwrap_or(0.0) as u32,
+        prompt_ms: number_at(3).unwrap_or(0.0),
+        decode_ms: number_at(4).unwrap_or(0.0),
+        finish: fields.get(5).copied().unwrap_or("").to_string(),
+    }
+}
+
+/// Map the engine's stop reason to an OpenAI `finish_reason`. Mirrors `finish_reason` in
+/// `serve/api/openai.py`: only a token-cap/context-room stop reads `"length"`; everything else (a stop, a
+/// cancel, an engine error, a client that left) reads `"stop"`, the only other word OpenAI has.
+pub fn finish_reason(finish: &str) -> &'static str {
+    if finish == "length" {
+        "length"
+    } else {
+        "stop"
+    }
+}
+
+/// An event produced while the engine answers a GENT request. The handler consumes these: a blocking
+/// handler collects [`GenEvent::Token`]s until [`GenEvent::Done`]; a streaming handler forwards each token
+/// as it arrives.
+#[derive(Debug)]
+pub enum GenEvent {
+    /// One generated token id, in order.
+    Token(u32),
+    /// The generation finished; carries the engine's DONE figures.
+    Done(DoneInfo),
+    /// The generation failed; carries the engine's error text (or why the pipe broke).
+    Err(String),
+}
+
+// ---------------------------------------------------------------------------
+// The engine process
+// ---------------------------------------------------------------------------
+
+/// A running engine process. Cloning is cheap (an `Arc` bump) and hands out another handle to the same
+/// process, so request handlers can hold a stable reference without borrowing shared state across awaits.
+///
+/// The locks are deliberately separate: `request_lock` serializes generations, `stdin` is locked only for
+/// the brief payload write so STOP/QUIT stay reachable mid-request, and `stdout_rx` is locked for the
+/// duration of the request in flight (which already holds `request_lock`, so there is no contention).
+#[derive(Clone)]
+pub struct Engine {
+    /// Serializes generation requests: the engine produces one completion at a time.
+    request_lock: Arc<Mutex<()>>,
+    /// The engine's stdin.
+    stdin: Arc<Mutex<ChildStdin>>,
+    /// The post-READY engine stdout lines, fed by the lifetime reader task.
+    stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
+    /// The child process, for shutdown.
+    child: Arc<Mutex<Child>>,
+    /// The context size the engine reported at READY.
+    pub max_context: u64,
+    /// Whether the engine honours STOP mid-request.
+    pub can_stop: bool,
+    /// The engine's `INFO` facts gathered during start-up.
+    pub info: HashMap<String, String>,
+}
+
+impl Engine {
+    /// The engine's batch slots: the `batch_slots` INFO fact it reported at start-up (0 when it did
+    /// not: one request at a time). Mirrors `ProcessEngine.batch`, which `serve/engine/process.py`
+    /// sets from the same fact at start-up; the INFO facts arrive as strings, so this parses the one
+    /// that is a slot count.
+    pub fn batch(&self) -> usize {
+        self.info
+            .get("batch_slots")
+            .and_then(|slots| slots.parse().ok())
+            .unwrap_or(0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The engine as the service's engine seam — the facts half of the EngineControl surface.
+//
+// `ServiceCore` reads the engine live through the `EngineFacts` seam (`crate::service_core`), the
+// Rust counterpart of Python's `getattr(engine, ...)` reads. This is the production implementation
+// over the resident `Engine`: the facts the engine states at start-up — the context size from its
+// READY line, its `INFO` facts, and the slot count parsed from `batch_slots`.
+//
+// The mutating lifecycle commands (`asleep`/`restart`/`reap`/`wake`/`apply_vram_reserve`/
+// `restore_s`/`death_note`/`log_path`/`exit_code`/`unloaded`/`load_status`), the live progress reads
+// (`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`), the `last`/`gen`
+// figures and the `generate` bridge land with the wider EngineControl port (p4-engine-control);
+// until then the trait's defaults stand in, so an engine that cannot be asked reads as "does not
+// report it", exactly as Python's `getattr` defaults do.
+// ---------------------------------------------------------------------------
+impl EngineFacts for Engine {
+    /// The context size the engine reported at READY (Python's `engine.max_context`).
+    fn max_context(&self) -> u64 {
+        self.max_context
+    }
+
+    /// The engine's slot count (Python's `engine.batch`): the `batch_slots` INFO fact it reported at
+    /// start-up, 0 when it reported none — the same fact [`Engine::batch`] parses.
+    fn batch(&self) -> u64 {
+        self.batch() as u64
+    }
+
+    /// The engine's `INFO` facts gathered during start-up (Python's `engine.info`, which the engine
+    /// always carries). The start-up parses each fact into a string, so they are handed on as JSON
+    /// strings.
+    fn info(&self) -> Option<Map<String, Value>> {
+        let mut info = Map::new();
+        for (key, value) in &self.info {
+            info.insert(key.clone(), Value::String(value.clone()));
+        }
+        Some(info)
+    }
+
+    /// The context the engine states when it has not stated `max_context` (Python's
+    /// `getattr(engine, "known_ctx", 0)`). serve/engine/process.py sets `self.known_ctx =
+    /// self.max_context` so the context survives a failed restart, and this engine's `max_context`
+    /// is stable for its lifetime, so the two are the same.
+    fn known_ctx(&self) -> u64 {
+        self.max_context
+    }
+}
+
+/// Spawn `engine_bin --serve <args>` and wait for its READY line.
+///
+/// `cwd` is the engine's working directory (the config's directory, so relative paths such as the expert
+/// profile resolve); `None` inherits the server's. The engine's stderr is piped into `logs` as `eng`
+/// (Python's `err_pump` feeding `ProcessEngine.stderr_sink`); its stdout is the protocol channel.
+pub async fn start(
+    engine_bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    logs: Arc<crate::logbuf::LogBuffer>,
+) -> Result<Engine, String> {
+    let mut command = Command::new(engine_bin);
+    command
+        .arg("--serve")
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(dir) = cwd {
+        command.current_dir(dir);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
+    let stdout = child.stdout.take().ok_or("engine stdout was not piped")?;
+    let stdin = child.stdin.take().ok_or("engine stdin was not piped")?;
+    let stderr = child.stderr.take().ok_or("engine stderr was not piped")?;
+
+    // The engine's stderr feeds the log ring as `eng` for the lifetime of the process (Python's
+    // `err_pump` + `ProcessEngine.stderr_sink`). It ends when the engine exits and the pipe closes.
+    spawn_stderr_pump(stderr, logs.clone());
+
+    // One task drains the engine's stdout into a channel for the lifetime of the process. During start-up
+    // `wait_for_ready` consumes it up to READY; afterwards the same task keeps feeding the channel and the
+    // request in flight reads from it (see `Engine::generate`).
+    let (sender, mut receiver) = mpsc::channel::<EngineLine>(ENGINE_LINE_CHANNEL_CAPACITY);
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stdout).lines();
+        loop {
+            match reader.next_line().await {
+                Ok(Some(line)) => {
+                    if sender.send(parse_line(&line)).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => {
+                    let _ = sender.send(EngineLine::Eof).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let (max_context, can_stop, info) = wait_for_ready(&mut receiver).await?;
+
+    Ok(Engine {
+        request_lock: Arc::new(Mutex::new(())),
+        stdin: Arc::new(Mutex::new(stdin)),
+        stdout_rx: Arc::new(Mutex::new(receiver)),
+        child: Arc::new(Mutex::new(child)),
+        max_context,
+        can_stop,
+        info,
+    })
+}
+
+/// Drain the engine's stderr into the log ring as `eng`, one `logs.add` per line, until the pipe
+/// closes. Python's `err_pump` (serve/engine/process.py) feeding `ProcessEngine.stderr_sink`, which
+/// server.py sets to `lambda line: logs.add("eng", line)`.
+pub fn spawn_stderr_pump<R>(stderr: R, logs: Arc<crate::logbuf::LogBuffer>)
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr).lines();
+        loop {
+            match reader.next_line().await {
+                Ok(Some(line)) => logs.add("eng", &line),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+}
+
+impl Engine {
+    /// Send a GENT payload and return a receiver of the engine's answer.
+    ///
+    /// The request is serialized behind [`Engine::request_lock`]: while this generation is in flight, other
+    /// callers' payloads queue (the engine produces one completion at a time). The receiver yields
+    /// [`GenEvent::Token`]s as they arrive, then exactly one [`GenEvent::Done`] or [`GenEvent::Err`].
+    /// Dropping the receiver early (a client that left) stops the events but lets the engine finish; the
+    /// lock is released as soon as the engine reports DONE or ERR.
+    pub fn generate(&self, payload: &str) -> mpsc::UnboundedReceiver<GenEvent> {
+        let engine = self.clone();
+        let payload = payload.to_string();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            run_request(&engine, &payload, sender).await;
+        });
+        receiver
+    }
+
+    /// Ask the engine to end the request in flight (best-effort; a no-op if the engine ignores STOP).
+    ///
+    /// Takes only the stdin lock, so it reaches the engine even while a generation holds the read loop.
+    pub async fn stop(&self) {
+        let mut stdin = self.stdin.lock().await;
+        let _ = stdin.write_all(STOP_COMMAND.as_bytes()).await;
+        let _ = stdin.flush().await;
+    }
+
+    /// Ask the engine to end, then leave it to be reaped. Best-effort; used on shutdown.
+    pub async fn shutdown(&self) {
+        {
+            let mut stdin = self.stdin.lock().await;
+            let _ = stdin.write_all(QUIT_COMMAND.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        }
+        let mut child = self.child.lock().await;
+        let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The vision encoder's view of the engine (the IO half of `p4-engine-control`).
+//
+// Python's `EngineVision` calls `self.engine.encode_images` / `encode_video` on the `ProcessEngine`, and
+// `Vision` reaches that encoder through the `VisionEngine` seam (`crate::vision`). This is the production
+// implementation of that seam over the async `Engine`: write one `ENC`/`ENCM`/`ENCV` command and collect the
+// engine's reply — the IO shell of `EngineControl._encode` (`process_control.py`).
+//
+// The `VisionEngine` trait is synchronous (its caller, `Vision::encode_pinned_batch`, is), while the engine's
+// pipes are tokio-async, so each encode drives exactly one `block_on` around an async `encode_async`; the reply
+// loop mirrors `engine_control::collect_encode_replies` and shares its `classify_encode_line`. The batch-slot
+// control turn (`_take_control`), the `ended`/`silent_note` state on `_retire` and the cgroup `suspend` dance
+// land with the code that owns them (`p4-engine-slots`, the wider `EngineControl` port, `suspend.py`).
+//
+// Nothing boxes an `Engine` as a `dyn VisionEngine` until the service pipeline wires `Vision` to the handler
+// (`p4-router-service` / `p4-handler`), so this seam is not reachable yet; `Handle::current` assumes the caller
+// runs on a runtime worker, which the async handler does.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)] // TODO(p4-router-service): the handler attaches the engine to `Vision`.
+impl Engine {
+    /// Whether the engine process is still running (Python's `Engine.alive`).
+    pub async fn alive(&self) -> bool {
+        matches!(self.child.lock().await.try_wait(), Ok(None))
+    }
+
+    /// One control line to the engine (Python's `EngineControl._send`): the whole line plus its newline in
+    /// one write. A broken pipe here is the engine being gone.
+    async fn send_command(&self, text: &str) -> Result<(), String> {
+        let mut stdin = self.stdin.lock().await;
+        let payload = format!("{text}\n");
+        if let Err(error) = stdin.write_all(payload.as_bytes()).await {
+            return Err(format!("could not write the command to the engine: {error}"));
+        }
+        if let Err(error) = stdin.flush().await {
+            return Err(format!("could not flush the engine pipe: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Retire a wedged engine (Python's `EngineControl._retire`): a live child is ended now, so a late reply
+    /// cannot leave the command stream half-read. The `silent_note` this records awaits the wider
+    /// `EngineControl` port; until then the reason is not kept.
+    async fn retire(&self, _why: &str) {
+        let mut child = self.child.lock().await;
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+        }
+    }
+
+    /// One `ENC`/`ENCM`/`ENCV` round trip (the IO shell of Python's `EngineControl._encode`): the alive check,
+    /// the one command write, then the reply loop over the engine's output.
+    async fn encode_async(
+        &self,
+        command: &str,
+        replies: usize,
+        what: &str,
+        timeout: f64,
+    ) -> EncodeOutcome {
+        // Python: `if not self.alive(): raise EngineDied("the engine is not running")`.
+        if !self.alive().await {
+            return EncodeOutcome::Died("the engine is not running".to_string());
+        }
+        // A broken pipe on the write is the engine being gone; `_encode` lets it through without retiring —
+        // only the reply loop's timeouts retire the child.
+        if let Err(error) = self.send_command(command).await {
+            return EncodeOutcome::Died(error);
+        }
+        let deadline = monotonic_secs() + timeout;
+        let mut got: Vec<String> = Vec::with_capacity(replies);
+        // This encode owns the reply stream for its whole duration, as a request's read loop does.
+        let mut stdout_rx = self.stdout_rx.lock().await;
+        while got.len() < replies {
+            let wait = (deadline - monotonic_secs()).max(ENC_WAIT_FLOOR_S);
+            let line = match tokio::time::timeout(Duration::from_secs_f64(wait), stdout_rx.recv())
+                .await
+            {
+                Ok(Some(EngineLine::Other(text))) => text,
+                Ok(Some(EngineLine::Eof)) | Ok(None) => {
+                    return EncodeOutcome::Died("the engine ended".to_string());
+                }
+                // INFO/READY/VIDEO are start-up lines; they do not appear mid-encode.
+                Ok(Some(_)) => continue,
+                Err(_) => {
+                    self.retire(&format!("the {what} command timed out")).await;
+                    return EncodeOutcome::Died(format!(
+                        "the engine did not answer the {what} command"
+                    ));
+                }
+            };
+            match classify_encode_line(&line) {
+                EncodeLine::Refusal(reason) => {
+                    return EncodeOutcome::Refused(format!("the {what} could not be read: {reason}"));
+                }
+                EncodeLine::Answer(payload) => got.push(format!("OK {payload}")),
+                EncodeLine::Noise => {
+                    if monotonic_secs() > deadline {
+                        self.retire(&format!("the {what} command timed out")).await;
+                        return EncodeOutcome::Died(format!(
+                            "the engine did not answer the {what} command"
+                        ));
+                    }
+                }
+            }
+        }
+        EncodeOutcome::Replied(got)
+    }
+}
+
+impl VisionEngine for Engine {
+    fn encode_images(
+        &mut self,
+        jobs: &[(PathBuf, PathBuf)],
+        register: bool,
+    ) -> Result<Vec<String>, String> {
+        let command = encode_images_command(jobs, register)?;
+        let outcome = tokio::runtime::Handle::current()
+            .block_on(self.encode_async(&command, jobs.len(), "image", ENC_TIMEOUT_S));
+        match outcome {
+            EncodeOutcome::Replied(lines) => Ok(lines),
+            EncodeOutcome::Refused(message) | EncodeOutcome::Died(message) => Err(message),
+        }
+    }
+
+    fn encode_video(&mut self, video: &Path, out: &Path, words: &str) -> Result<String, String> {
+        let command = encode_video_command(video, out, words)?;
+        let outcome = tokio::runtime::Handle::current()
+            .block_on(self.encode_async(&command, 1, "video", ENC_TIMEOUT_S));
+        match outcome {
+            EncodeOutcome::Replied(mut lines) => lines
+                .pop()
+                .ok_or_else(|| "the engine answered no video".to_string()),
+            EncodeOutcome::Refused(message) | EncodeOutcome::Died(message) => Err(message),
+        }
+    }
+
+    /// Whether the engine registers media handles, its `info["media_cache"] == 1` (Python's
+    /// `EngineVision.registers_media`). The INFO facts arrive as strings here, so the value is compared
+    /// numerically, matching Python's `info_facts`, which stores integers as integers.
+    fn registers_media(&self) -> bool {
+        self.info
+            .get("media_cache")
+            .and_then(|value| value.parse::<i64>().ok())
+            == Some(1)
+    }
+
+    /// The engine's video capability from its start lines (Python's `EngineVision.video_state`).
+    fn video_state(&self) -> Option<String> {
+        self.info.get("video").cloned()
+    }
+}
+
+/// Drive one request: write the payload, then read the engine's lines until it reports DONE or ERR.
+///
+/// Holds [`Engine::request_lock`] for the whole exchange, which is what serializes concurrent requests.
+/// stdin is locked only for the brief payload write, so [`Engine::stop`] and shutdown stay reachable while
+/// the read loop runs. The sender is the request's event channel; a send failure means the handler went
+/// away (the client left), and the exchange ends without touching the engine further.
+async fn run_request(engine: &Engine, payload: &str, sender: mpsc::UnboundedSender<GenEvent>) {
+    let _request_guard = engine.request_lock.lock().await;
+
+    {
+        let mut stdin = engine.stdin.lock().await;
+        if let Err(error) = stdin.write_all(payload.as_bytes()).await {
+            let _ = sender.send(GenEvent::Err(format!(
+                "could not write the request to the engine: {error}"
+            )));
+            return;
+        }
+        if let Err(error) = stdin.flush().await {
+            let _ = sender.send(GenEvent::Err(format!(
+                "could not flush the engine pipe: {error}"
+            )));
+            return;
+        }
+    }
+
+    // This request already holds `request_lock`, so nothing else reads the engine's stdout.
+    let mut stdout_rx = engine.stdout_rx.lock().await;
+    loop {
+        let line = match stdout_rx.recv().await {
+            Some(EngineLine::Other(text)) => text,
+            Some(EngineLine::Eof) | None => {
+                let _ = sender.send(GenEvent::Err(
+                    "the engine closed its output mid-request".to_string(),
+                ));
+                return;
+            }
+            // INFO/READY/VIDEO do not appear mid-request; ignore anything stray rather than fail.
+            Some(_) => continue,
+        };
+
+        if let Some(token) = line.strip_prefix(TOKEN_PREFIX) {
+            match token.trim().parse::<u32>() {
+                Ok(id) => {
+                    if sender.send(GenEvent::Token(id)).is_err() {
+                        return; // the handler went away
+                    }
+                }
+                Err(_) => {
+                    let _ = sender.send(GenEvent::Err(format!("malformed token line: {line}")));
+                    return;
+                }
+            }
+        } else if line == DONE_KEYWORD || line.starts_with(&format!("{DONE_KEYWORD} ")) {
+            let _ = sender.send(GenEvent::Done(parse_done(&line)));
+            return;
+        } else if let Some(message) = line.strip_prefix(ERR_KEYWORD) {
+            let _ = sender.send(GenEvent::Err(message.trim().to_string()));
+            return;
+        }
+        // `PT`/`PP`/`PL`/`RESUME`/`P` lines carry progress and cache figures that M1 does not use yet.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fact(key: &str, value: &str) -> (String, String) {
+        (key.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn parse_line_classifies_info_facts() {
+        assert_eq!(
+            parse_line("INFO batch_slots=4 kv_room=123"),
+            EngineLine::Info(vec![fact("batch_slots", "4"), fact("kv_room", "123")])
+        );
+    }
+
+    #[test]
+    fn parse_line_reads_ready_with_and_without_the_stop_token() {
+        assert_eq!(
+            parse_line("READY 262144 stop"),
+            EngineLine::Ready {
+                context: 262144,
+                can_stop: true
+            }
+        );
+        assert_eq!(
+            parse_line("READY 131072"),
+            EngineLine::Ready {
+                context: 131072,
+                can_stop: false
+            }
+        );
+    }
+
+    #[test]
+    fn parse_line_reads_video_and_passes_other_lines_through() {
+        assert_eq!(parse_line("VIDEO present"), EngineLine::Video("present".to_string()));
+        assert_eq!(parse_line("T 42"), EngineLine::Other("T 42".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_collects_facts_then_reports_ready() {
+        let (sender, mut receiver) = mpsc::channel::<EngineLine>(8);
+        sender
+            .send(EngineLine::Info(vec![fact("batch_slots", "4")]))
+            .await
+            .unwrap();
+        sender.send(EngineLine::Video("present".to_string())).await.unwrap();
+        sender
+            .send(EngineLine::Ready {
+                context: 262144,
+                can_stop: true,
+            })
+            .await
+            .unwrap();
+
+        let (context, can_stop, info) = wait_for_ready(&mut receiver).await.unwrap();
+        assert_eq!(context, 262144);
+        assert!(can_stop);
+        assert_eq!(info.get("batch_slots").map(String::as_str), Some("4"));
+        assert_eq!(info.get("video").map(String::as_str), Some("present"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_rejects_a_zero_context() {
+        let (sender, mut receiver) = mpsc::channel::<EngineLine>(8);
+        sender
+            .send(EngineLine::Ready {
+                context: 0,
+                can_stop: false,
+            })
+            .await
+            .unwrap();
+        assert!(wait_for_ready(&mut receiver).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_ready_fails_when_the_engine_exits_first() {
+        let (sender, mut receiver) = mpsc::channel::<EngineLine>(8);
+        sender.send(EngineLine::Eof).await.unwrap();
+        assert!(wait_for_ready(&mut receiver).await.is_err());
+    }
+
+    // -- The vision encoder's view of the engine (p4-engine-control's IO half) --
+
+    /// An `Engine` standing in for a real one: a `sleep` child to own the stdin/child handles and keep
+    /// `alive` true, and a channel the test feeds the encoder's replies through. The sender is handed
+    /// back so the test keeps the channel open while the encode reads it.
+    async fn engine_with(info: HashMap<String, String>) -> (Engine, mpsc::Sender<EngineLine>) {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn a sleep to stand in for the engine");
+        let stdin = child.stdin.take().expect("the sleep's stdin");
+        let (sender, receiver) = mpsc::channel::<EngineLine>(8);
+        let engine = Engine {
+            request_lock: Arc::new(Mutex::new(())),
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout_rx: Arc::new(Mutex::new(receiver)),
+            child: Arc::new(Mutex::new(child)),
+            max_context: 0,
+            can_stop: false,
+            info,
+        };
+        (engine, sender)
+    }
+
+    /// The engine's stderr feed: every line the engine writes to stderr lands in the ring as `eng`,
+    /// and the pump ends when the pipe closes. Python's `err_pump` + `ProcessEngine.stderr_sink`.
+    #[tokio::test]
+    async fn the_engine_stderr_pump_feeds_the_ring_as_eng() {
+        let logs = Arc::new(crate::logbuf::LogBuffer::new());
+        let (mut writer, reader) = tokio::io::duplex(64);
+        spawn_stderr_pump(reader, logs.clone());
+        writer.write_all(b"loading weights\nready to decode\n").await.unwrap();
+        drop(writer); // closing the pipe ends the pump
+        let mut last = 0;
+        for _ in 0..200 {
+            last = logs.since(0, 10).1;
+            if last == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(last, 2);
+        let (lines, _) = logs.since(0, 10);
+        assert_eq!(lines[0].src, "eng");
+        assert_eq!(lines[0].msg, "loading weights");
+        assert_eq!(lines[1].msg, "ready to decode");
+    }
+
+    /// The production engine seam: the facts the resident `Engine` states. `ServiceCore` reads them
+    /// through `EngineFacts` (Python's `getattr(engine, ...)` reads); `known_ctx` is `max_context`
+    /// (serve/engine/process.py sets `self.known_ctx = self.max_context`), and `batch`/`info` come
+    /// from the engine's start-up facts. An engine that states no `batch_slots` reports no slots.
+    #[tokio::test]
+    async fn the_engine_reports_its_facts_through_the_service_seam() {
+        let stand_in = |max_context: u64, info: HashMap<String, String>| -> Engine {
+            let mut child = Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn a sleep to stand in for the engine");
+            let stdin = child.stdin.take().expect("the sleep's stdin");
+            let (_sender, receiver) = mpsc::channel::<EngineLine>(8);
+            Engine {
+                request_lock: Arc::new(Mutex::new(())),
+                stdin: Arc::new(Mutex::new(stdin)),
+                stdout_rx: Arc::new(Mutex::new(receiver)),
+                child: Arc::new(Mutex::new(child)),
+                max_context,
+                can_stop: false,
+                info,
+            }
+        };
+
+        let engine = stand_in(
+            4096,
+            HashMap::from([
+                ("batch_slots".to_string(), "4".to_string()),
+                ("eos_ids".to_string(), "1,2,3".to_string()),
+            ]),
+        );
+        let seam: &dyn EngineFacts = &engine;
+        assert_eq!(seam.max_context(), 4096);
+        assert_eq!(seam.known_ctx(), 4096); // process.py: known_ctx = max_context
+        assert_eq!(seam.batch(), 4); // the batch_slots INFO fact
+        let info = seam.info().expect("the engine always carries an info dict");
+        assert_eq!(info.get("batch_slots").and_then(Value::as_str), Some("4"));
+        assert_eq!(info.get("eos_ids").and_then(Value::as_str), Some("1,2,3"));
+
+        let bare = stand_in(2048, HashMap::new());
+        let seam: &dyn EngineFacts = &bare;
+        assert_eq!(seam.max_context(), 2048);
+        assert_eq!(seam.known_ctx(), 2048);
+        assert_eq!(seam.batch(), 0);
+        assert_eq!(seam.info().expect("an info dict").len(), 0);
+    }
+
+    /// The reply loop over the engine's real channel: each `ENC OK` becomes the encoder's `OK` line,
+    /// in order. Driven by calling `encode_async` directly — the synchronous `encode_images` wraps it
+    /// in a `block_on` that needs a thread not driving the runtime (the blocking-thread test below).
+    #[tokio::test]
+    async fn the_engine_encoder_collects_the_answers() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        sender
+            .send(EngineLine::Other("ENC OK 3 2 2 5".to_string()))
+            .await
+            .unwrap();
+        sender
+            .send(EngineLine::Other("ENC OK 7 2 2 9".to_string()))
+            .await
+            .unwrap();
+        let outcome = engine
+            .encode_async(
+                "ENC /tmp/a.img /tmp/a.part /tmp/b.img /tmp/b.part",
+                2,
+                "image",
+                5.0,
+            )
+            .await;
+        assert_eq!(
+            outcome,
+            EncodeOutcome::Replied(vec![
+                "OK 3 2 2 5".to_string(),
+                "OK 7 2 2 9".to_string()
+            ])
+        );
+        let _ = engine.child.lock().await.start_kill();
+    }
+
+    #[tokio::test]
+    async fn the_engine_encoder_reports_the_refusal() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        sender
+            .send(EngineLine::Other("ENC ERR the image is corrupt".to_string()))
+            .await
+            .unwrap();
+        let outcome = engine
+            .encode_async("ENC /tmp/a.img /tmp/a.part", 1, "image", 5.0)
+            .await;
+        assert_eq!(
+            outcome,
+            EncodeOutcome::Refused(
+                "the image could not be read: the image is corrupt".to_string()
+            )
+        );
+        let _ = engine.child.lock().await.start_kill();
+    }
+
+    #[tokio::test]
+    async fn the_engine_hears_the_engine_end() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        sender.send(EngineLine::Eof).await.unwrap();
+        let outcome = engine
+            .encode_async("ENC /tmp/a.img /tmp/a.part", 1, "image", 5.0)
+            .await;
+        assert_eq!(outcome, EncodeOutcome::Died("the engine ended".to_string()));
+        let _ = engine.child.lock().await.start_kill();
+    }
+
+    #[tokio::test]
+    async fn the_gone_engine_is_not_running() {
+        let (engine, _sender) = engine_with(HashMap::new()).await;
+        {
+            let mut child = engine.child.lock().await;
+            let _ = child.start_kill();
+            let _ = child.wait().await; // reap, so "not running" is deterministic
+        }
+        let outcome = engine
+            .encode_async("ENC /tmp/a.img /tmp/a.part", 1, "image", 5.0)
+            .await;
+        assert_eq!(
+            outcome,
+            EncodeOutcome::Died("the engine is not running".to_string())
+        );
+    }
+
+    /// A silent engine is retired: the wait times out, the child is ended, and the encode reports the
+    /// engine did not answer. A short timeout keeps the test quick.
+    #[tokio::test]
+    async fn the_silent_engine_is_retired() {
+        let (engine, _sender) = engine_with(HashMap::new()).await;
+        let outcome = engine
+            .encode_async("ENC /tmp/a.img /tmp/a.part", 1, "image", 0.3)
+            .await;
+        assert_eq!(
+            outcome,
+            EncodeOutcome::Died("the engine did not answer the image command".to_string())
+        );
+    }
+
+    /// The production path: the synchronous `encode_images` drives its `block_on` from a blocking
+    /// thread, which is where the service pipeline will run `Vision` — a `block_on` on a runtime
+    /// worker would panic with "cannot start a runtime from within a runtime".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_engine_encoder_over_a_blocking_thread() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        sender
+            .send(EngineLine::Other("ENC OK 3 2 2 5".to_string()))
+            .await
+            .unwrap();
+        let jobs = vec![(PathBuf::from("/tmp/a.img"), PathBuf::from("/tmp/a.part"))];
+        let mut encoder = engine.clone();
+        let lines = tokio::task::spawn_blocking(move || encoder.encode_images(&jobs, false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lines, vec!["OK 3 2 2 5".to_string()]);
+        let _ = engine.child.lock().await.start_kill();
+    }
+
+    /// The video path end to end: the `ENCV` command, its single `ENC OK` reply, and the pop that turns
+    /// the one reply into the answer line. Driven from a blocking thread, as the service pipeline will.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_engine_video_encoder_returns_its_one_answer() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        sender
+            .send(EngineLine::Other("ENC OK 3 3 2 12".to_string()))
+            .await
+            .unwrap();
+        let video = PathBuf::from("/tmp/a.mp4");
+        let out = PathBuf::from("/tmp/a.part");
+        let mut encoder = engine.clone();
+        let line = tokio::task::spawn_blocking(move || encoder.encode_video(&video, &out, ""))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(line, "OK 3 3 2 12".to_string());
+        let _ = engine.child.lock().await.start_kill();
+    }
+
+    #[tokio::test]
+    async fn the_engine_reports_its_media_and_video_capabilities() {
+        let mut info = HashMap::new();
+        info.insert("media_cache".to_string(), "1".to_string());
+        info.insert("video".to_string(), "present".to_string());
+        let (engine, _sender) = engine_with(info).await;
+        assert!(engine.registers_media());
+        assert_eq!(engine.video_state().as_deref(), Some("present"));
+        // A missing media_cache does not register, and a missing video line is None.
+        let (bare, _bare_sender) = engine_with(HashMap::new()).await;
+        assert!(!bare.registers_media());
+        assert_eq!(bare.video_state(), None);
+        let _ = engine.child.lock().await.start_kill();
+        let _ = bare.child.lock().await.start_kill();
+    }
+
+    // -- GENT construction --------------------------------------------------
+
+    #[test]
+    fn py_float_repr_matches_python_for_ordinary_values() {
+        assert_eq!(py_float_repr(0.7), "0.7");
+        assert_eq!(py_float_repr(1.0), "1.0"); // Python's repr keeps the .0
+        assert_eq!(py_float_repr(0.0), "0.0");
+        assert_eq!(py_float_repr(2.5), "2.5");
+        assert_eq!(py_float_repr(-0.25), "-0.25");
+        assert_eq!(py_float_repr(0.30000000000000004), "0.30000000000000004");
+    }
+
+    #[test]
+    fn sampling_keys_omits_absent_and_noop_fields() {
+        // An empty sampling sends nothing.
+        assert_eq!(sampling_keys(&Sampling::default()).unwrap(), "");
+        // A repetition penalty of 1 and zero penalties change nothing, so they are not sent.
+        let noop = Sampling {
+            repetition_penalty: Some(1.0),
+            frequency_penalty: Some(0.0),
+            presence_penalty: Some(0.0),
+            ..Default::default()
+        };
+        assert_eq!(sampling_keys(&noop).unwrap(), "");
+    }
+
+    #[test]
+    fn sampling_keys_formats_the_common_fields_in_order() {
+        let sampling = Sampling {
+            temperature: Some(0.7),
+            top_p: Some(0.95),
+            top_k: Some(40),
+            seed: Some(1234),
+            ..Default::default()
+        };
+        assert_eq!(
+            sampling_keys(&sampling).unwrap(),
+            " temperature=0.7 top_p=0.95 top_k=40 seed=1234"
+        );
+    }
+
+    #[test]
+    fn sampling_keys_sends_penalties_with_the_default_window() {
+        let sampling = Sampling {
+            frequency_penalty: Some(0.5),
+            ..Default::default()
+        };
+        assert_eq!(
+            sampling_keys(&sampling).unwrap(),
+            " penalty_freq=0.5 penalty_last_n=64"
+        );
+    }
+
+    #[test]
+    fn sampling_keys_appends_the_structured_output_keys_in_python_order() {
+        // The bias, then the grammar, then the gprompt — the gprompt only when a grammar is sent.
+        let mut bias = std::collections::BTreeMap::new();
+        bias.insert(7i64, -100.0f64);
+        let sampling = Sampling {
+            temperature: Some(0.7),
+            logit_bias: Some(bias),
+            grammar: Some(serde_json::json!({ "kind": "json_object" })),
+            gprompt: Some(19),
+            ..Default::default()
+        };
+        assert_eq!(
+            sampling_keys(&sampling).unwrap(),
+            " temperature=0.7 logit_bias=7:-100 grammar={\"kind\":\"json_object\"} gprompt=19"
+        );
+        // With no grammar the gprompt is not sent, even when set.
+        let sampling = Sampling {
+            grammar: None,
+            gprompt: Some(19),
+            ..Default::default()
+        };
+        assert_eq!(sampling_keys(&sampling).unwrap(), "");
+        // A gprompt of 0 or below is not a key (Python sends it only when > 0).
+        let sampling = Sampling {
+            grammar: Some(serde_json::json!({ "kind": "json_object" })),
+            gprompt: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            sampling_keys(&sampling).unwrap(),
+            " grammar={\"kind\":\"json_object\"}"
+        );
+    }
+
+    #[test]
+    fn sampling_keys_sends_the_logprobs_key_last() {
+        // Check.test_gen_line in serve/tests/test_logprobs.py: unasked, the line is as before; asked,
+        // ` logprobs=K` rides at the tail — after the bias and grammar keys, as in the Python.
+        let base = Sampling {
+            temperature: Some(0.7),
+            ..Default::default()
+        };
+        assert_eq!(sampling_keys(&base).unwrap(), " temperature=0.7");
+        // A None count is no key.
+        let unasked = Sampling {
+            logprobs: None,
+            ..Default::default()
+        };
+        assert_eq!(sampling_keys(&unasked).unwrap(), "");
+        assert_eq!(
+            sampling_keys(&Sampling { logprobs: Some(4), ..Default::default() }).unwrap(),
+            " logprobs=4"
+        );
+        // The key is last even beside the structured-output keys.
+        let mut bias = BTreeMap::new();
+        bias.insert(5, 1.0);
+        let sampling = Sampling {
+            logit_bias: Some(bias),
+            grammar: Some(serde_json::json!({ "kind": "json_object" })),
+            logprobs: Some(2),
+            ..Default::default()
+        };
+        // The bias of 1.0 renders as `1` (Python's `.9g` trims the trailing zero).
+        assert_eq!(
+            sampling_keys(&sampling).unwrap(),
+            " logit_bias=5:1 grammar={\"kind\":\"json_object\"} logprobs=2"
+        );
+    }
+
+    #[test]
+    fn sampling_keys_escapes_control_characters_in_the_grammar() {
+        // The grammar JSON escapes its control characters (Python's ensure_ascii), so a GBNF text with
+        // line breaks reaches the engine as `\n` pairs and the header line stays on one line.
+        let sampling = Sampling {
+            grammar: Some(serde_json::json!({ "kind": "gbnf", "bnf": "root ::= \"a\nb\"" })),
+            ..Default::default()
+        };
+        let keys = sampling_keys(&sampling).unwrap();
+        assert!(!keys.contains('\n'), "the escaped grammar kept the line intact: {keys}");
+        // The line break sits between `a` and `b` in the GBNF text, so it arrives escaped as `a\nb`.
+        assert!(keys.contains("a\\nb"), "the line break was escaped: {keys}");
+    }
+
+    #[test]
+    fn check_keys_on_one_line_refuses_breaks_and_nul() {
+        assert!(check_keys_on_one_line(" temperature=0.7").is_ok());
+        assert_eq!(
+            check_keys_on_one_line("a\nb").unwrap_err(),
+            "engine sampling keys must not contain line breaks or NUL bytes"
+        );
+        assert!(check_keys_on_one_line("a\rb").is_err());
+        assert!(check_keys_on_one_line("a\0b").is_err());
+    }
+
+    #[test]
+    fn build_gent_payload_matches_the_python_wire_format() {
+        let sampling = Sampling {
+            temperature: Some(0.7),
+            ..Default::default()
+        };
+        let body = "<|im_start|>user\nHello<|im_end|>";
+        let plain = [(19usize, 24usize)];
+        let cuts = [19usize, 24usize];
+        let payload = build_gent_payload(4096, &sampling, body, &plain, &cuts, false).unwrap();
+        assert_eq!(
+            payload,
+            format!("GENT 4096 temperature=0.7 {} plain=19:24 cut=19,24\n{body}", body.len())
+        );
+    }
+
+    #[test]
+    fn build_gent_payload_omits_empty_spans_and_adds_clip() {
+        let body = "hi"; // 2 UTF-8 bytes
+        let payload =
+            build_gent_payload(8, &Sampling::default(), body, &[], &[], true).unwrap();
+        assert_eq!(payload, "GENT 8 clip=1 2\nhi");
+        // With clip off and no spans, the header is just the byte count.
+        let payload =
+            build_gent_payload(8, &Sampling::default(), body, &[], &[], false).unwrap();
+        assert_eq!(payload, "GENT 8 2\nhi");
+    }
+
+    #[test]
+    fn build_ids_payload_matches_the_python_gen_wire_format() {
+        // An ids prompt with no sampling: `GEN <max_new> <ids>\n`.
+        let payload = build_ids_payload(8, &Sampling::default(), &[1, 2, 3], None).unwrap();
+        assert_eq!(payload, "GEN 8 1,2,3\n");
+        // The sampling words go between the max_new and the ids, exactly as on a GENT line.
+        let sampling = Sampling {
+            temperature: Some(0.7),
+            ..Default::default()
+        };
+        let payload = build_ids_payload(4096, &sampling, &[65, 66], None).unwrap();
+        assert_eq!(payload, "GEN 4096 temperature=0.7 65,66\n");
+    }
+
+    #[test]
+    fn build_ids_payload_carries_the_embeddings_handle_as_geni() {
+        // An embeddings request: the handle goes between the sampling keys and the ids.
+        let payload =
+            build_ids_payload(8, &Sampling::default(), &[1, 2], Some("emb-42")).unwrap();
+        assert_eq!(payload, "GENI 8 emb-42 1,2\n");
+        // With sampling, the handle still follows the sampling words.
+        let sampling = Sampling {
+            temperature: Some(0.5),
+            ..Default::default()
+        };
+        let payload = build_ids_payload(8, &sampling, &[7], Some("emb-42")).unwrap();
+        assert_eq!(payload, "GENI 8 temperature=0.5 emb-42 7\n");
+    }
+
+    // -- DONE parsing -------------------------------------------------------
+
+    #[test]
+    fn parse_done_reads_the_core_fields() {
+        let done = parse_done("DONE 42 17 123.4 567.8 length drafts=3");
+        assert_eq!(done.generated, 42);
+        assert_eq!(done.prompt_tokens, 17);
+        assert_eq!(done.prompt_ms, 123.4);
+        assert_eq!(done.decode_ms, 567.8);
+        assert_eq!(done.finish, "length");
+    }
+
+    #[test]
+    fn parse_done_tolerates_missing_fields() {
+        let done = parse_done("DONE");
+        assert_eq!(done, DoneInfo::default());
+    }
+
+    #[test]
+    fn finish_reason_maps_only_length_to_length() {
+        assert_eq!(finish_reason("length"), "length");
+        assert_eq!(finish_reason("stop"), "stop");
+        assert_eq!(finish_reason("cancel"), "stop");
+        assert_eq!(finish_reason("error"), "stop");
+    }
+}

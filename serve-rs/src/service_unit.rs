@@ -1,0 +1,582 @@
+//! The production `RouterUnit` over a [`ServiceCore`].
+//!
+//! Python's `Service` (`serve/service.py`) is the unit the Router drives: it states the model's
+//! facts and carries the load/stop lifecycle. The Rust half of that logic lives in
+//! [`ServiceCore`], but `ServiceCore::load` takes `&mut self` while [`RouterUnit::load`] takes
+//! `&self`, and the Router holds its units as `Arc<dyn RouterUnit>` shared across the handler and
+//! the swap worker. So the Router gets a wrapper that owns the core behind a [`Mutex`] and delegates
+//! to it — the interior-mutability shape `service_load.rs`'s staged note anticipates ("the
+//! interior-mutability wrapper `start_load` spawns into").
+//!
+//! The core is `Send`: its dialect is a `Box<dyn Dialect + Send + Sync>`, its engine seam an
+//! `Arc<dyn EngineFacts>` (the trait is `Send + Sync`) and its `on_loaded` an
+//! `Arc<dyn Fn() + Send + Sync>`, so `Mutex<ServiceCore<T>>` satisfies `RouterUnit: Send + Sync`.
+
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+
+use crate::engine_solo::SoloFailure;
+use crate::errors::ServerFailure;
+use crate::prompt::{PromptText, PromptTokenizer};
+use crate::router::RouterUnit;
+use crate::service_core::{CoreTokenizer, LoadKind, ServiceCore};
+use crate::service_raw::{RawItem, RawRunArgs};
+use crate::service_run::{ReqPrompt, ServiceFlow};
+use crate::service_status::{KvCell, SlotStats};
+use crate::telemetry::Telemetry;
+use crate::text::{ControlSource, DetokSource};
+
+/// A model the Router drives: a [`ServiceCore`] behind the lock the `&self` seam needs, plus the
+/// facts the Router reads that the core does not carry. Mirrors Python's `Service` as a
+/// [`RouterUnit`].
+pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
+    /// The service's state and lifecycle, behind the lock the `&self` [`RouterUnit`] needs.
+    core: Mutex<ServiceCore<T>>,
+    /// The numbered vision sidecar's card (Python's `vision_card`); None when it has none. The
+    /// service does not carry it yet — it lands with the vision sidecar config.
+    vision_card: Option<i64>,
+    /// The router's hardware sampler, mirrored on by [`RouterUnit::set_telemetry`] — Python's
+    /// `svc.telemetry = sampler` (`serve/router.py:688`). None until the router starts one, so
+    /// the reports read the machine block off their own fallback, exactly as Python's
+    /// `getattr(self, "telemetry", None)` does for a service never mirrored onto.
+    telemetry: Mutex<Option<Arc<Telemetry>>>,
+}
+
+impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceUnit<T> {
+    /// Wrap a constructed service as the unit the Router drives.
+    pub fn new(core: ServiceCore<T>, vision_card: Option<i64>) -> Self {
+        Self {
+            core: Mutex::new(core),
+            vision_card,
+            telemetry: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static> RouterUnit
+    for ServiceUnit<T>
+{
+    fn model(&self) -> String {
+        self.core.lock().unwrap().model.clone()
+    }
+
+    fn gpu_indices(&self) -> Option<Vec<i64>> {
+        // Python's `gpu_indices or [gpu_index]`: the core carries no multi-card pinning yet, so the
+        // single card stands, which is what `None` reads as.
+        None
+    }
+
+    fn gpu_index(&self) -> Option<i64> {
+        Some(self.core.lock().unwrap().gpu_index)
+    }
+
+    fn vision_card(&self) -> Option<i64> {
+        self.vision_card
+    }
+
+    fn reading(&self) -> usize {
+        // Python's `Router._reading` (router.py:785): the live requests that are busy with no first
+        // token yet — reading their prompt, or waiting for the engine's one read. An empty set of
+        // live requests reads as none.
+        let core = self.core.lock().unwrap();
+        core.live_reqs
+            .iter()
+            .filter(|entry| {
+                let status = entry.status.lock().unwrap();
+                status.busy && status.first_token.is_none()
+            })
+            .count()
+    }
+
+    fn expected_slots(&self) -> Option<usize> {
+        // Python's `engine.expected_slots`: the engine's stated slot count. The seam exposes the
+        // batch width (the `batch_slots` fact); the ran-slots / max-running fallbacks land with the
+        // EngineControl port, so an engine that states nothing reads as "says nothing".
+        let batch = self.core.lock().unwrap().engine.batch();
+        if batch > 0 {
+            Some(batch as usize)
+        } else {
+            None
+        }
+    }
+
+    fn batch(&self) -> usize {
+        self.core.lock().unwrap().engine.batch() as usize
+    }
+
+    fn load(&self) -> Result<(), ServerFailure> {
+        self.core.lock().unwrap().load()
+    }
+
+    fn stop(&self) {
+        self.core.lock().unwrap().stop()
+    }
+
+    fn served_names(&self) -> Vec<String> {
+        self.core.lock().unwrap().served_names()
+    }
+
+    fn model_entry(&self) -> Value {
+        self.core.lock().unwrap().model_entry()
+    }
+
+    fn alive(&self) -> bool {
+        // Python's `svc.engine.alive()`, which `svc.loaded()` reads the same way: an engine the seam
+        // cannot ask reads as alive, so nothing is pruned on a guess.
+        self.core.lock().unwrap().loaded()
+    }
+
+    fn loaded(&self) -> bool {
+        self.core.lock().unwrap().loaded()
+    }
+
+    fn loading(&self) -> bool {
+        self.core.lock().unwrap().loading
+    }
+
+    fn set_loading(&self, loading: bool) {
+        self.core.lock().unwrap().loading = loading;
+    }
+
+    fn set_load_kind(&self, kind: &str) {
+        // Python assigns the string `replica.load_kind = "wake" | "weights"`; anything that is not
+        // a wake is a weights load.
+        self.core.lock().unwrap().load_kind =
+            if kind == "wake" { LoadKind::Wake } else { LoadKind::Weights };
+    }
+
+    fn external_sleep(&self) -> bool {
+        self.core.lock().unwrap().external_sleep
+    }
+
+    fn set_external_sleep(&self, held: bool) {
+        self.core.lock().unwrap().external_sleep = held;
+    }
+
+    fn last_request_at(&self) -> Option<f64> {
+        self.core.lock().unwrap().last_request_at
+    }
+
+    fn started_at(&self) -> f64 {
+        self.core.lock().unwrap().totals_since
+    }
+
+    fn before_load(&self) -> bool {
+        self.core.lock().unwrap().before_load.is_some()
+    }
+
+    fn engine_model_path(&self) -> Option<String> {
+        self.core.lock().unwrap().engine.model_path()
+    }
+
+    fn run_state_report(&self) -> Value {
+        // Python's `svc.run_state()`: the core states what the model does now, read at the wall
+        // clock — Python reads `time.time()` inside the method, so the unit reads it here.
+        self.core.lock().unwrap().run_state(crate::service_finish::now())
+    }
+
+    // The status port's reports (Python's `Service.slot_table` / `metrics` / `prom_snapshot` /
+    // `history` / `telemetry_extra` / `slot_stats` / `kv_cells`). Each delegates to the core at the
+    // wall clock, exactly as `run_state_report` above does: Python reads `time.time()` inside each
+    // method, so the unit reads it here.
+
+    /// The replica's slot rows (Python's `svc.slot_table()[0]`): the core builds them.
+    fn slot_table_rows(&self) -> Vec<Value> {
+        self.core.lock().unwrap().slot_table(crate::service_finish::now()).0
+    }
+
+    /// Mirror the router's hardware sampler onto this service — Python's
+    /// `svc.telemetry = sampler` (`serve/router.py:688`); the mirror the `metrics` and
+    /// `v1_status` reports read through.
+    fn set_telemetry(&self, sampler: Option<Arc<Telemetry>>) {
+        *self.telemetry.lock().unwrap() = sampler;
+    }
+
+    /// The model's `/metrics` report (Python's `svc.metrics()`). The hardware sampler: Python
+    /// mirrors it onto the service (`router.py`'s `svc.telemetry = sampler`) and `metrics` reads
+    /// `getattr(self, "telemetry", None)`; [`RouterUnit::set_telemetry`] is that mirror, so the
+    /// hardware/history block reads the mirrored sampler when the router has one and the same
+    /// fallback Python takes for a service without one when it has not.
+    fn metrics_report(&self, include_slots: bool) -> Value {
+        let sampler = self.telemetry.lock().unwrap().clone();
+        self.core
+            .lock()
+            .unwrap()
+            .metrics(crate::service_finish::now(), include_slots, sampler.as_deref())
+    }
+
+    /// The model's Prometheus snapshot (Python's `svc.prom_snapshot()`).
+    fn prom_report(&self) -> Value {
+        self.core.lock().unwrap().prom_snapshot()
+    }
+
+    /// The model's recent finished requests (Python's `svc.history`), newest last: the router's
+    /// `requests_of` reverses and truncates them, as Python's `hist[::-1][:REQUESTS_SHOWN]` does.
+    fn history(&self) -> Vec<Value> {
+        self.core.lock().unwrap().history.iter().map(|row| row.to_json()).collect()
+    }
+
+    /// The speeds the hardware history records for this model (Python's `svc.telemetry_extra()`).
+    fn telemetry_extra(&self) -> Value {
+        self.core.lock().unwrap().telemetry_extra(crate::service_finish::now())
+    }
+
+    /// The request slots as the engine's status reports them (Python's `Service.slot_stats()`): the
+    /// peak sampler sums them over a pool's replicas.
+    fn slot_stats(&self) -> SlotStats {
+        self.core.lock().unwrap().slot_stats()
+    }
+
+    /// The engine's KV cells (Python's `Service.kv_cells()`): the core reads them off its own slot
+    /// table and the engine's INFO, so the seam passes neither.
+    fn kv_cells(&self) -> KvCell {
+        self.core.lock().unwrap().kv_cells(None, None)
+    }
+
+    /// The model's `/status` body — the logic Python inlines in the handler (`handler.py:527`),
+    /// ported here as `ServiceCore::status_body`. The core builds it at the wall clock, as every
+    /// report override above does.
+    fn status_body(&self) -> Value {
+        self.core.lock().unwrap().status_body(crate::service_finish::now())
+    }
+
+    /// The model's `/v1/status` body (Python's `svc.v1_status()`): the core builds it at the wall
+    /// clock, reading the machine block off the mirrored sampler when the router has one
+    /// ([`RouterUnit::set_telemetry`]) and off the fallback when it has not.
+    fn v1_status(&self) -> Value {
+        let sampler = self.telemetry.lock().unwrap().clone();
+        self.core
+            .lock()
+            .unwrap()
+            .v1_status(crate::service_finish::now(), sampler.as_deref())
+    }
+
+    fn apply_template(&self, req: &Value) -> Result<String, String> {
+        // Python's `RawRoutes._apply_template` renders through the service's dialect and template.
+        let mut core = self.core.lock().unwrap();
+        core.apply_template(req)
+    }
+
+    fn count_tokens(&self, req: &Value) -> Result<usize, String> {
+        // Python's `RawRoutes._count_tokens` counts through the service's dialect and template.
+        let mut core = self.core.lock().unwrap();
+        core.count_tokens(req)
+    }
+
+    fn run_raw(
+        &self,
+        args: RawRunArgs,
+        emit: &mut dyn FnMut(RawItem) -> ServiceFlow,
+    ) -> Result<(), SoloFailure> {
+        // Python's `RawRoutes._completions` / `_kobold_generate` answer budget: an unset cap (`<= 0`)
+        // fills the rest of the context, read off the engine the way the handler reads
+        // `svc.engine.max_context` / `known_ctx`, and the cap is clipped to the room the context leaves
+        // when it is unset or the server clamps (`svc.fit_max_tokens`).
+        let mut core = self.core.lock().unwrap();
+        let mut max_new = args.max_tokens;
+        let unset = max_new <= 0;
+        let mut ctx = core.engine.max_context();
+        if ctx == 0 {
+            ctx = core.engine.known_ctx();
+        }
+        if unset {
+            max_new = if ctx > 0 {
+                (ctx as i64 - crate::errors::CTX_SLACK).max(0)
+            } else {
+                4096
+            };
+        }
+        let clip = unset || core.fit_max_tokens;
+        // Python's `PromptText(tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+        // clip=...)`: the raw prompt as the text, the suffix as the tail the engine reads after it.
+        let text = if args.suffix.is_empty() {
+            args.prompt.clone()
+        } else {
+            format!("{}{}", args.prompt, args.suffix)
+        };
+        let mut prompt_text = PromptText::new(
+            Box::new(core.tok.clone()),
+            text,
+            Vec::new(),
+            args.suffix.clone(),
+            clip,
+            Vec::new(),
+        );
+        prompt_text.max_new = Some(max_new);
+        let req = crate::service_raw::RawRequest {
+            ids: ReqPrompt::Text(&mut prompt_text),
+            max_new,
+            sampling: Some(&args.sampling),
+            cancel: &args.cancel,
+            session: args.session.as_deref(),
+            // The live-request handle (Python's `live=self.live`) the handler registered; a raw run
+            // without one still runs, it just updates no live entry.
+            live: args.live,
+            pin_session: args.pin_session,
+        };
+        core.run_raw(req, emit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen::Qwen;
+    use crate::service_core::EngineFacts;
+    use crate::service_finish::{HistoryRow, LiveEntry, RequestStatus};
+    use crate::text::ByteTokenizer;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    /// A scripted engine: the facts the unit reads back, nothing more.
+    struct TestEngine {
+        max_context: u64,
+        batch: u64,
+        alive: Option<bool>,
+        model_path: Option<String>,
+    }
+    impl EngineFacts for TestEngine {
+        fn max_context(&self) -> u64 {
+            self.max_context
+        }
+        fn batch(&self) -> u64 {
+            self.batch
+        }
+        fn alive(&self) -> Option<bool> {
+            self.alive
+        }
+        fn model_path(&self) -> Option<String> {
+            self.model_path.clone()
+        }
+    }
+
+    fn engine(batch: u64, alive: Option<bool>, model_path: Option<&str>) -> Arc<dyn EngineFacts> {
+        Arc::new(TestEngine {
+            max_context: 4096,
+            batch,
+            alive,
+            model_path: model_path.map(|p| p.to_string()),
+        })
+    }
+
+    fn core_for(eng: Arc<dyn EngineFacts>) -> ServiceCore<ByteTokenizer> {
+        ServiceCore::new(eng, ByteTokenizer, Box::new(Qwen::new()), "m", None)
+    }
+
+    fn unit_for(eng: Arc<dyn EngineFacts>, vision_card: Option<i64>) -> ServiceUnit<ByteTokenizer> {
+        ServiceUnit::new(core_for(eng), vision_card)
+    }
+
+    fn live(busy: bool, first_token: Option<f64>) -> LiveEntry {
+        LiveEntry {
+            status: Arc::new(Mutex::new(RequestStatus {
+                busy,
+                first_token,
+                ..Default::default()
+            })),
+            rate: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    #[test]
+    fn the_unit_states_the_models_facts() {
+        let mut core = core_for(engine(0, Some(true), None));
+        core.gpu_index = 3;
+        let unit = ServiceUnit::new(core, Some(2));
+        assert_eq!(unit.model(), "m");
+        assert_eq!(unit.gpu_indices(), None, "no multi-card pinning yet: none reads as the single card");
+        assert_eq!(unit.gpu_index(), Some(3));
+        assert_eq!(unit.vision_card(), Some(2));
+        assert_eq!(unit.served_names(), vec!["m".to_string()], "no model file: only the model name");
+    }
+
+    #[test]
+    fn served_names_adds_the_engine_model_files_name() {
+        let unit = unit_for(engine(0, Some(true), Some("/models/qwen.gguf")), None);
+        assert_eq!(
+            unit.served_names(),
+            vec!["m".to_string(), "qwen.gguf".to_string()]
+        );
+        assert_eq!(unit.engine_model_path(), Some("/models/qwen.gguf".to_string()));
+    }
+
+    #[test]
+    fn reading_counts_the_live_requests_with_no_token_yet() {
+        let mut core = core_for(engine(0, Some(true), None));
+        core.live_reqs.push(live(true, None)); // reading: busy, no token
+        core.live_reqs.push(live(true, None)); // reading
+        core.live_reqs.push(live(true, Some(1.0))); // decoding: has a token, not reading
+        core.live_reqs.push(live(false, None)); // idle: not busy, not reading
+        let unit = ServiceUnit::new(core, None);
+        assert_eq!(unit.reading(), 2);
+    }
+
+    #[test]
+    fn the_engine_facts_come_through_the_seam() {
+        let unit = unit_for(engine(8, Some(true), None), None);
+        assert_eq!(unit.batch(), 8);
+        assert_eq!(unit.expected_slots(), Some(8));
+        assert!(unit.alive());
+        assert!(unit.loaded());
+    }
+
+    #[test]
+    fn an_engine_that_states_no_slots_says_nothing() {
+        let unit = unit_for(engine(0, Some(true), None), None);
+        assert_eq!(unit.batch(), 0);
+        assert_eq!(unit.expected_slots(), None);
+    }
+
+    #[test]
+    fn a_dead_engine_reads_as_not_alive() {
+        let unit = unit_for(engine(4, Some(false), None), None);
+        assert!(!unit.alive());
+        assert!(!unit.loaded());
+    }
+
+    #[test]
+    fn the_lifecycle_flags_round_trip_through_the_seam() {
+        let mut core = core_for(engine(0, Some(true), None));
+        core.before_load = Some("nvidia-smi".to_string());
+        core.totals_since = 100.0;
+        core.last_request_at = Some(42.0);
+        let unit = ServiceUnit::new(core, None);
+
+        assert!(!unit.loading());
+        unit.set_loading(true);
+        assert!(unit.loading());
+
+        unit.set_load_kind("wake");
+        assert_eq!(unit.core.lock().unwrap().load_kind.as_str(), "wake");
+        unit.set_load_kind("weights");
+        assert_eq!(unit.core.lock().unwrap().load_kind.as_str(), "weights");
+
+        assert!(!unit.external_sleep());
+        unit.set_external_sleep(true);
+        assert!(unit.external_sleep());
+
+        assert!(unit.before_load(), "a pre-load hook forces the serial path");
+        assert_eq!(unit.last_request_at(), Some(42.0));
+        assert_eq!(unit.started_at(), 100.0);
+    }
+
+    #[test]
+    fn load_of_a_healthy_engine_is_a_no_op_that_touches_the_idle_clock() {
+        let unit = unit_for(engine(0, Some(true), None), None);
+        assert!(unit.last_request_at().is_none(), "a fresh service has not answered");
+        unit.load().expect("a loaded engine needs no load");
+        assert!(unit.last_request_at().is_some(), "load refreshes the idle clock");
+    }
+
+    #[test]
+    fn stop_ends_the_service() {
+        let unit = unit_for(engine(0, Some(true), None), None);
+        unit.stop();
+        assert!(unit.core.lock().unwrap().stopping.load(Ordering::SeqCst));
+    }
+
+    /// The unit's `run_state_report` states the core's run state at the wall clock: an idle loaded
+    /// engine states `idle` with no figures, a live request states its own state, and a dead engine
+    /// states `unloaded`.
+    #[test]
+    fn the_unit_reports_the_cores_run_state() {
+        // a loaded, awake engine with no requests: idle, with no figures to report
+        let unit = unit_for(engine(0, Some(true), None), None);
+        let report = unit.run_state_report();
+        assert_eq!(report["state"], "idle");
+        assert!(report["prompt_tokens"].is_null());
+        assert!(report["tok_s"].is_null());
+
+        // a live request reading its prompt: the unit states the core's reading
+        let mut core = core_for(engine(0, Some(true), None));
+        core.live_reqs.push(live(true, None));
+        let unit = ServiceUnit::new(core, None);
+        assert_eq!(unit.run_state_report()["state"], "reading");
+
+        // a dead engine with nothing running: unloaded
+        let unit = unit_for(engine(0, Some(false), None), None);
+        assert_eq!(unit.run_state_report()["state"], "unloaded");
+    }
+
+    /// The unit reports the core's status port: the slot rows, the slot stats and the KV cells, all
+    /// delegated to the core at the wall clock.
+    #[test]
+    fn the_unit_reports_the_cores_slot_table_and_stats() {
+        let unit = unit_for(engine(2, Some(true), None), None);
+        // slot_table_rows: the core builds one row per slot the engine's batch states
+        let rows = unit.slot_table_rows();
+        assert_eq!(rows.len(), 2, "batch 2 states two slots");
+        assert!(rows.iter().all(|row| row.is_object()), "each row is a report");
+        // slot_stats: the core's slot arithmetic — two slots, none running
+        let stats = unit.slot_stats();
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.active, 0);
+        // kv_cells: the core reads them off its own slot table and the engine's INFO
+        let cells = unit.kv_cells();
+        assert_eq!(cells.used_tokens, 0, "an idle engine holds no cells");
+    }
+
+    /// The unit's `/metrics` report and Prometheus snapshot carry the core's real figures; the
+    /// hardware block reads the fallback, as the seam carries no sampler.
+    #[test]
+    fn the_unit_reports_the_cores_metrics_and_prom() {
+        let unit = unit_for(engine(1, Some(true), None), None);
+        let report = unit.metrics_report(false);
+        for key in [
+            "engine", "live", "requests", "best", "experts_map", "gaps", "started", "totals",
+            "conversation", "hardware", "hardware_static", "history",
+        ] {
+            assert!(report.get(key).is_some(), "missing {key}");
+        }
+        assert!(report.get("slots").is_none(), "without slots");
+        // the Prometheus snapshot: the counters as they stand
+        let snap = unit.prom_report();
+        assert!(snap["kv_refused"].is_object());
+        assert!(snap["finished"].is_object());
+        assert_eq!(snap["drafts_offered"], 0);
+    }
+
+    /// The unit's history reports the core's finished requests (newest last), and its speeds ride
+    /// the core's rate windows.
+    #[test]
+    fn the_unit_reports_the_cores_history_and_speeds() {
+        let mut core = core_for(engine(1, Some(true), None));
+        core.history.push_back(HistoryRow {
+            id: "r_0001".to_string(),
+            output_tokens: 5,
+            ..Default::default()
+        });
+        let unit = ServiceUnit::new(core, None);
+        // history: newest last, one row per finished request, without a pool GPU
+        let history = unit.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["id"], "r_0001");
+        assert_eq!(history[0]["output_tokens"], 5);
+        assert!(history[0].get("gpu").is_none(), "a service that shares no pool's GPU");
+        // telemetry_extra: the speeds block the hardware history records
+        let extra = unit.telemetry_extra();
+        assert!(extra.get("tok_s").is_some());
+        assert!(extra.get("prefill_tok_s_mean").is_some());
+        assert!(extra.get("slot_tok_s").is_some());
+    }
+
+    /// The unit's `/status` and `/v1/status` bodies carry the core's real figures, delegated at the
+    /// wall clock; the machine block reads the fallback, as the seam carries no sampler.
+    #[test]
+    fn the_unit_reports_the_cores_status_and_v1_status() {
+        // a loaded, awake engine with no requests: idle
+        let unit = unit_for(engine(1, Some(true), None), None);
+        // status_body: the /status report — an idle engine is not busy and states no phase
+        let body = unit.status_body();
+        assert_eq!(body["busy"], false);
+        assert!(body["phase"].is_null());
+        assert_eq!(body["generated"], 0);
+        // v1_status: the /v1/status report — the model's identity and a loaded engine
+        let v1 = unit.v1_status();
+        assert_eq!(v1["service"], "basalt");
+        assert_eq!(v1["model"], "m");
+        assert_eq!(v1["loaded"], true, "an awake engine is loaded");
+        assert!(v1.get("concurrency").is_some());
+    }
+}

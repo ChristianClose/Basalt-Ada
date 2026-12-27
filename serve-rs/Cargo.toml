@@ -1,0 +1,39 @@
+[package]
+name = "basalt-server"
+version = "0.1.0"
+edition = "2021"
+description = "Basalt OpenAI/Anthropic-compatible server (Rust rewrite of serve/)"
+license = "MIT"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fancy-regex = "0.14"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal"] }
+axum = { version = "0.8" }
+tokio-stream = { version = "0.1", features = ["sync"] }
+uuid = { version = "1", features = ["v4"] }
+base64 = "0.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+pdf-extract = "0.12"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "rustls-native-certs", "blocking"] }
+sha2 = "0.10"
+time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+minijinja = { version = "3.1.0", features = ["loop_controls", "serde", "preserve_order"] }
+toml = "1.2.3"
+hmac = "0.12"
+getrandom = "0.2"
+blake2 = "0.10"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"

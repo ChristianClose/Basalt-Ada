@@ -1,0 +1,2845 @@
+//! Basalt inference server — the Rust rewrite of the Python `serve/` package.
+//!
+//! Start-up: read `basalt_config.json`, build each model's engine command line, spawn `basalt --serve`, and
+//! wait for READY. The HTTP surface (`/health`, `/v1/models`, and for the chat milestone `/v1/chat/completions`)
+//! is served by axum. The engine boundary is the line protocol documented in `serve/engine/process.py`.
+#![recursion_limit = "1024"] // the openapi document is one large `json!` literal
+
+mod anthropic;
+mod config;
+mod config_edit;
+mod config_json;
+mod config_text;
+mod chat_template;
+mod console;
+mod deepseek41;
+mod deepseek41_encoding;
+mod difflib;
+mod dialect;
+mod docs_api;
+mod doctor;
+mod documents;
+mod flag_table;
+mod engine;
+mod engine_batch;
+mod engine_console;
+mod engine_control;
+mod engine_lines;
+mod engine_run;
+mod engine_slots;
+mod engine_solo;
+mod engine_stats;
+mod ernie55;
+mod errors;
+mod flags;
+mod frontend;
+mod gemma4;
+mod glm5next;
+mod grammar;
+mod handler_body;
+mod handler_pages;
+mod handler_raw;
+mod handler_routes;
+mod hy4flash;
+mod image_source;
+mod inkling2;
+mod lazy;
+mod lifeline;
+mod live;
+mod logbuf;
+mod logit_bias;
+mod loglevel;
+mod logprobs;
+mod markup;
+mod media_file;
+mod mistral5;
+mod model_file;
+mod monitor;
+mod museglimmer;
+mod nvml;
+mod openai;
+mod openapi;
+mod output_parser;
+mod parallel;
+mod parking;
+mod pool_load;
+mod progress;
+mod prometheus;
+mod prompt;
+mod qwen;
+mod qwen4;
+mod responses;
+mod router;
+mod security;
+mod service_core;
+mod service_finish;
+mod service_load;
+mod service_prompt;
+mod service_raw;
+mod service_run;
+mod service_sleep;
+mod service_status;
+mod service_think;
+mod service_turn;
+mod service_unit;
+mod start_checks;
+mod startup;
+mod structured;
+mod suspend;
+mod telemetry;
+mod text;
+mod tokenizer;
+mod tool_calls;
+mod totals;
+mod ui_state;
+mod vision;
+mod vision_debug;
+mod vram;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use clap::Parser;
+use serde_json::{json, Value};
+
+/// Bind address used when neither the config nor `--host`/`--port` says otherwise.
+const DEFAULT_HOST: &str = "127.0.0.1";
+/// TCP port used when neither the config nor `--host`/`--port` says otherwise.
+const DEFAULT_PORT: u16 = 8080;
+/// The engine binary's location relative to the config file when `--engine-bin` is not given.
+const ENGINE_BIN_RELPATH: &str = "bin/basalt";
+/// The value reported for the serving service in `/health`.
+const SERVICE_NAME: &str = "basalt-rs";
+
+#[derive(Parser)]
+#[command(name = "basalt-server", about = "Basalt OpenAI-compatible inference server")]
+struct Cli {
+    /// The basalt engine binary (`basalt --serve`). Defaults to `bin/basalt` beside the config file.
+    #[arg(long)]
+    engine_bin: Option<String>,
+
+    /// A `basalt_config.json` (JSONC) describing the model(s) to serve.
+    #[arg(long)]
+    config: Option<String>,
+
+    /// Address to listen on; overrides the config's `server.host`.
+    #[arg(long)]
+    host: Option<String>,
+
+    /// Port to listen on; overrides the config's `server.port`.
+    #[arg(long)]
+    port: Option<u16>,
+
+    /// Print each model's engine command line and exit, without starting anything.
+    #[arg(long)]
+    print_engine_args: bool,
+
+    /// Hold tool calls and JSON response formats to a grammar in the engine (on by default). A
+    /// request that sets `strict: true` on its schema or a tool gets one either way.
+    #[arg(long)]
+    no_grammar: bool,
+
+    /// `on`: a request on any generation API may hold its own `grammar` (GBNF text) or
+    /// `grammar_schema` (a JSON schema). `off` (the default): such a request gets a 400. The
+    /// grammar of tools and response formats is `--grammar`'s either way.
+    #[arg(long, value_name = "on|off", default_value = "off")]
+    gbnf_grammar: String,
+
+    /// An API key: once set, every route but the page, its assets and the health checks requires it
+    /// (`Authorization: Bearer <key>` or `x-api-key`).
+    #[arg(long, value_name = "KEY")]
+    api_key: Option<String>,
+
+    /// Read the API key from the first line of this file — the alternative to `--api-key`.
+    #[arg(long, value_name = "FILE")]
+    api_key_file: Option<String>,
+
+    /// An origin (`https://chat.example.com`) or `*` a page of another site may use the model from.
+    /// Repeatable.
+    #[arg(long = "cors-origin", value_name = "ORIGIN")]
+    cors_origin: Vec<String>,
+
+    /// A host name a page of another site may use the model from. Repeatable.
+    #[arg(long = "allowed-host", value_name = "HOST")]
+    allowed_host: Vec<String>,
+}
+
+/// The server's grammar options — the counterpart of the `grammar`, `gbnf_grammar` and
+/// `grammar_engine` flags `serve/service_core.py` holds.
+#[derive(Clone, Copy)]
+struct GrammarOptions {
+    /// The `grammar` option (on by default; `--no-grammar` turns it off): every tool or JSON request
+    /// gets a grammar. A request that sets `strict: true` gets one either way.
+    enabled: bool,
+    /// `--gbnf-grammar on` (ANDed with the engine's grammar support, as `service_core.py` does): a
+    /// request may hold its own GBNF text or schema.
+    gbnf: bool,
+    /// The engine understands the request's grammar key. The server always starts its engine with
+    /// `--grammar on` (`config::engine_args`), so this is true until the engine-flag probe
+    /// `serve/server.py` runs lands with the start-up work.
+    engine: bool,
+}
+
+impl Default for GrammarOptions {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            gbnf: false,
+            engine: true,
+        }
+    }
+}
+
+/// What `/health` reports about one loaded model. The `/v1/models` rows are the router's.
+#[derive(Clone)]
+struct ModelInfo {
+    name: String,
+    max_context: u64,
+}
+
+/// State shared by the HTTP handlers. The engines are held here so their stdin pipes stay open for the
+/// server's lifetime; the chat milestone drives requests through them.
+struct AppState {
+    models: Vec<ModelInfo>,
+    engines: Vec<engine::Engine>,
+    /// Each model's tokenizer, index-aligned with `models`/`engines`, so the chat handler can decode the
+    /// engine's tokens.
+    tokenizers: Vec<Arc<tokenizer::Tokenizer>>,
+    /// The server's grammar options.
+    grammar: GrammarOptions,
+    /// The API key the authorised routes require, once set (empty: every request passes). The
+    /// counterpart of `shared.api_key`.
+    api_key: String,
+    /// The `--cors-origin` origins a page of another site may use the model from. The counterpart of
+    /// `shared.cors_origins`.
+    cors_origins: Vec<String>,
+    /// Every non-IP name this server answers to (the bind address and `--allowed-host`), for the
+    /// Origin/Host checks the page routes make. The counterpart of `shared.host_names`.
+    #[allow(dead_code)] // staged: the foreign/own-page dispatch reads this
+    host_names: Vec<String>,
+    /// The router that owns each model's service — the counterpart of server.py's `router`. The
+    /// model routes and the coupled status/props/control routes drive it.
+    router: Arc<router::Router>,
+    /// The server's log ring — the counterpart of `shared.logs`. GET /api/logs and its stream
+    /// answer its window; the server's and the engines' output feeds it.
+    logs: Arc<logbuf::LogBuffer>,
+    /// The shared UI-state publisher — the counterpart of server.py's `ui_state`. GET
+    /// /api/state/stream answers its versioned frames; built on first use from `router`.
+    ui_state: std::sync::OnceLock<Arc<ui_state::UIState>>,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+    let cli = Cli::parse();
+
+    let config_path = cli.config.clone().unwrap_or_else(|| {
+        eprintln!("[server] error: --config FILE is required");
+        std::process::exit(2);
+    });
+    let config_path = Path::new(&config_path);
+
+    let cfg = match config::load(config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
+
+    let config_dir = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let engine_bin = resolve_engine_bin(&cli.engine_bin, &config_dir);
+
+    // Build every model's engine command line and resolve its vision encoder up front, so a bad
+    // config — a malformed engine flag, a missing vision projector or sidecar binary — fails before
+    // anything is spawned (Python's check_model and model_config run at config load).
+    let mut planned: Vec<(config::ConfiguredModel, Vec<String>, config::VisionPlan)> =
+        Vec::with_capacity(cfg.models.len());
+    for model in &cfg.models {
+        let args = match config::engine_args(model, &cfg.engine) {
+            Ok(args) => args,
+            Err(e) => {
+                eprintln!("[server] error: {}: {e}", model.model_name);
+                std::process::exit(2);
+            }
+        };
+        let vision = match config::vision_plan(model, &engine_bin) {
+            Ok(plan) => plan,
+            Err(e) => {
+                eprintln!("[server] error: {}: {e}", model.model_name);
+                std::process::exit(2);
+            }
+        };
+        planned.push((model.clone(), args, vision));
+    }
+
+    if cli.print_engine_args {
+        print_engine_commands(&engine_bin, &planned);
+        return;
+    }
+
+    let host = cli
+        .host
+        .or_else(|| cfg.server.host.clone())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let port = cli.port.or(cfg.server.port).unwrap_or(DEFAULT_PORT);
+
+    // The server's log ring (Python's `shared.logs`): each engine's stderr feeds it as `eng` as the
+    // engines start, and the /api/logs route answers its window. One ring, shared with every pump.
+    let logs = Arc::new(logbuf::LogBuffer::new());
+    logbuf::install_srv_tee(logs.clone()); // the server's own output joins the ring as "srv" (Python's TeeStream)
+
+    // Start each model's engine and load its tokenizer, collecting what the API reports about it.
+    let mut models = Vec::with_capacity(planned.len());
+    let mut engines = Vec::with_capacity(planned.len());
+    let mut tokenizers = Vec::with_capacity(planned.len());
+    let mut services: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(planned.len());
+    for (model, args, vision_plan) in planned {
+        tracing::info!("starting engine for {} …", model.model_name);
+        match engine::start(&engine_bin, &args, Some(&config_dir), logs.clone()).await {
+            Ok(eng) => {
+                tracing::info!(
+                    "{} ready: context {} (can_stop {})",
+                    model.model_name,
+                    eng.max_context,
+                    eng.can_stop
+                );
+                // The chat handler decodes the engine's tokens with the tokenizer stored in the model pack.
+                let tokenizer = load_tokenizer(&model);
+                // The service the router drives for this model: the engine and the tokenizer as its
+                // seams, the model's dialect from its pack, and no sampling defaults yet (they land
+                // with the config's sampling port).
+                let dialect = load_dialect(&model);
+                // The model's encoder (server.py's Vision construction): the engine's own for
+                // --vision dynamic, a started basalt-vision sidecar for cpu or a GPU number, none
+                // when vision is off. `media-cache` is the entry's switch for reusing verified bytes.
+                let media_cache = crate::qwen4::is_truthy(
+                    &model
+                        .engine_entries
+                        .get("media-cache")
+                        .cloned()
+                        .unwrap_or(Value::Bool(false)),
+                );
+                let vision = match build_vision(vision_plan, &eng, media_cache) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("[server] error: {}: {e}", model.model_name);
+                        std::process::exit(2);
+                    }
+                };
+                let core = service_core::ServiceCore::new(
+                    Arc::new(eng.clone()),
+                    tokenizer.clone(),
+                    dialect,
+                    &model.model_name,
+                    None,
+                );
+                let core = match vision {
+                    Some(v) => core.with_vision(Arc::new(std::sync::Mutex::new(v))),
+                    None => core,
+                };
+                // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
+                let vision_card = config::vision_card_of(&model).map(|card| card as i64);
+                services.push(Arc::new(service_unit::ServiceUnit::new(core, vision_card)));
+                models.push(ModelInfo {
+                    name: model.model_name.clone(),
+                    max_context: eng.max_context,
+                });
+                engines.push(eng);
+                tokenizers.push(Arc::new(tokenizer));
+            }
+            Err(e) => {
+                eprintln!("[server] error: {}: {e}", model.model_name);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    let gbnf = match cli.gbnf_grammar.as_str() {
+        "on" => true,
+        "off" => false,
+        other => {
+            eprintln!("[server] error: --gbnf-grammar: on or off (got {other:?})");
+            std::process::exit(2);
+        }
+    };
+    // The engine-flag probe that decides `grammar_engine` lands with the start-up work; the server
+    // always starts its engine with `--grammar on`, so the engine understands the grammar key.
+    let grammar_engine = true;
+
+    // The API key, the CORS origins and the allowed hosts — server.py's bootstrap. An empty
+    // `--api-key` would silently disable authentication, so it is refused before anything else.
+    if let Some(key) = &cli.api_key {
+        if key.trim().is_empty() {
+            eprintln!("[server] error: --api-key is empty (give a key, or leave it out)");
+            std::process::exit(2);
+        }
+    }
+    let key_text = match (&cli.api_key_file, &cli.api_key) {
+        (Some(_), Some(_)) => {
+            eprintln!("[server] error: give --api-key or --api-key-file, not both");
+            std::process::exit(2);
+        }
+        (Some(file), None) => match security::api_key_from_file(file) {
+            Ok(line) => line,
+            Err(e) => {
+                eprintln!("[server] error: {e}");
+                std::process::exit(2);
+            }
+        },
+        (None, Some(key)) => key.clone(),
+        (None, None) => String::new(),
+    };
+    let api_key = match security::api_key_of(Some(&Value::String(key_text))) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("[server] error: {e}: give a key, or leave --api-key out");
+            std::process::exit(2);
+        }
+    };
+    // `--cors-origin` and `--allowed-host`, parsed the way server.py parses them. A parse error is
+    // printed once (server.py strips the prefix its `fail` would add back).
+    let cors_origins = {
+        let origins = Value::Array(cli.cors_origin.iter().map(|o| Value::String(o.clone())).collect());
+        match security::origins_of(Some(&origins), "--cors-origin", true) {
+            Ok(o) => o,
+            Err(e) => {
+                eprintln!("[server] error: {}", e.strip_prefix("[server] error: ").unwrap_or(&e));
+                std::process::exit(2);
+            }
+        }
+    };
+    let allowed_hosts = {
+        let hosts = Value::Array(cli.allowed_host.iter().map(|h| Value::String(h.clone())).collect());
+        match security::allowed_hosts_of(Some(&hosts)) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("[server] error: {}", e.strip_prefix("[server] error: ").unwrap_or(&e));
+                std::process::exit(2);
+            }
+        }
+    };
+    // Every name this server answers to (handler.py's `serve`); the trusted origins stay empty — no
+    // flag sets them, so Python's `shared.trusted_origins` is always [] too.
+    let host_names: Vec<String> = security::host_names_for(&host, &allowed_hosts, &[]).into_iter().collect();
+
+    // The router that owns every model's service; the status/props/control routes drive it.
+    let router = match router::Router::new(services, router::RouterConfig::default()) {
+        Ok(router) => router,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
+    // server.py's `router.start_telemetry()`: one hardware sampler over the cards of every model,
+    // mirrored onto the engines — the services' reports read it through `set_telemetry`.
+    router.start_telemetry();
+
+    let state = Arc::new(AppState {
+        logs: logs.clone(),
+        ui_state: std::sync::OnceLock::new(),
+        models,
+        engines,
+        tokenizers,
+        router,
+        grammar: GrammarOptions {
+            enabled: !cli.no_grammar,
+            gbnf: gbnf && grammar_engine,
+            engine: grammar_engine,
+        },
+        api_key,
+        cors_origins,
+        host_names,
+    });
+    let app = build_router(state);
+
+    let addr = format!("{host}:{port}");
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("[server] error: could not bind {addr}: {e}");
+            std::process::exit(2);
+        }
+    };
+    tracing::info!("ready: http://{addr}/v1");
+
+    axum::serve(listener, app).await.expect("server error");
+}
+
+/// The server's route table. A request no route — or no method on a route — claimed is answered by
+/// [`unrouted_fallback`], which mirrors handler.py's `do_GET`/`do_POST` tails (405/501/404). Each
+/// route carries it as its method fallback so a wrong method on a known path gets the same JSON
+/// refusal a client would see for an unknown path, rather than axum's bare 405.
+fn build_router(state: Arc<AppState>) -> Router {
+    let routed = Router::new()
+        .route("/health", get(health).fallback(unrouted_fallback))
+        .route("/v1/models", get(list_models).fallback(unrouted_fallback))
+        .route("/models", get(list_models).fallback(unrouted_fallback))
+        // OpenAI's model retrieve (handler.py's `_one_model`): the row the list has for this id,
+        // else OpenAI's 404. The name is re-derived from the raw path in the handler, as the
+        // asset routes re-derive theirs.
+        .route("/v1/models/{*name}", get(one_model).fallback(unrouted_fallback))
+        .route("/models/{*name}", get(one_model).fallback(unrouted_fallback))
+        // The API's own document and the two documentation pages handler.py's `do_GET` answers
+        // publicly, plus the version stub that lets a client believe it is talking to KoboldCpp.
+        .route("/openapi.json", get(openapi_json).fallback(unrouted_fallback))
+        .route("/docs", get(docs_html).fallback(unrouted_fallback))
+        .route("/redoc", get(redoc_html).fallback(unrouted_fallback))
+        .route("/api/extra/version", get(extra_version).fallback(unrouted_fallback))
+        // The console: its shell at "/" and "/api-monitor", and its static files under /fonts/ and
+        // /web/. handler.py answers all of these publicly.
+        .route("/", get(console_index).fallback(unrouted_fallback))
+        .route("/api-monitor", get(console_index).fallback(unrouted_fallback))
+        .route("/fonts/{*name}", get(font_asset).fallback(unrouted_fallback))
+        .route("/web/{*name}", get(web_asset).fallback(unrouted_fallback))
+        // The console chat's read-only docs tools: a BM25 search and a page/section read over the
+        // docs/ tree. handler.py's `_salty` answers them, authorised like the other /api/ routes —
+        // the gate does that check, as these paths are not public. The settings view that shares
+        // `_salty` (/api/salty/config) lands with the server's start-up state.
+        .route("/api/docs/search", get(docs_search).fallback(unrouted_fallback))
+        .route("/api/docs/read", get(docs_read).fallback(unrouted_fallback))
+        .route("/api/logs", get(api_logs).fallback(unrouted_fallback))
+        .route("/api/logs/stream", get(api_logs_stream).fallback(unrouted_fallback))
+        .route("/api/state/stream", get(api_state_stream).fallback(unrouted_fallback))
+        // The status surface handler.py's `do_GET` answers: the shown model's status and slot
+        // rows, the Prometheus/JSON metrics scrape, and the `/v1/status` fold. The gate checks
+        // their API key like the other non-public paths, as `_authorized` does in Python.
+        .route("/status", get(status_page).fallback(unrouted_fallback))
+        .route("/metrics", get(metrics_page).fallback(unrouted_fallback))
+        .route("/slots", get(slots_page).fallback(unrouted_fallback))
+        .route("/v1/status", get(v1_status_page).fallback(unrouted_fallback))
+        .route(
+            "/v1/chat/completions",
+            post(openai::chat_completions).fallback(unrouted_fallback),
+        )
+        .route("/v1/responses", post(responses::responses).fallback(unrouted_fallback))
+        .route("/v1/messages", post(anthropic::messages).fallback(unrouted_fallback))
+        .route("/v1/completions", post(handler_raw::completions).fallback(unrouted_fallback))
+        .route(
+            "/v1/messages/count_tokens",
+            post(handler_raw::count_tokens).fallback(unrouted_fallback),
+        )
+        .route("/tokenize", post(handler_raw::tokenize).fallback(unrouted_fallback))
+        .route("/detokenize", post(handler_raw::detokenize).fallback(unrouted_fallback))
+        .route("/api/extra/tokencount", post(handler_raw::tokencount).fallback(unrouted_fallback))
+        .route("/apply-template", post(handler_raw::apply_template).fallback(unrouted_fallback))
+        .route(
+            "/api/v1/generate",
+            post(handler_raw::kobold_generate).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/extra/generate/stream",
+            post(handler_raw::kobold_generate_stream).fallback(unrouted_fallback),
+        )
+        .fallback(unrouted_fallback)
+        .with_state(state.clone());
+    // The gate wraps the WHOLE routed app, not each route, so the target normalisation it does
+    // lands before axum matches a path — the way handler.py's `do_GET`/`do_POST` open with
+    // `request_path(self.path)` before dispatch. An empty shell hands every request to this one
+    // fallback service, so `build_router` still returns a `Router` that `axum::serve` and the
+    // tests both accept.
+    Router::<()>::new()
+        .fallback_service(routed)
+        .layer(middleware::from_fn_with_state(state, gate))
+}
+
+/// The answer to a request no route (or no method on a route) claimed, mirroring the tails of
+/// handler.py's `do_GET` and `do_POST`: a 405 naming the method for a non-POST on a POST-only
+/// route, a 501 for an unserved OpenAI family, and a 404 otherwise (an unknown `/v1/` path in
+/// OpenAI's own shape for a POST). The target is normalised first, as handler.py's `request_path`
+/// does. Used both as the router's fallback and as each route's method fallback.
+async fn unrouted_fallback(req: Request) -> Response {
+    let path = handler_routes::request_path(req.uri().path());
+    refusal_response(&handler_routes::unrouted(req.method().as_str(), path))
+}
+
+/// A [`handler_routes::Refusal`] as an axum response: the JSON body, `application/json`, and any
+/// extra headers (the 405's `Allow: POST`).
+fn refusal_response(refusal: &handler_routes::Refusal) -> Response {
+    let body = serde_json::to_vec(&refusal.body).expect("a refusal body serialises");
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    for (name, value) in &refusal.headers {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            headers.insert(name, value);
+        }
+    }
+    res
+}
+
+/// The gate every request passes through before a route sees it, mirroring what handler.py's
+/// `do_OPTIONS`, `do_GET` and `do_POST` do before they dispatch: answer a CORS preflight, refuse an
+/// unauthorised request, then attach the CORS headers onto the answer. The dispatch itself (which
+/// page or API route serves the path) stays axum's; this adds only the two things every request
+/// shares. It wraps the whole router, so a request the fallback refuses is gated too.
+async fn gate(State(state): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
+    let headers = req.headers().clone();
+    let method = req.method().clone();
+    let uri = req.uri().clone();
+
+    // A preflight carries no credentials, so it is never checked against the API key (handler.py's
+    // `do_OPTIONS`): it is answered with the CORS headers and nothing else.
+    if method == Method::OPTIONS {
+        return preflight(&state, &uri, &headers);
+    }
+
+    // The API key check. handler.py checks it once at the top of `do_POST` (every POST) and per
+    // route in `do_GET` (every route but the page and its health checks); over the routes this
+    // server serves the effect is the same — a POST always, a non-public GET.
+    if needs_auth(&method, handler_routes::request_path(uri.path())) {
+        let refusal = handler_routes::unauthorized(
+            &state.api_key,
+            headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok()),
+            headers.get("x-api-key").and_then(|value| value.to_str().ok()),
+        );
+        if let Some(refusal) = refusal {
+            return refusal_response(&refusal);
+        }
+    }
+
+    // handler.py's dispatch normalises the target before it matches any route — `do_GET` and
+    // `do_POST` open with `path = request_path(self.path)`, which drops the query, a trailing
+    // slash and the /v1/v1 alias — so every route sees the normalised path. This gate wraps the
+    // whole router, so the rewrite lands before axum matches: "/v1/models/" reads the list
+    // route, as it does in Python. The captured `uri` stays the raw target, as the CORS target
+    // is Python's `self.path`.
+    let normalized = handler_routes::request_path(uri.path());
+    if normalized != uri.path() {
+        let target = match uri.query() {
+            Some(query) => format!("{normalized}?{query}"),
+            None => normalized.to_string(),
+        };
+        if let Ok(rebuilt) = target.parse::<Uri>() {
+            *req.uri_mut() = rebuilt;
+        }
+    }
+
+    let mut res = next.run(req).await;
+    attach_cors(&state, &uri, &headers, &mut res);
+    res
+}
+
+/// The answer to a CORS preflight (handler.py's `do_OPTIONS`): 204 with the CORS headers, or a 404
+/// when the surface does not serve the path. One socket serves every path, so the 404 is only
+/// reachable once the API and web listeners are split.
+fn preflight(state: &Arc<AppState>, uri: &Uri, headers: &HeaderMap) -> Response {
+    if !handler_routes::serves(handler_routes::request_path(uri.path()), None) {
+        let body = serde_json::to_vec(&json!({ "error": { "message": "not found" } })).expect("a body serialises");
+        let mut res = Response::new(Body::from(body));
+        *res.status_mut() = StatusCode::NOT_FOUND;
+        res.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return res;
+    }
+    let mut res = Response::new(Body::empty());
+    *res.status_mut() = StatusCode::NO_CONTENT;
+    attach_cors(state, uri, headers, &mut res);
+    res.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    res
+}
+
+/// Attach the CORS headers handler.py's `_cors` produces onto an answer, for the origins this server
+/// serves. The split-page origin decision is false while one socket answers every path (handler.py's
+/// `_split_page` needs the API surface); the target's query is stripped inside `cors_headers`.
+fn attach_cors(state: &Arc<AppState>, uri: &Uri, headers: &HeaderMap, res: &mut Response) {
+    let target = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or_else(|| uri.path());
+    let Some(cors) = handler_routes::cors_headers(
+        target,
+        headers.get(header::ORIGIN).and_then(|value| value.to_str().ok()),
+        &state.cors_origins,
+        false,
+        headers
+            .get("access-control-request-headers")
+            .and_then(|value| value.to_str().ok()),
+    ) else {
+        return;
+    };
+    let out = res.headers_mut();
+    for (name, value) in cors {
+        if let (Ok(name), Ok(value)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(&value)) {
+            out.insert(name, value);
+        }
+    }
+}
+
+/// Whether a request must carry the API key: every POST (handler.py's `do_POST` authorises once at
+/// its top, before any route) and every non-public GET (its `do_GET` authorises each route but the
+/// page, its assets, the health checks, the API's own document and the version stub). The tail a GET
+/// falls off — the 404 and 405 — is not checked in handler.py; requiring the key for it too is the
+/// one deviation here, and it only shows when a key is set and a client probes an unknown path.
+fn needs_auth(method: &Method, path: &str) -> bool {
+    method == Method::POST || !public_path(path)
+}
+
+/// The paths `do_GET` answers without an API key: the page and its assets, the health checks, the
+/// API's own document, and the version stub (handler.py's public `do_GET` branches).
+fn public_path(path: &str) -> bool {
+    matches!(
+        path,
+        ""
+            | "/api-monitor"
+            | "/health"
+            | "/api/health"
+            | "/api/extra/version"
+            | "/openapi.json"
+            | "/docs"
+            | "/redoc"
+    ) || path.starts_with("/fonts/")
+        || path.starts_with("/web/")
+}
+
+/// Print each model's full engine command line (used by `--print-engine-args`).
+fn print_engine_commands(
+    engine_bin: &Path,
+    planned: &[(config::ConfiguredModel, Vec<String>, config::VisionPlan)],
+) {
+    for (model, args, _) in planned {
+        let mut line = engine_bin.to_string_lossy().into_owned();
+        line.push_str(" --serve");
+        for arg in args {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        println!("# {}", model.model_name);
+        println!("{line}");
+    }
+}
+
+/// The engine binary: `--engine-bin` when given, else `bin/basalt` beside the config file.
+fn resolve_engine_bin(cli_value: &Option<String>, config_dir: &Path) -> PathBuf {
+    match cli_value {
+        Some(path) => PathBuf::from(path),
+        None => config_dir.join(ENGINE_BIN_RELPATH),
+    }
+}
+
+/// The encoder a model's vision plan implies (server.py:416-422): `None` when vision is off, the
+/// engine's own encoder for `--vision dynamic` (attached to the engine that will drive it, which
+/// `Engine`'s `VisionEngine` impl encodes over its pipe), or a started `basalt-vision` sidecar for
+/// `cpu` or a GPU number. The sidecar's spec was resolved at config time; starting it here is the
+/// one step that can still fail, and a failure stops the server as any other start-up fault does.
+fn build_vision(
+    plan: config::VisionPlan,
+    engine: &engine::Engine,
+    media_cache: bool,
+) -> Result<Option<vision::Vision>, String> {
+    match plan {
+        config::VisionPlan::Off => Ok(None),
+        config::VisionPlan::Dynamic => {
+            let mut v = vision::Vision::engine(media_cache);
+            v.attach(Box::new(engine.clone()));
+            Ok(Some(v))
+        }
+        config::VisionPlan::Sidecar(spawn) => {
+            let mut v = vision::Vision::new(media_cache);
+            v.install_sidecar(spawn)?;
+            Ok(Some(v))
+        }
+    }
+}
+
+/// Read the tokenizer out of a model's pack (its vocab and token types). Exits on failure: a model whose
+/// tokens cannot be decoded cannot be served.
+fn load_tokenizer(model: &config::ConfiguredModel) -> tokenizer::Tokenizer {
+    let model_file = match model_file::ModelFile::open(&model.pack) {
+        Ok(model_file) => model_file,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    };
+    match tokenizer::Tokenizer::from_pack(&model_file) {
+        Ok(tokenizer) => tokenizer,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    }
+}
+
+/// The model's dialect, selected from its pack the way server.py does (server.py:464-467): the
+/// architecture and chat protocol from its `meta`, its chat template (the bundled one when the pack
+/// carries none), and the three to `dialect_for`.
+fn load_dialect(model: &config::ConfiguredModel) -> Box<dyn dialect::Dialect + Send + Sync> {
+    let model_file = match model_file::ModelFile::open(&model.pack) {
+        Ok(model_file) => model_file,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    };
+    match dialect::dialect_for_pack(&model_file) {
+        Ok(dialect) => dialect,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    }
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let body = match state.models.first() {
+        Some(model) => json!({
+            "status": "ok",
+            "service": SERVICE_NAME,
+            "loaded": true,
+            "loading": false,
+            "model": model.name,
+            "max_context": model.max_context,
+        }),
+        None => json!({
+            "status": "ok",
+            "service": SERVICE_NAME,
+            "loaded": false,
+            "loading": false,
+            "model": null,
+            "max_context": 0,
+        }),
+    };
+    Json(body)
+}
+
+/// handler.py's `/v1/models` and `/models`: every configured model's row. "data" is the OpenAI
+/// list shape; "models" is what newer Codex builds decode. The rows are the router's: each
+/// service's `model_entry` with its load status.
+async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let models = state.router.models();
+    Json(json!({ "object": "list", "data": models, "models": models }))
+}
+
+/// handler.py's `_logs`: GET /api/logs?after=<id>&limit=<n> — the newest ring lines after that
+/// id, and the newest id. The window query is [`handler_pages::log_window`]'s; the ring is read
+/// with `since`, its cursor `after or 0`. The API key gates this route at the request gate.
+async fn api_logs(State(state): State<Arc<AppState>>, req: Request) -> Json<Value> {
+    let (after, limit) = handler_pages::log_window(req.uri().query());
+    let (lines, last) = state.logs.since(after.unwrap_or(0), limit as usize);
+    Json(json!({
+        "lines": serde_json::to_value(&lines).expect("log lines serialize"),
+        "last": last,
+    }))
+}
+
+/// How often the log stream polls the ring, in milliseconds. Python's `log_stop.wait(.2)`.
+const LOG_STREAM_TICK_MS: u64 = 200;
+/// How long a quiet log stream stays quiet before an SSE comment, in seconds. Python's `>= 10`.
+const LOG_STREAM_HEARTBEAT_S: u64 = 10;
+
+/// The `/api/logs/stream` producer: Python's `stream_logs` loop. The ring's current window goes out as
+/// an `event: logs` frame, then the ring is polled every [`LOG_STREAM_TICK_MS`] milliseconds, sending
+/// again whenever it holds new lines (or the instance restarted). Every [`LOG_STREAM_HEARTBEAT_S`]
+/// seconds of quiet sends an SSE comment so the connection stays alive. The loop ends when the client
+/// is gone — `send` fails once the receiver is dropped — and the `permit` (one of the ring's stream
+/// slots) is held until then. Python's `log_stop` event has no counterpart here: the server has no
+/// shutdown signal, so the disconnect is the stop.
+async fn run_log_stream(
+    logs: Arc<logbuf::LogBuffer>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    after: Option<i64>,
+    limit: i64,
+    instance: Option<String>,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+) {
+    let _permit = permit; // one stream slot, held for the life of the stream
+    let mut after = after;
+    let mut instance = instance;
+    let mut initial = true;
+    let mut heartbeat = std::time::Instant::now();
+    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(LOG_STREAM_TICK_MS));
+    loop {
+        ticker.tick().await;
+        let snapshot = logs.snapshot(after, limit as usize, instance.as_deref());
+        if initial || !snapshot.lines.is_empty() || snapshot.reset {
+            // Python writes `event: logs\ndata: <json>\n\n`; axum's SSE formatting is equivalent to a
+            // browser's EventSource, and the JSON is serde's compact form of the same snapshot dict.
+            let event = axum::response::sse::Event::default()
+                .event("logs")
+                .data(serde_json::to_string(&snapshot).unwrap_or_default());
+            if tx.send(Ok(event)).is_err() {
+                break; // the client is gone
+            }
+            after = Some(snapshot.next);
+            instance = Some(snapshot.instance_id);
+            initial = false;
+            heartbeat = std::time::Instant::now();
+        } else if heartbeat.elapsed() >= std::time::Duration::from_secs(LOG_STREAM_HEARTBEAT_S) {
+            let beat = axum::response::sse::Event::default().comment("heartbeat");
+            if tx.send(Ok(beat)).is_err() {
+                break;
+            }
+            heartbeat = std::time::Instant::now();
+        }
+    }
+}
+
+/// logs.py's `stream_logs`: GET /api/logs/stream — a server-sent-events feed of the ring. The query is
+/// validated strictly ([`handler_pages::log_stream_query`]); one of the ring's
+/// [`logbuf::LOG_STREAM_SLOTS`] stream slots is taken (a 503 when all are busy); then `event: logs`
+/// frames stream until the client disconnects. The API key gates this route at the request gate, as
+/// it does `/api/logs`.
+async fn api_logs_stream(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let (after, limit, instance) = match handler_pages::log_stream_query(req.uri().query()) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            return json_status_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": { "message": message } }),
+            )
+        }
+    };
+    let Some(permit) = state.logs.try_acquire_client() else {
+        return json_status_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": { "message": "Too many log streams (maximum 8)" } }),
+        );
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let logs = state.logs.clone();
+    tokio::spawn(run_log_stream(logs, permit, after, limit, instance, tx));
+    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+    axum::response::IntoResponse::into_response(sse)
+}
+
+/// ui_state.py's `stream_state` producer loop: wait for the publisher's version to advance, then
+/// send the current frame as `event: state` — or an SSE comment once [`ui_state::STATE_HEARTBEAT_S`]
+/// seconds pass without one, so the connection stays alive. The loop ends when the client is gone
+/// (`send` fails once the receiver is dropped) or the publisher is closed; the `permit` (one of the
+/// stream slots) is held until then. Python's `state.cv` wait has no direct counterpart: the
+/// publisher's `watch` channel carries the version, and [`ui_state::UIState::is_stopped`] is
+/// Python's `stop` event.
+async fn run_state_stream(
+    ui_state: Arc<ui_state::UIState>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    tx: tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+) {
+    let _permit = permit; // one stream slot, held for the life of the stream
+    ui_state.start(); // Python's `state.start()`: spawn the publisher unless it is running.
+    let mut rx = ui_state.subscribe();
+    let mut version = 0u64; // the client-local `version`, starting at 0 (Python's `version = 0`).
+    loop {
+        if ui_state.is_stopped() {
+            break;
+        }
+        // Python: `wait_for(lambda: stop or version != state.version, timeout=10)`. When the
+        // publisher's version already differs, a frame is ready without waiting.
+        if rx.borrow().version == version {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(ui_state::STATE_HEARTBEAT_S),
+                rx.changed(),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break, // the publisher is gone
+                Err(_) => {} // the window elapsed: fall through to the heartbeat
+            }
+        }
+        if ui_state.is_stopped() {
+            break;
+        }
+        let published = rx.borrow_and_update().clone();
+        // Python: `(edit_frame if edits else frame) if version != state.version else None`. The
+        // `edit_frame` twin is deferred, so an advanced version is always the plain frame.
+        let event = if version != published.version {
+            version = published.version;
+            axum::response::sse::Event::default()
+                .event("state")
+                .data(published.frame.to_string())
+        } else {
+            axum::response::sse::Event::default().comment("heartbeat")
+        };
+        if tx.send(Ok(event)).is_err() {
+            break; // the client is gone
+        }
+    }
+}
+
+/// ui_state.py's `stream_state`: GET /api/state/stream — a server-sent-events feed of the console
+/// state. One of the publisher's [`ui_state::STATE_STREAM_SLOTS`] stream slots is taken (a 503 when
+/// all are busy); then versioned `event: state` frames stream until the client disconnects. The API
+/// key gates this route at the request gate, as it does `/api/logs`. Python's `edits` flag — which
+/// selects the `config_restart` frame for a client that may edit the config — waits on
+/// `config_text`, which is not wired up yet.
+async fn api_state_stream(State(state): State<Arc<AppState>>) -> Response {
+    let router = state.router.clone();
+    let ui_state = state
+        .ui_state
+        .get_or_init(|| Arc::new(ui_state::UIState::new(router)))
+        .clone();
+    let Some(permit) = ui_state.try_acquire_client() else {
+        return json_status_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": { "message": "Too many UI streams (maximum 8)" } }),
+        );
+    };
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(run_state_stream(ui_state, permit, tx));
+    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+    axum::response::IntoResponse::into_response(sse)
+}
+
+/// handler.py's `_one_model`: OpenAI's model retrieve (GET /v1/models/{id}) — the row the list has
+/// for this id, else OpenAI's 404. The name is taken from the raw path the way handler.py takes
+/// it (split at "/models/", `unquote`d, slashes trimmed), and a trailing slash reads the list, as
+/// Python's dispatch does after `request_path` normalises the target.
+async fn one_model(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let path = handler_routes::request_path(req.uri().path());
+    if path == "/v1/models" || path == "/models" {
+        let models = state.router.models();
+        return json_status_response(
+            StatusCode::OK,
+            &json!({ "object": "list", "data": models, "models": models }),
+        );
+    }
+    let Some(name) = path.splitn(2, "/models/").nth(1) else {
+        return not_found_response();
+    };
+    let name = handler_routes::path_unquote(name).trim_matches('/').to_string();
+    let row = state.router.models().into_iter().find(|row| {
+        row.get("id").and_then(Value::as_str) == Some(name.as_str())
+    });
+    match row {
+        Some(row) => json_status_response(StatusCode::OK, &row),
+        None => json_status_response(StatusCode::NOT_FOUND, &handler_pages::model_row_missing(&name)),
+    }
+}
+
+/// handler.py's `/openapi.json`: the API's own OpenAPI 3.1 document. The engine build version that
+/// `router.build()` carries in handler.py lands with the Router; until then the document reports the
+/// "0" fallback that `spec(None)` gives — exactly what Python answers when the server read no build.
+async fn openapi_json() -> Json<Value> {
+    Json(openapi::spec(None))
+}
+
+/// handler.py's `/api/extra/version`: a stub that lets a client believe it is talking to KoboldCpp.
+async fn extra_version() -> Json<Value> {
+    Json(json!({ "result": "KoboldCpp", "version": "1.122.1-basalt-raw" }))
+}
+
+/// handler.py's `/docs`: the Swagger UI page, which loads the spec over a relative URL.
+async fn docs_html() -> Response {
+    html_response(&openapi::docs_page("/docs"))
+}
+
+/// handler.py's `/redoc`: the ReDoc page, which loads the spec over a relative URL.
+async fn redoc_html() -> Response {
+    html_response(&openapi::docs_page("/redoc"))
+}
+
+/// handler.py's `_html`: a page of this server. Another site's page may not frame it — its buttons
+/// control the model — so the CSP names only this server's own origin and the trusted origins. No
+/// flag sets the trusted origins yet, so they are empty here as `shared.trusted_origins` is in Python.
+fn html_response(body: &str) -> Response {
+    let mut res = Response::new(Body::from(body.to_string()));
+    *res.status_mut() = StatusCode::OK;
+    let headers = res.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    let csp = security::frame_ancestors(&[]);
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_str(&csp).expect("the frame-ancestors CSP is a header value"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&body.len().to_string()).expect("a byte length is a number"),
+    );
+    res
+}
+
+/// handler.py's `/fonts/<name>`: the console's fonts. See [`asset_response`].
+async fn font_asset(req: Request) -> Response {
+    asset_response(&req, "fonts")
+}
+
+/// handler.py's `/web/<name>`: the console's stylesheets, scripts and images. See [`asset_response`].
+async fn web_asset(req: Request) -> Response {
+    asset_response(&req, "web")
+}
+
+/// One static-asset answer, mirroring handler.py's `/fonts/` and `/web/` do_GET branches. The name is
+/// re-derived from the *normalised* request path (trailing slashes stripped, as `request_path` does),
+/// so the checks handler.py makes — no path separator, a known extension, the file on disk — are the
+/// ones applied, and a path that loses its prefix to normalisation is the 404 its fall-through gives.
+fn asset_response(req: &Request, kind: &str) -> Response {
+    let prefix = if kind == "fonts" { "/fonts/" } else { "/web/" };
+    let path = handler_routes::request_path(req.uri().path());
+    let Some(name) = path.strip_prefix(prefix) else {
+        return not_found_response();
+    };
+    let base = config::root().join("serve").join("web");
+    let file = if kind == "fonts" {
+        base.join("fonts").join(name)
+    } else {
+        base.join(name)
+    };
+    let Some((content_type, cache_control)) = handler_routes::asset(kind, name, file.is_file()) else {
+        return not_found_response();
+    };
+    match std::fs::read(&file) {
+        Ok(body) => {
+            let len = body.len();
+            let mut res = Response::new(Body::from(body));
+            *res.status_mut() = StatusCode::OK;
+            let headers = res.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(content_type).expect("an asset content type is a header value"),
+            );
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+            headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+            res
+        }
+        // It was a file a moment ago; losing that race is a harmless 404.
+        Err(_) => not_found_response(),
+    }
+}
+
+/// handler.py's console shell, served at "/" and "/api-monitor": `index.html`. On the single socket
+/// this server runs, no API-origin script is injected — that belongs to the split-port web listener
+/// (`api_origin_script`) and lands with server.py.
+async fn console_index() -> Response {
+    let file = config::root().join("serve").join("web").join("index.html");
+    match std::fs::read(&file) {
+        Ok(body) => html_response(&String::from_utf8_lossy(&body)),
+        Err(_) => not_found_response(),
+    }
+}
+
+/// The 404 handler.py's asset branches and its tail answer an unknown path with.
+fn not_found_response() -> Response {
+    let body = serde_json::to_vec(&json!({ "error": { "message": "not found" } })).expect("a body serialises");
+    let mut res = Response::new(Body::from(body));
+    *res.status_mut() = StatusCode::NOT_FOUND;
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res
+}
+
+/// handler.py's `_salty` `/api/docs/search`: a BM25 search over the docs tree, wrapped in the
+/// `{"results": [...]}` envelope the console's chat tools read. A `DocsError` answers with its own
+/// status and `{"error": {"message": ...}}`, as `_salty` does. The API-key gate has already run
+/// (handler.py authorises these routes in `do_GET` too); a search names no model, so no engine is
+/// touched.
+async fn docs_search(req: Request) -> Response {
+    let q = handler_routes::first_query_param(req.uri().query(), "q").unwrap_or_default();
+    match docs_api::INDEX.search(&q) {
+        Ok(results) => json_status_response(
+            StatusCode::OK,
+            &json!({ "results": serde_json::to_value(&results).expect("search hits serialise") }),
+        ),
+        Err(e) => docs_error_response(&e),
+    }
+}
+
+/// handler.py's `_salty` `/api/docs/read`: one docs page, or one section of it. See [`docs_search`].
+async fn docs_read(req: Request) -> Response {
+    let path = handler_routes::first_query_param(req.uri().query(), "path").unwrap_or_default();
+    let section = handler_routes::first_query_param(req.uri().query(), "section");
+    match docs_api::INDEX.read(&path, section.as_deref()) {
+        Ok(result) => json_status_response(
+            StatusCode::OK,
+            &serde_json::to_value(&result).expect("a read result serialises"),
+        ),
+        Err(e) => docs_error_response(&e),
+    }
+}
+
+/// A `DocsError` as `_salty` answers it: the error's own status and `{"error": {"message": ...}}`.
+fn docs_error_response(e: &docs_api::DocsError) -> Response {
+    json_status_response(
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        &json!({ "error": { "message": e.message } }),
+    )
+}
+
+/// A JSON answer at a chosen status, as handler.py's `_json` produces it: the body as
+/// `application/json`. The `_cors` it also attaches is `/v1/`-gated, and these paths are not, so
+/// nothing else rides along.
+fn json_status_response(status: StatusCode, body: &Value) -> Response {
+    let bytes = serde_json::to_vec(body).expect("a body serialises");
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = status;
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res
+}
+
+/// The 503 the starting guard answers while the server has no model registered — Python's
+/// `_starting`: a `server_error` naming the start-up progress, with `Retry-After`. handler.py's
+/// `@starting_guard` wraps the whole `do_GET`, and the router's `shown` stands in for the
+/// `ServerStarting` it raises before a model is registered.
+fn starting_refusal(state: &Arc<AppState>) -> Response {
+    handler_raw::model_failure_response(&errors::ServerFailure::ServerStarting(
+        state.router.starting_text(),
+    ))
+}
+
+/// handler.py's `/status` (527-555): the shown model's status body — the live-request merge, the
+/// elapsed and rate figures and the `started`/`first_token` pop are `ServiceCore::status_body`'s,
+/// the port of the logic the handler inlines.
+async fn status_page(State(state): State<Arc<AppState>>) -> Response {
+    match state.router.shown() {
+        Some(svc) => json_status_response(StatusCode::OK, &svc.status_body()),
+        None => starting_refusal(&state),
+    }
+}
+
+/// handler.py's `/slots` (569-571): the shown model's slot rows as a JSON array. The 503 while
+/// starting is the same guard as `/status`'s — `router.shown()` raises `ServerStarting` there too.
+async fn slots_page(State(state): State<Arc<AppState>>) -> Response {
+    match state.router.shown() {
+        Some(svc) => {
+            let rows = state.router.slot_rows(&svc);
+            json_status_response(StatusCode::OK, &Value::Array(rows))
+        }
+        None => starting_refusal(&state),
+    }
+}
+
+/// The 404 an unknown `?model=` answers (handler.py's `{"error": {"message": "model not found"}}`),
+/// on both the JSON and the text path.
+fn model_not_found() -> Response {
+    json_status_response(
+        StatusCode::NOT_FOUND,
+        &json!({ "error": { "message": "model not found" } }),
+    )
+}
+
+/// The Prometheus text answer: handler.py's `/metrics` sends `Content-Type: PROM_CT`,
+/// `Cache-Control: no-cache` and an explicit `Content-Length` beside the body.
+fn prometheus_response(body: &str) -> Response {
+    let mut res = Response::new(Body::from(body.to_string()));
+    *res.status_mut() = StatusCode::OK;
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(prometheus::CONTENT_TYPE),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+    res
+}
+
+/// handler.py's `/metrics` (465-492): the Prometheus text exposition when the request asks for it
+/// (`?format=prometheus` or an Accept header), else the JSON report of one model (`?model=`) or of
+/// the shown model combined. An unknown `?model=` is a 404 on both paths; with no model registered
+/// the JSON path answers the starting guard's 503, while the text path renders whatever services
+/// exist — none: an empty document — as Python's does.
+async fn metrics_page(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let query = req.uri().query();
+    let name = handler_routes::first_query_param(query, "model");
+    let format = handler_routes::first_query_param(query, "format");
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok());
+
+    if prometheus::wants_prometheus(accept, format.as_deref()) {
+        // Python: `svcs = [router.service_for(name)]` (a 404 when it misses), else every service.
+        let services: Vec<Arc<dyn router::RouterUnit>> = match &name {
+            Some(name) => match state.router.service_for(Some(name.as_str())) {
+                Ok(Some(svc)) => vec![svc],
+                _ => return model_not_found(),
+            },
+            None => state.router.services(),
+        };
+        // The router's report seams state the snapshot as JSON; the renderer reads the typed
+        // figures, so the bridge parses one back (`PromSnapshot::from_value`).
+        let entries: Vec<(Value, prometheus::PromSnapshot)> = state
+            .router
+            .prom_entries(&services)
+            .into_iter()
+            .map(|(report, snapshot)| (report, prometheus::PromSnapshot::from_value(&snapshot)))
+            .collect();
+        prometheus_response(&prometheus::render_prometheus(&entries))
+    } else {
+        // Python: `shown = router.shown() if name is None else router.service_for(name)`; the
+        // `shown` raises `ServerStarting` (the 503 below), `service_for` answers None (the 404).
+        let shown = match &name {
+            None => state.router.shown(),
+            Some(name) => state.router.service_for(Some(name.as_str())).ok().flatten(),
+        };
+        match shown {
+            Some(svc) => {
+                let report = state.router.metrics(
+                    &svc,
+                    &router::MetricsOpts {
+                        combined: name.is_none(),
+                        ..router::MetricsOpts::default()
+                    },
+                );
+                json_status_response(StatusCode::OK, &report)
+            }
+            // Python's `shown()` raises before a model is registered; the guard answers the 503.
+            None if name.is_none() => starting_refusal(&state),
+            None => model_not_found(),
+        }
+    }
+}
+
+/// handler.py's `/v1/status` (572-578): the shown model's `v1_status` folded with the engine's
+/// version, the model list, the swap, the start-up registry and the router's extra fields —
+/// `{**status, engine, models, swap, **startup, **extra_fields}`, later keys winning. With no
+/// service configured the placeholder `{"service": "basalt"}` stands in and a 200 answers:
+/// Python's conditional guards `shown()` here, so the starting guard never fires on this route.
+async fn v1_status_page(State(state): State<Arc<AppState>>) -> Response {
+    let status = if state.router.services().is_empty() {
+        json!({ "service": "basalt" })
+    } else {
+        // Python's `shown()` raises `ServerStarting` before a model is registered; with a service
+        // configured the front stands, so the placeholder is the unreachable defensive default.
+        state
+            .router
+            .shown()
+            .map(|svc| svc.v1_status())
+            .unwrap_or_else(|| json!({ "service": "basalt" }))
+    };
+    let mut body = status.as_object().cloned().unwrap_or_default();
+    // Python's `build["version"] if build else None`.
+    body.insert(
+        "engine".to_string(),
+        state
+            .router
+            .build()
+            .and_then(|build| build.get("version").cloned())
+            .unwrap_or(Value::Null),
+    );
+    body.insert("models".to_string(), Value::Array(state.router.models()));
+    body.insert("swap".to_string(), state.router.swap_status());
+    if let Some(startup) = state.router.registry_status() {
+        body.insert("startup".to_string(), startup);
+    }
+    if let Some(extra) = state.router.extra_fields().as_object() {
+        for (key, value) in extra {
+            body.insert(key.clone(), value.clone());
+        }
+    }
+    json_status_response(StatusCode::OK, &Value::Object(body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty router — these test states carry no models, so there are no services to route.
+    fn empty_router() -> Arc<router::Router> {
+        router::Router::new(Vec::new(), router::RouterConfig::default())
+            .expect("an empty router builds")
+    }
+
+    fn state_with(models: Vec<ModelInfo>) -> Arc<AppState> {
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models,
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: empty_router(),
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        })
+    }
+
+    /// logs.py's `stream_logs` refusals, through the real router: a bad query is a 400 carrying the
+    /// validation message, and a ring with all [`logbuf::LOG_STREAM_SLOTS`] slots busy answers the
+    /// next stream a 503.
+    #[tokio::test]
+    async fn the_log_stream_route_refuses_a_bad_query_and_a_full_ring() {
+        let state = state_with(vec![]);
+        let (status, body, _) = routed(state.clone(), "GET", "/api/logs/stream?limit=0").await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            json!({"error": {"message": "after must be non-negative; limit must be 1..500"}})
+        );
+
+        let mut permits = Vec::new();
+        for _ in 0..logbuf::LOG_STREAM_SLOTS {
+            permits.push(state.logs.try_acquire_client().expect("a stream slot is free"));
+        }
+        let (status, body, _) = routed(state.clone(), "GET", "/api/logs/stream").await;
+        assert_eq!(status, 503);
+        assert_eq!(body, json!({"error": {"message": "Too many log streams (maximum 8)"}}));
+        drop(permits);
+    }
+
+    /// The log-stream producer: the ring's current window goes out as the first frame, a line added
+    /// later reaches the next, and the producer ends once the client is gone. Python's `stream_logs`
+    /// loop — its 200 ms poll is real-time here; the frame contents are the snapshot serialisation
+    /// test's concern.
+    #[tokio::test]
+    async fn the_log_stream_producer_frames_the_ring_and_stops_on_disconnect() {
+        let logs = Arc::new(logbuf::LogBuffer::new());
+        logs.add("srv", "first line");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let permit = logs.try_acquire_client().expect("a stream slot");
+        let producer_logs = logs.clone();
+        let producer = tokio::spawn(run_log_stream(producer_logs, permit, None, 500, None, tx));
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the initial frame arrives")
+            .expect("the producer sends it");
+        assert!(first.is_ok());
+
+        logs.add("srv", "second line");
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("a frame for the new line arrives")
+            .expect("the producer sends it");
+        assert!(second.is_ok());
+
+        // The client is gone; a later line makes the producer's next send fail, which ends it.
+        drop(rx);
+        logs.add("srv", "a line no one reads");
+        tokio::time::timeout(std::time::Duration::from_secs(2), producer)
+            .await
+            .expect("the producer ends when the client is gone")
+            .expect("the producer task joins cleanly");
+    }
+
+    /// ui_state.py's `stream_state` refusal, through the real router: a publisher with all
+    /// [`ui_state::STATE_STREAM_SLOTS`] slots busy answers the next stream a 503.
+    #[tokio::test]
+    async fn the_state_stream_route_refuses_a_full_publisher() {
+        let state = state_with(vec![]);
+        let router = state.router.clone();
+        let ui_state = state
+            .ui_state
+            .get_or_init(|| Arc::new(ui_state::UIState::new(router)))
+            .clone();
+        let mut permits = Vec::new();
+        for _ in 0..ui_state::STATE_STREAM_SLOTS {
+            permits.push(ui_state.try_acquire_client().expect("a stream slot is free"));
+        }
+        let (status, body, _) = routed(state.clone(), "GET", "/api/state/stream").await;
+        assert_eq!(status, 503);
+        assert_eq!(body, json!({"error": {"message": "Too many UI streams (maximum 8)"}}));
+        drop(permits);
+    }
+
+    /// The state-stream producer: the publisher's first frame goes out, and the producer ends once
+    /// the client is gone. Python's `stream_state` loop — its 1 s publish period is real-time here;
+    /// the frame contents are the publisher's concern.
+    #[tokio::test]
+    async fn the_state_stream_producer_frames_and_stops_on_disconnect() {
+        let ui_state = Arc::new(ui_state::UIState::new(empty_router()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let permit = ui_state.try_acquire_client().expect("a stream slot");
+        let producer_ui = ui_state.clone();
+        let producer = tokio::spawn(run_state_stream(producer_ui, permit, tx));
+
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the first frame arrives")
+            .expect("the producer sends it");
+        assert!(first.is_ok());
+
+        // The client is gone; the producer's next send fails, which ends it. The publisher
+        // republishes every second, so the producer notices within that window.
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_secs(3), producer)
+            .await
+            .expect("the producer ends when the client is gone")
+            .expect("the producer task joins cleanly");
+    }
+
+    /// The same, with an API key and a CORS origin set — the configuration the auth and preflight
+    /// tests below exercise.
+    fn state_with_access(api_key: &str, cors_origin: &str) -> Arc<AppState> {
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: Vec::new(),
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: empty_router(),
+            grammar: GrammarOptions::default(),
+            api_key: api_key.to_string(),
+            cors_origins: vec![cors_origin.to_string()],
+            host_names: Vec::new(),
+        })
+    }
+
+    #[tokio::test]
+    async fn health_reports_loaded_model() {
+        let state = state_with(vec![ModelInfo {
+            name: "qwen4".to_string(),
+            max_context: 262144,
+        }]);
+        let body = health(State(state)).await.0;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["loaded"], true);
+        assert_eq!(body["model"], "qwen4");
+        assert_eq!(body["max_context"], 262144);
+    }
+
+    #[tokio::test]
+    async fn health_reports_unloaded_when_no_models() {
+        let body = health(State(state_with(Vec::new()))).await.0;
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["loaded"], false);
+        assert_eq!(body["model"], Value::Null);
+    }
+
+    /// handler.py's `_logs`: GET /api/logs answers the newest ring lines after a cursor, and the
+    /// newest id. The ring is the server's log buffer; `after` pages forward, `limit` caps the
+    /// page to the newest lines, and an absent or non-number cursor reads as the lenient default.
+    #[tokio::test]
+    async fn the_logs_route_answers_the_ring_window() {
+        let state = state_with(Vec::new());
+        state.logs.add("srv", "first");
+        state.logs.add("srv", "second");
+        state.logs.add("srv", "third");
+        // No cursor: the whole ring, and its newest id.
+        let (status, body, _) = routed(state.clone(), "GET", "/api/logs").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["last"], 3);
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["id"], json!(1));
+        assert_eq!(lines[0]["src"], json!("srv"));
+        assert_eq!(lines[0]["msg"], json!("first"));
+        // A cursor pages forward: only the lines above it.
+        let (_, body, _) = routed(state.clone(), "GET", "/api/logs?after=1").await;
+        assert_eq!(body["last"], 3);
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["msg"], json!("second"));
+        // A limit caps the page to the newest lines.
+        let (_, body, _) = routed(state.clone(), "GET", "/api/logs?limit=2").await;
+        let lines = body["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["msg"], json!("second"));
+        assert_eq!(lines[1]["msg"], json!("third"));
+    }
+
+    /// A scripted engine for the router-backed states below: the facts the model row reads.
+    struct RowEngine {
+        max_context: u64,
+        alive: Option<bool>,
+    }
+    impl service_core::EngineFacts for RowEngine {
+        fn max_context(&self) -> u64 {
+            self.max_context
+        }
+        fn alive(&self) -> Option<bool> {
+            self.alive
+        }
+    }
+
+    /// A state with one real service named `name` behind `engine`, so the model routes have a row.
+    fn state_with_service(name: &str, engine: Arc<dyn service_core::EngineFacts>) -> Arc<AppState> {
+        let core = service_core::ServiceCore::new(
+            engine,
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            None,
+        );
+        let unit = service_unit::ServiceUnit::new(core, None);
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: Vec::new(),
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        })
+    }
+
+    /// handler.py's `/v1/models` (and its `/models` alias): the router's rows under both keys,
+    /// each the service's `model_entry` — the OpenAI model object with its load status, the
+    /// context as `meta.n_ctx` and `context_length` (test_live_usage.py's
+    /// test_model_discovery_and_props, down to the facts these states carry).
+    #[tokio::test]
+    async fn the_models_list_answers_the_router_rows() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        for path in ["/v1/models", "/models"] {
+            let (status, body, _) = routed(state.clone(), "GET", path).await;
+            assert_eq!(status, 200, "{path}");
+            assert_eq!(body["object"], "list");
+            let rows = body["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{path}");
+            assert_eq!(rows[0]["id"], "basalt");
+            assert_eq!(rows[0]["object"], "model");
+            assert_eq!(rows[0]["status"]["value"], "loaded");
+            assert_eq!(rows[0]["meta"]["n_ctx"], 4096);
+            assert_eq!(rows[0]["context_length"], 4096);
+            // "models" carries the same rows the newer Codex builds decode.
+            assert_eq!(body["models"], body["data"]);
+        }
+        // A trailing slash reads the list, as Python's dispatch does after normalising the target.
+        let (status, body, _) = routed(state, "GET", "/v1/models/").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["object"], "list");
+    }
+
+    /// test_openai_surface.py's test_the_models_retrieve_answers_the_one_model: the row the list
+    /// has for an id, answered for that id — through both the `/v1/` path and the alias.
+    #[tokio::test]
+    async fn the_models_retrieve_answers_the_one_model() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let (status, body, _) = routed(state.clone(), "GET", "/v1/models/basalt").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], "basalt");
+        assert_eq!(body["object"], "model");
+        let (status, body, _) = routed(state, "GET", "/models/basalt").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], "basalt");
+    }
+
+    /// test_openai_surface.py's test_an_unknown_model_retrieve_is_openais_not_found.
+    #[tokio::test]
+    async fn an_unknown_model_retrieve_is_openais_not_found() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let (status, body, _) = routed(state, "GET", "/v1/models/not-a-model").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["code"], "model_not_found");
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "The model 'not-a-model' does not exist");
+    }
+
+    /// A POST through the real router carrying a JSON body.
+    async fn routed_post(state: Arc<AppState>, uri: &str, body: Value) -> (u16, Value) {
+        use tower::ServiceExt; // for `oneshot`
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::from(serde_json::to_vec(&body).expect("the body serialises")))
+            .unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    /// A POST whose answer is read as raw text rather than parsed as JSON — the KoboldAI stream route
+    /// answers `text/event-stream`, which is not a JSON document.
+    async fn routed_post_text(state: Arc<AppState>, uri: &str, body: Value) -> (u16, String) {
+        use tower::ServiceExt; // for `oneshot`
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .body(Body::from(serde_json::to_vec(&body).expect("the body serialises")))
+            .unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// A state whose one service carries the real qwen chat template and whose `models` lists it —
+    /// the shape production builds, so a raw route that renders through the service resolves.
+    fn state_with_templated_service(name: &str) -> Arc<AppState> {
+        let core = service_core::ServiceCore::new(
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            None,
+        )
+        .with_template(
+            chat_template::ChatTemplate::new(include_str!("../../serve/chat_template.jinja"))
+                .expect("the qwen template compiles"),
+            false,
+        );
+        let unit = service_unit::ServiceUnit::new(core, None);
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo {
+                name: name.to_string(),
+                max_context: 4096,
+            }],
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        })
+    }
+
+    /// POST /apply-template renders the request through the model's service: the prompt comes back
+    /// under "prompt", whether the request names the model or leaves the raw route's optional model
+    /// to the shown (first) one.
+    #[tokio::test]
+    async fn the_apply_template_route_renders_the_prompt() {
+        let state = state_with_templated_service("basalt");
+        for request in [
+            json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+            json!({ "model": "basalt", "messages": [{ "role": "user", "content": "hi" }] }),
+        ] {
+            let (status, body) = routed_post(state.clone(), "/apply-template", request).await;
+            assert_eq!(status, 200);
+            let prompt = body["prompt"].as_str().expect("the prompt is a string");
+            assert!(!prompt.is_empty());
+            assert!(
+                prompt.contains("hi"),
+                "the rendered prompt carries the user text: {prompt}"
+            );
+        }
+    }
+
+    /// One model loaded: an unknown name is still served by the only model (#456), and the reply is
+    /// the served model's rendering, not a 404.
+    #[tokio::test]
+    async fn the_apply_template_route_serves_an_unknown_model_with_the_only_one() {
+        let state = state_with_templated_service("basalt");
+        let (status, body) = routed_post(
+            state,
+            "/apply-template",
+            json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let prompt = body["prompt"].as_str().expect("the prompt is a string");
+        assert!(!prompt.is_empty());
+        assert!(
+            prompt.contains("hi"),
+            "the rendered prompt carries the user text: {prompt}"
+        );
+    }
+
+    /// A response format the template cannot honour is the request's own 400, carried through the
+    /// service's refusal.
+    #[tokio::test]
+    async fn the_apply_template_route_carries_the_render_refusal() {
+        let state = state_with_templated_service("basalt");
+        let (status, body) = routed_post(
+            state,
+            "/apply-template",
+            json!({
+                "messages": [{ "role": "user", "content": "hi" }],
+                "response_format": { "type": "bogus" },
+            }),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("response_format"),
+            "the refusal names response_format: {body}"
+        );
+    }
+
+    /// POST /v1/completions validates the request before the run: a non-string prompt, a list of more
+    /// than one, an `n` other than 1, and a non-string `suffix` are each a 400, exactly as Python's
+    /// `_completions` refuses them.
+    #[tokio::test]
+    async fn the_completions_route_refuses_a_bad_request() {
+        let state = state_with_templated_service("basalt");
+        for request in [
+            json!({ "prompt": 5 }),
+            json!({ "prompt": ["a", "b"] }),
+            json!({ "prompt": "hi", "n": 2 }),
+            json!({ "prompt": "hi", "suffix": 7 }),
+        ] {
+            let (status, body) = routed_post(state.clone(), "/v1/completions", request.clone()).await;
+            assert_eq!(status, 400, "the request {request} should be a 400");
+            assert!(
+                body["error"]["message"].as_str().is_some(),
+                "the 400 carries a message: {body}"
+            );
+        }
+    }
+
+    /// With several models configured, an unknown name on /v1/completions is the raw routes' 404
+    /// naming it — the #456 single-model fallback serves only a server with one model.
+    #[tokio::test]
+    async fn the_completions_route_unknown_model_is_a_404() {
+        let state = state_with_services(&["basalt", "other"]);
+        let (status, body) = routed_post(
+            state,
+            "/v1/completions",
+            json!({ "model": "nope", "prompt": "hi" }),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "The model 'nope' does not exist");
+    }
+
+    /// A scripted engine for the /v1/completions generation test: it replays a fixed token script as
+    /// the generated reply and records every prompt it is handed, mirroring service_raw.rs's
+    /// RawReplayEngine (serve/engine/mock.py's MockEngine). The reply's end token is part of the
+    /// script; the raw path recognises it and ends the reply with "stop".
+    struct CompletionsScriptEngine {
+        max_context: u64,
+        script: Vec<u32>,
+        prompts: Arc<std::sync::Mutex<Vec<Vec<u32>>>>,
+    }
+    impl crate::service_core::EngineFacts for CompletionsScriptEngine {
+        fn max_context(&self) -> u64 {
+            self.max_context
+        }
+        fn generate(
+            &self,
+            pass: &mut crate::service_core::EnginePass<'_>,
+            emit: &mut dyn FnMut(crate::engine_solo::SoloYield) -> crate::engine_solo::SoloFlow,
+        ) -> Result<(), crate::engine_solo::SoloFailure> {
+            // Record the prompt the engine was handed: the raw path sends it as-is, no template.
+            let ids: Vec<u32> = match &mut pass.prompt {
+                crate::service_core::PassPrompt::Ids(v) => v.to_vec(),
+                crate::service_core::PassPrompt::Text(pt) => pt.ids(),
+            };
+            self.prompts.lock().unwrap().push(ids);
+            let cap = pass.cap.max(0) as usize;
+            let cancel = pass.cancel;
+            for &tok in self.script.iter().take(cap) {
+                if cancel.is_set() {
+                    return Ok(());
+                }
+                if emit(crate::engine_solo::SoloYield::Token(crate::logprobs::PickToken {
+                    id: tok as i64,
+                    lp: None,
+                })) == crate::engine_solo::SoloFlow::Stop
+                {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// A state whose one service runs on a scripted engine, so /v1/completions has a reply to return.
+    /// Returns the state and the engine's prompt log.
+    fn state_with_scripted_service(
+        name: &str,
+        script: Vec<u32>,
+    ) -> (Arc<AppState>, Arc<std::sync::Mutex<Vec<Vec<u32>>>>) {
+        let prompts: Arc<std::sync::Mutex<Vec<Vec<u32>>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let facts: Arc<dyn crate::service_core::EngineFacts> = Arc::new(CompletionsScriptEngine {
+            max_context: 200000,
+            script,
+            prompts: Arc::clone(&prompts),
+        });
+        let core = crate::service_core::ServiceCore::new(
+            facts,
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            None,
+        );
+        let unit = service_unit::ServiceUnit::new(core, None);
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        let state = Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo {
+                name: name.to_string(),
+                max_context: 200000,
+            }],
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        });
+        (state, prompts)
+    }
+
+    /// The reply the scripted engine generates for the generation tests: "hello" then the end token.
+    fn hello_script() -> Vec<u32> {
+        let mut script = text::ByteTokenizer.encode_simple("hello", true);
+        script.extend_from_slice(&text::ByteTokenizer.encode_simple(crate::qwen4::IM_END, true));
+        script
+    }
+
+    /// POST /v1/completions runs the raw prompt through the model's service and answers the OpenAI
+    /// text_completion: the scripted reply comes back under choices[0].text, the end token ends it
+    /// with "stop", and the usage counts. The raw path is single-pass and sends the prompt as-is — no
+    /// template — so the engine sees exactly the prompt that was sent.
+    #[tokio::test]
+    async fn the_completions_route_answers_the_completion() {
+        let (state, prompts) = state_with_scripted_service("basalt", hello_script());
+        let (status, body) = routed_post(
+            state,
+            "/v1/completions",
+            json!({ "model": "basalt", "prompt": "hi" }),
+        )
+        .await;
+        assert_eq!(status, 200, "the completion should be served: {body}");
+        assert_eq!(body["object"], "text_completion");
+        assert!(
+            body["id"].as_str().unwrap().starts_with("cmpl-"),
+            "the id is a cmpl- id: {body}"
+        );
+        assert_eq!(body["model"], "basalt");
+        assert_eq!(body["choices"][0]["text"], "hello");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            body["usage"]["completion_tokens"], 5,
+            "the end token is not counted"
+        );
+        let seen = prompts.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "the raw path is single-pass");
+        assert_eq!(text::ByteTokenizer.decode(&seen[0]), "hi");
+        assert_eq!(body["usage"]["prompt_tokens"], seen[0].len() as i64);
+        assert_eq!(
+            body["usage"]["total_tokens"],
+            seen[0].len() as i64 + 5
+        );
+    }
+
+    /// With `echo`, the reply carries the prompt around the completion, as Python's `_completions`
+    /// `body_text` does (`prompt + full + suffix` under echo; an empty suffix adds nothing).
+    #[tokio::test]
+    async fn the_completions_route_echoes_the_prompt() {
+        let (state, _prompts) = state_with_scripted_service("basalt", hello_script());
+        let (status, body) = routed_post(
+            state,
+            "/v1/completions",
+            json!({ "model": "basalt", "prompt": "hi", "echo": true }),
+        )
+        .await;
+        assert_eq!(status, 200, "the completion should be served: {body}");
+        assert_eq!(body["choices"][0]["text"], "hihello");
+    }
+
+    /// POST /api/v1/generate runs the raw prompt through the model's service and answers the horde's
+    /// `{"results": [{"text": ...}]}`: the scripted reply comes back and the end token ends it, with
+    /// the stop string trimmed (koboldcpp's default).
+    #[tokio::test]
+    async fn the_kobold_route_answers_the_generation() {
+        let (state, _prompts) = state_with_scripted_service("basalt", hello_script());
+        let (status, body) = routed_post(
+            state,
+            "/api/v1/generate",
+            json!({ "model": "basalt", "prompt": "hi" }),
+        )
+        .await;
+        assert_eq!(status, 200, "the generation should be served: {body}");
+        assert_eq!(body["results"][0]["text"], "hello");
+    }
+
+    /// The KoboldAI validation refusals: a non-string prompt, a `stop_sequence` that is not a list of
+    /// strings, and a `trim_stop` that is not a bool are each a 400 before the run starts.
+    #[tokio::test]
+    async fn the_kobold_route_refuses_a_bad_request() {
+        let (state, _prompts) = state_with_scripted_service("basalt", hello_script());
+        for request in [
+            json!({ "model": "basalt", "prompt": 5 }),
+            json!({ "model": "basalt" }),
+            json!({ "model": "basalt", "prompt": "hi", "stop_sequence": 5 }),
+            json!({ "model": "basalt", "prompt": "hi", "stop_sequence": ["a", 2] }),
+            json!({ "model": "basalt", "prompt": "hi", "trim_stop": 5 }),
+        ] {
+            let (status, body) =
+                routed_post(state.clone(), "/api/v1/generate", request.clone()).await;
+            assert_eq!(status, 400, "{request} should be refused, got {body}");
+            assert!(body["error"]["message"].is_string(), "{request} gave {body}");
+        }
+    }
+
+    /// The stream route answers SSE: one `{"token": ...}` per piece and a closing
+    /// `{"text", "events": null, "finish_reason"}`, with the reply carried through.
+    #[tokio::test]
+    async fn the_kobold_stream_route_answers_the_generation() {
+        let (state, _prompts) = state_with_scripted_service("basalt", hello_script());
+        let (status, body) = routed_post_text(
+            state,
+            "/api/extra/generate/stream",
+            json!({ "model": "basalt", "prompt": "hi" }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("data: "), "the stream carries SSE events: {body}");
+        assert!(body.contains("token"), "each piece is a token event: {body}");
+        assert!(body.contains("finish_reason"), "the stream closes with a finish: {body}");
+        assert!(body.contains("hello"), "the reply comes through: {body}");
+    }
+
+    /// A small byte-alphabet tokenizer (the 256 byte tokens plus one control token), so any text is
+    /// encoded one id per character — the tokencount route test counts exactly.
+    fn test_tokenizer() -> tokenizer::Tokenizer {
+        let mut tokens: Vec<String> =
+            (0u32..256).map(|b| tokenizer::byte_to_unicode(b as u8).to_string()).collect();
+        tokens.push("<|im_end|>".to_string());
+        let mut types = vec![1u8; 256];
+        types.push(3); // <|im_end|> is CONTROL
+        let mut vocab: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        for (i, t) in tokens.iter().enumerate() {
+            vocab.insert(t.clone(), i as u32);
+        }
+        tokenizer::Tokenizer::from_full(vocab, types, &[], "qwen35").expect("builds")
+    }
+
+    /// A state with one model, its service behind the router, and its tokenizer, so the raw
+    /// tokenizer routes resolve the model through the router and then read `state.tokenizers`.
+    fn state_with_tokenizer(name: &str) -> Arc<AppState> {
+        let core = service_core::ServiceCore::new(
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            None,
+        );
+        let unit = service_unit::ServiceUnit::new(core, None);
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo { name: name.to_string(), max_context: 4096 }],
+            engines: Vec::new(),
+            tokenizers: vec![Arc::new(test_tokenizer())],
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        })
+    }
+
+    /// POST /api/extra/tokencount counts the prompt with the shown model's tokenizer: the count comes
+    /// back under results[0].value, whether the request names the model or leaves the raw route's
+    /// optional model to the shown (first) one.
+    #[tokio::test]
+    async fn the_tokencount_route_counts_the_prompt() {
+        let state = state_with_tokenizer("basalt");
+        for request in [json!({ "prompt": "ab" }), json!({ "model": "basalt", "prompt": "ab" })] {
+            let (status, body) = routed_post(state.clone(), "/api/extra/tokencount", request).await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                body["results"][0]["value"],
+                json!(2),
+                "each character is one byte-alphabet token: {body}"
+            );
+        }
+    }
+
+    /// One model loaded: an unknown name is still served by the only model's tokenizer (#456).
+    #[tokio::test]
+    async fn the_tokencount_route_serves_an_unknown_model_with_the_only_one() {
+        let state = state_with_tokenizer("basalt");
+        let (status, body) =
+            routed_post(state, "/api/extra/tokencount", json!({ "model": "nope", "prompt": "ab" })).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body["results"][0]["value"],
+            json!(2),
+            "the only model's tokenizer counts: {body}"
+        );
+    }
+
+    /// POST /v1/messages/count_tokens counts the request's prompt through the model's service: the
+    /// count comes back under "input_tokens", whether the request names the model or leaves it to the
+    /// shown (first) one.
+    #[tokio::test]
+    async fn the_count_tokens_route_counts_the_prompt() {
+        let state = state_with_templated_service("basalt");
+        for request in [
+            json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+            json!({ "model": "basalt", "messages": [{ "role": "user", "content": "hi" }] }),
+        ] {
+            let (status, body) = routed_post(state.clone(), "/v1/messages/count_tokens", request).await;
+            assert_eq!(status, 200);
+            let count = body["input_tokens"].as_u64().expect("the count is a number");
+            assert!(count > 0, "the rendered prompt counts to at least one token: {body}");
+        }
+    }
+
+    /// One model loaded: an unknown name is still served by the only model's service (#456).
+    #[tokio::test]
+    async fn the_count_tokens_route_serves_an_unknown_model_with_the_only_one() {
+        let state = state_with_templated_service("basalt");
+        let (status, body) = routed_post(
+            state,
+            "/v1/messages/count_tokens",
+            json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body["input_tokens"].as_u64().expect("a count") > 0);
+    }
+
+    /// A request carrying media is refused before rendering: this service was started without image
+    /// input, so its image gate (`_check_images`) answers the --vision reason.
+    #[tokio::test]
+    async fn the_count_tokens_route_refuses_media() {
+        let state = state_with_templated_service("basalt");
+        let (status, body) = routed_post(
+            state,
+            "/v1/messages/count_tokens",
+            json!({
+                "messages": [{ "role": "user", "content": [
+                    { "type": "text", "text": "look" },
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA" } }
+                ] }]
+            }),
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("started without image input (--vision)"),
+            "the refusal names the missing vision engine: {body}"
+        );
+    }
+
+    /// A state with several services, so `router.multi` is true and the single-model fallback does
+    /// not apply: an unknown name is a 404, not the shown model's answer.
+    fn state_with_services(names: &[&str]) -> Arc<AppState> {
+        let services: Vec<Arc<dyn router::RouterUnit>> = names
+            .iter()
+            .map(|name| {
+                let core = service_core::ServiceCore::new(
+                    Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+                    text::ByteTokenizer,
+                    Box::new(qwen::Qwen::new()),
+                    name,
+                    None,
+                );
+                let unit: Arc<dyn router::RouterUnit> =
+                    Arc::new(service_unit::ServiceUnit::new(core, None));
+                unit
+            })
+            .collect();
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: names
+                .iter()
+                .map(|name| ModelInfo { name: name.to_string(), max_context: 4096 })
+                .collect(),
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+        })
+    }
+
+    /// With several models configured, an unknown name is the raw routes' 404 naming it — the #456
+    /// single-model fallback serves only a server with one model.
+    #[tokio::test]
+    async fn an_unknown_model_is_a_404_when_several_are_configured() {
+        let state = state_with_services(&["basalt", "other"]);
+        let (status, body) = routed_post(
+            state,
+            "/apply-template",
+            json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "The model 'nope' does not exist");
+        assert_eq!(body["error"]["code"], "model_not_found");
+    }
+
+    /// A blank model name is not "no name": with one model loaded it is still a 404, because the
+    /// #456 fallback serves only a non-blank unknown name (a conversation must name its model).
+    #[tokio::test]
+    async fn a_blank_model_name_is_a_404_even_with_one_model() {
+        let state = state_with_templated_service("basalt");
+        let (status, body) = routed_post(
+            state,
+            "/apply-template",
+            json!({ "model": "   ", "messages": [{ "role": "user", "content": "hi" }] }),
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "The model '   ' does not exist");
+    }
+
+    /// A model-required route with no model and no service registered answers the ServerStarting 503
+    /// with its Retry-After header — Python's `_starting` (handler.py:330-375).
+    #[tokio::test]
+    async fn a_model_required_route_with_no_service_answers_the_starting_503() {
+        use tower::ServiceExt; // for `oneshot`
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/messages/count_tokens")
+            .body(Body::from(
+                serde_json::to_vec(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+                    .expect("the body serialises"),
+            ))
+            .expect("the request builds");
+        let resp = build_router(state_with(Vec::new())).oneshot(req).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(
+            resp.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["type"], "server_error");
+    }
+
+    /// The chat routes resolve their model through the router the way handler.py:793-807's shared
+    /// dispatch does (test_model_name.py's `assert_name_404`): with several models configured, an
+    /// unknown name is a 404 in the shape of the API called — Anthropic's not_found_error for
+    /// /v1/messages, the responses model_not_found for /v1/chat/completions and /v1/responses.
+    #[tokio::test]
+    async fn the_chat_routes_answer_an_unknown_model_with_the_api_404() {
+        let state = state_with_services(&["basalt", "other"]);
+        let cases = [
+            (
+                "/v1/messages",
+                json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] }),
+            ),
+            (
+                "/v1/chat/completions",
+                json!({ "model": "nope", "messages": [{ "role": "user", "content": "hi" }] }),
+            ),
+            ("/v1/responses", json!({ "model": "nope", "input": "hi" })),
+        ];
+        for (path, body) in cases {
+            let (status, resp) = routed_post(state.clone(), path, body).await;
+            assert_eq!(status, 404, "{path}");
+            let want = if path == "/v1/messages" {
+                json!({ "type": "error",
+                        "error": { "type": "not_found_error", "message": "model: nope" } })
+            } else {
+                json!({ "error": { "message": "The model 'nope' does not exist",
+                                   "type": "invalid_request_error", "param": "model",
+                                   "code": "model_not_found" } })
+            };
+            assert_eq!(resp, want, "{path}");
+        }
+    }
+
+    /// test_model_name.py's `assert_no_name_404`: with several models configured, a request that names
+    /// no model is a 404 saying the model is required, in the shape of the API called.
+    #[tokio::test]
+    async fn the_chat_routes_answer_a_missing_model_with_a_required_404() {
+        let state = state_with_services(&["basalt", "other"]);
+        let cases = [
+            ("/v1/messages", json!({ "messages": [{ "role": "user", "content": "hi" }] })),
+            ("/v1/chat/completions", json!({ "messages": [{ "role": "user", "content": "hi" }] })),
+            ("/v1/responses", json!({ "input": "hi" })),
+        ];
+        for (path, body) in cases {
+            let (status, resp) = routed_post(state.clone(), path, body).await;
+            assert_eq!(status, 404, "{path}");
+            let want = if path == "/v1/messages" {
+                json!({ "type": "error",
+                        "error": { "type": "not_found_error", "message": "model: required" } })
+            } else {
+                json!({ "error": { "message": "model is required", "type": "invalid_request_error",
+                                   "param": "model", "code": "model_not_found" } })
+            };
+            assert_eq!(resp, want, "{path}");
+        }
+    }
+
+    #[test]
+    fn engine_bin_falls_back_beside_the_config() {
+        let resolved = resolve_engine_bin(&None, Path::new("/srv/basalt"));
+        assert_eq!(resolved, PathBuf::from("/srv/basalt/bin/basalt"));
+
+        let explicit = resolve_engine_bin(&Some("/opt/bin/basalt".to_string()), Path::new("/srv"));
+        assert_eq!(explicit, PathBuf::from("/opt/bin/basalt"));
+    }
+
+    /// Send one request through the real router (the axum fallback wiring, not just the pure
+    /// function) and read its status, JSON body and headers back.
+    async fn routed(state: Arc<AppState>, method: &str, uri: &str) -> (u16, Value, axum::http::HeaderMap) {
+        use tower::ServiceExt; // for `oneshot`
+        let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body, headers)
+    }
+
+    /// A request no route claimed is refused the way handler.py's do_GET/do_POST tails refuse it,
+    /// through the real router: 404 for an unknown path, 501 for an unserved family, 405 with
+    /// `Allow: POST` for a GET on a POST-only route, and OpenAI's shape for an unknown POST /v1/.
+    #[tokio::test]
+    async fn a_request_no_route_claimed_is_refused_like_handler_py() {
+        // A GET to an unknown path: 404, not found.
+        let (status, body, _) = routed(state_with(vec![]), "GET", "/nope").await;
+        assert_eq!(status, 404);
+        assert_eq!(body, json!({"error": {"message": "not found"}}));
+
+        // A GET to an unserved OpenAI family: 501 naming what the server serves.
+        let (status, body, _) = routed(state_with(vec![]), "GET", "/v1/files").await;
+        assert_eq!(status, 501);
+        assert_eq!(body["error"]["code"], "unsupported_endpoint");
+
+        // A GET to a POST-only route with no GET route: 405 with Allow: POST.
+        let (status, body, headers) = routed(state_with(vec![]), "GET", "/v1/completions").await;
+        assert_eq!(status, 405);
+        assert_eq!(headers.get("Allow").and_then(|v| v.to_str().ok()), Some("POST"));
+        assert_eq!(body["error"]["message"], "/v1/completions answers a POST, not a GET");
+
+        // A POST to an unknown /v1/ path: 404 in OpenAI's own shape, which clients parse.
+        let (status, body, _) = routed(state_with(vec![]), "POST", "/v1/nope").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["code"], "unknown_url");
+        assert_eq!(body["error"]["message"], "Invalid URL (POST /v1/nope)");
+    }
+
+    /// A wrong method on a KNOWN route goes through the same tail refusal (handler.py's do_GET
+    /// answers a GET on a POST-only route with its JSON 405; do_POST answers an unknown path with
+    /// its 404), not axum's bare 405.
+    #[tokio::test]
+    async fn a_wrong_method_on_a_known_route_is_refused_like_handler_py() {
+        // A GET on the registered POST route /v1/chat/completions: the JSON 405, Allow: POST.
+        let (status, body, headers) = routed(state_with(vec![]), "GET", "/v1/chat/completions").await;
+        assert_eq!(status, 405);
+        assert_eq!(headers.get("Allow").and_then(|v| v.to_str().ok()), Some("POST"));
+        assert_eq!(
+            body["error"]["message"],
+            "/v1/chat/completions answers a POST, not a GET"
+        );
+
+        // A POST on the GET route /v1/models: an unknown /v1/ path in OpenAI's shape (do_POST's tail).
+        let (status, body, _) = routed(state_with(vec![]), "POST", "/v1/models").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["code"], "unknown_url");
+        assert_eq!(body["error"]["message"], "Invalid URL (POST /v1/models)");
+
+        // A POST on the GET route /health (not /v1/): a plain 404.
+        let (status, body, _) = routed(state_with(vec![]), "POST", "/health").await;
+        assert_eq!(status, 404);
+        assert_eq!(body, json!({"error": {"message": "not found"}}));
+    }
+
+    /// Send one request through the real router with the given request headers and read its status,
+    /// JSON body and response headers back.
+    async fn routed_with(
+        state: Arc<AppState>,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (u16, Value, axum::http::HeaderMap) {
+        use tower::ServiceExt; // for `oneshot`
+        let mut builder = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req = builder.body(Body::empty()).unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let headers = resp.headers().clone();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body, headers)
+    }
+
+    /// A CORS preflight is answered 204 with the CORS headers and no body, for a listed origin — and
+    /// it is never checked against the API key (handler.py's `do_OPTIONS`).
+    #[tokio::test]
+    async fn a_preflight_is_answered_with_the_cors_headers() {
+        let state = state_with_access("s3cret", "https://chat.example.com");
+        let (status, _, headers) = routed_with(
+            state,
+            "OPTIONS",
+            "/v1/chat/completions",
+            &[
+                ("Origin", "https://chat.example.com"),
+                ("Access-Control-Request-Headers", "authorization, content-type"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 204);
+        assert_eq!(
+            headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+        assert_eq!(
+            headers.get("access-control-allow-methods").and_then(|v| v.to_str().ok()),
+            Some("GET, POST, OPTIONS")
+        );
+        // The origin branch adds Vary: Origin.
+        assert_eq!(headers.get("vary").and_then(|v| v.to_str().ok()), Some("Origin"));
+        // The requested headers are echoed back.
+        assert_eq!(
+            headers.get("access-control-allow-headers").and_then(|v| v.to_str().ok()),
+            Some("authorization, content-type")
+        );
+        assert_eq!(
+            headers.get("access-control-expose-headers").and_then(|v| v.to_str().ok()),
+            Some("X-Request-Id")
+        );
+        assert_eq!(headers.get("content-length").and_then(|v| v.to_str().ok()), Some("0"));
+    }
+
+    /// The CORS headers ride an ordinary answer too, not only a preflight — test_live_usage.py asserts
+    /// them on `GET /v1/models`.
+    #[tokio::test]
+    async fn the_cors_headers_ride_an_ordinary_answer() {
+        let state = state_with_access("s3cret", "https://chat.example.com");
+        let (status, body, headers) = routed_with(
+            state,
+            "GET",
+            "/v1/models",
+            &[
+                ("Origin", "https://chat.example.com"),
+                ("Authorization", "Bearer s3cret"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["object"], "list");
+        assert_eq!(
+            headers.get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some("https://chat.example.com")
+        );
+        assert_eq!(headers.get("vary").and_then(|v| v.to_str().ok()), Some("Origin"));
+    }
+
+    /// With an API key set, a request that does not carry it (or carries the wrong one) is refused 401
+    /// in the OpenAI authentication_error shape; the right key passes. handler.py's `_authorized`.
+    #[tokio::test]
+    async fn the_api_key_is_required_once_it_is_set() {
+        let state = state_with_access("s3cret", "https://chat.example.com");
+
+        // No key on a non-public GET: 401.
+        let (status, body, _) = routed_with(state.clone(), "GET", "/v1/models", &[]).await;
+        assert_eq!(status, 401);
+        assert_eq!(body["error"]["type"], "authentication_error");
+        assert_eq!(body["error"]["message"], "missing or wrong API key");
+
+        // The wrong key: 401.
+        let (status, _, _) =
+            routed_with(state.clone(), "GET", "/v1/models", &[("Authorization", "Bearer wrong")]).await;
+        assert_eq!(status, 401);
+
+        // The right key as a Bearer token: passes.
+        let (status, body, _) =
+            routed_with(state.clone(), "GET", "/v1/models", &[("Authorization", "Bearer s3cret")]).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["object"], "list");
+
+        // The right key as the x-api-key header: passes.
+        let (status, _, _) =
+            routed_with(state.clone(), "GET", "/v1/models", &[("x-api-key", "s3cret")]).await;
+        assert_eq!(status, 200);
+
+        // A POST is checked too (do_POST authorises every POST): no key, 401.
+        let (status, _, _) = routed_with(state.clone(), "POST", "/v1/chat/completions", &[]).await;
+        assert_eq!(status, 401);
+    }
+
+    /// The page and its health checks are answered without a key even when one is set (handler.py's
+    /// public `do_GET` branches). `/health` is public here; `/v1/models` is not.
+    #[tokio::test]
+    async fn the_public_paths_are_answered_without_a_key() {
+        let state = state_with_access("s3cret", "https://chat.example.com");
+        // GET /health with no key: answered (public), not 401.
+        let (status, _, _) = routed_with(state, "GET", "/health", &[]).await;
+        assert_eq!(status, 200);
+    }
+
+    /// The raw response body as text — the documentation pages are HTML, which `routed`'s JSON parse
+    /// would read as `Null`.
+    async fn routed_text(state: Arc<AppState>, method: &str, uri: &str) -> String {
+        use tower::ServiceExt; // for `oneshot`
+        let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        let resp = build_router(state).oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// handler.py's OverHttp.test_the_server_answers_the_spec_and_the_pages: `/openapi.json` answers
+    /// the whole OpenAPI document, and `/docs` and `/redoc` render the pages that load it. The version
+    /// is the "0" fallback until the Router's build version lands.
+    #[tokio::test]
+    async fn the_server_answers_the_spec_and_the_pages() {
+        let state = state_with(vec![]);
+
+        // The API's own document.
+        let (status, body, headers) = routed(state.clone(), "GET", "/openapi.json").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["openapi"], "3.1.0");
+        assert_eq!(body["info"]["version"], "0"); // the engine build version lands with the Router
+        assert!(body["paths"]["/v1/chat/completions"].is_object());
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+
+        // The two pages render the spec by a relative URL and carry _html's frame-ancestors CSP.
+        for (path, marker) in [("/docs", "swagger-ui-bundle"), ("/redoc", "redoc.standalone")] {
+            let (status, _, headers) = routed_with(state.clone(), "GET", path, &[]).await;
+            assert_eq!(status, 200);
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("text/html; charset=utf-8")
+            );
+            assert!(
+                headers
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .starts_with("frame-ancestors 'self'"),
+                "{path} does not carry the frame-ancestors CSP"
+            );
+            let text = routed_text(state.clone(), "GET", path).await;
+            assert!(text.contains(marker), "{path} does not render {marker}");
+        }
+    }
+
+    /// handler.py's OverHttp.test_the_pages_need_no_key_but_the_api_does: the API's own document, its
+    /// two pages and the version stub are public even when a key is set; the keyed API is not.
+    #[tokio::test]
+    async fn the_pages_need_no_key_but_the_api_does() {
+        let state = state_with_access("k3y", "https://chat.example.com");
+        for path in ["/openapi.json", "/docs", "/redoc"] {
+            let (status, _, _) = routed_with(state.clone(), "GET", path, &[]).await;
+            assert_eq!(status, 200, "{path} should be answered without the key");
+        }
+        // The version stub is public too, and answers the KoboldCpp shape clients expect.
+        let (status, body, _) = routed_with(state.clone(), "GET", "/api/extra/version", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["result"], "KoboldCpp");
+        assert_eq!(body["version"], "1.122.1-basalt-raw");
+        // The keyed API without its key: 401.
+        let (status, _, _) = routed_with(state, "GET", "/v1/models", &[]).await;
+        assert_eq!(status, 401);
+    }
+
+    /// handler.py's console static surface over the real router: the shell at "/" and "/api-monitor",
+    /// the fonts and the web assets served by their type and cache control, and the 404s for a wrong
+    /// extension, a missing file and a path separator. The real files under serve/web/ are read.
+    #[tokio::test]
+    async fn the_console_and_its_assets_are_served() {
+        let state = state_with(vec![]);
+
+        // The console shell: index.html, as HTML.
+        for path in ["/", "/api-monitor"] {
+            let (status, _, headers) = routed_with(state.clone(), "GET", path, &[]).await;
+            assert_eq!(status, 200, "{path} should serve the console shell");
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                Some("text/html; charset=utf-8")
+            );
+            let text = routed_text(state.clone(), "GET", path).await;
+            assert!(text.contains("<html"), "{path} does not serve an HTML page");
+        }
+
+        // A font and a web asset, served by their type with their cache control.
+        let (status, _, headers) =
+            routed_with(state.clone(), "GET", "/fonts/geist-latin-wght.woff2", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("font/woff2")
+        );
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("max-age=86400")
+        );
+
+        let (status, _, headers) = routed_with(state.clone(), "GET", "/web/app.css", &[]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+
+        // The 404s: a wrong extension, a missing file, and a path separator.
+        for path in ["/web/notes.txt", "/web/nonexistent.css", "/fonts/OFL.txt", "/web/sub/app.css"] {
+            let (status, body, _) = routed(state.clone(), "GET", path).await;
+            assert_eq!(status, 404, "{path} should be a 404");
+            assert_eq!(body, json!({"error": {"message": "not found"}}));
+        }
+    }
+
+    /// test_salty_api.py::Routes.test_search_and_read: the docs search answers the
+    /// `{"results": [...]}` envelope whose hits carry exactly path/heading/snippet, and the docs
+    /// read answers one section of a page; the empty query, the paths escaping docs/ and the
+    /// unknown section are refused with the statuses `_salty` gives them. The real docs/ tree is
+    /// searched, as the Python test's server does.
+    #[tokio::test]
+    async fn the_docs_search_and_read_are_served() {
+        let state = state_with(vec![]);
+
+        // A search: 200 with at most TOP results, each a path/heading/snippet.
+        let (status, body, headers) = routed(state.clone(), "GET", "/api/docs/search?q=gpu-mode%20peer").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let results = body["results"].as_array().expect("results is a list");
+        assert!(results.len() <= crate::docs_api::TOP);
+        assert!(!results.is_empty(), "gpu-mode peer matches the real docs tree");
+        let hit = results[0].as_object().expect("a hit is an object");
+        assert_eq!(hit.len(), 3, "a hit carries exactly path, heading and snippet");
+        for key in ["path", "heading", "snippet"] {
+            assert!(results[0][key].is_string(), "a hit carries {key}");
+        }
+
+        // A read of one section: 200, the section's content, the read's own shape.
+        let (status, body, _) = routed(
+            state.clone(),
+            "GET",
+            "/api/docs/read?path=configuration/gpus.md&section=Peer%20mode",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["path"], "configuration/gpus.md");
+        assert_eq!(body["section"], "Peer mode");
+        assert_eq!(body["truncated"], false);
+        assert!(body["content"].as_str().unwrap().starts_with("## Peer mode"));
+
+        // The refusals `_salty` gives: an empty query, a path escaping docs/, an absolute path,
+        // an unknown section.
+        let (status, body, _) = routed(state.clone(), "GET", "/api/docs/search?q=").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "q is empty: give words to search for");
+
+        let (status, body, _) = routed(state.clone(), "GET", "/api/docs/read?path=..%2Fserve%2Fserver.py").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "path must be a .md file under docs/");
+
+        let (status, body, _) = routed(state.clone(), "GET", "/api/docs/read?path=%2Fetc%2Fpasswd").await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "path must be a .md file under docs/");
+
+        let (status, body, _) = routed(state.clone(), "GET", "/api/docs/read?path=running.md&section=zzz").await;
+        assert_eq!(status, 404);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("no section 'zzz' in running.md"),
+            "{}",
+            body["error"]["message"]
+        );
+    }
+
+    /// test_salty_api.py::Routes.test_auth: the docs routes are authorised like the other /api/
+    /// routes — 401 without the key, 200 with it. The gate does the check; these paths are not
+    /// public.
+    #[tokio::test]
+    async fn the_docs_routes_need_the_key_once_it_is_set() {
+        let state = state_with_access("secret", "https://chat.example.com");
+        for uri in ["/api/docs/search?q=peer", "/api/docs/read?path=running.md"] {
+            let (status, _, _) = routed_with(state.clone(), "GET", uri, &[]).await;
+            assert_eq!(status, 401, "{uri} should need the key");
+            let (status, _, _) =
+                routed_with(state.clone(), "GET", uri, &[("Authorization", "Bearer secret")]).await;
+            assert_eq!(status, 200, "{uri} should answer with the key");
+        }
+    }
+
+    // ---- The status surface: /status, /metrics, /slots, /v1/status ----
+
+    /// The idle service the status tests below share: one real service over the scripted engine.
+    fn idle_service_state() -> Arc<AppState> {
+        state_with_service(
+            "basalt",
+            Arc::new(RowEngine {
+                max_context: 4096,
+                alive: Some(true),
+            }),
+        )
+    }
+
+    /// test_status_endpoint.py's `test_idle_shows_no_phase`: an idle service reports no phase and
+    /// no generated tokens — the shown model's status body at rest.
+    #[tokio::test]
+    async fn the_status_endpoint_reports_an_idle_service() {
+        let (status, body, _) = routed(idle_service_state(), "GET", "/status").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["busy"], json!(false));
+        assert!(body["phase"].is_null(), "an idle service has no phase");
+        assert_eq!(body["generated"], json!(0));
+    }
+
+    /// The starting guard on the status routes: with no model registered, handler.py's `shown`
+    /// raises `ServerStarting` and `_starting` answers a 503 with `Retry-After` — on `/status`,
+    /// `/slots` and the JSON `/metrics`. `/v1/status` is the exception: Python's conditional
+    /// answers the `{"service": "basalt"}` placeholder with a 200.
+    #[tokio::test]
+    async fn the_status_routes_are_a_503_while_the_server_starts() {
+        let state = state_with(vec![]);
+        for path in ["/status", "/slots", "/metrics"] {
+            let (status, body, headers) = routed(state.clone(), "GET", path).await;
+            assert_eq!(status, 503, "{path} should be a 503 while starting");
+            assert_eq!(body["error"]["type"], json!("server_error"), "{path}");
+            assert_eq!(
+                headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()),
+                Some("5"),
+                "{path} should carry the Retry-After"
+            );
+        }
+        let (status, body, _) = routed(state, "GET", "/v1/status").await;
+        assert_eq!(status, 200, "/v1/status answers the placeholder, not the guard");
+        assert_eq!(body["service"], json!("basalt"));
+        assert_eq!(body["models"], json!([]));
+        assert!(body["engine"].is_null());
+        assert!(body["swap"].is_null());
+    }
+
+    /// test_metrics.py's `test_the_contract` (its stable figures): the JSON report of the shown
+    /// model states the engine and an idle live block.
+    #[tokio::test]
+    async fn the_metrics_endpoint_reports_the_shown_model() {
+        let (status, body, headers) = routed(idle_service_state(), "GET", "/metrics").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(body["engine"]["model"], json!("basalt"));
+        assert_eq!(body["engine"]["max_context"], json!(4096));
+        assert_eq!(body["live"]["queued"], json!(0));
+    }
+
+    /// An unknown `?model=` is a 404 on both paths — handler.py's "model not found"; a known one
+    /// answers its own report.
+    #[tokio::test]
+    async fn an_unknown_model_on_metrics_is_a_404() {
+        let state = idle_service_state();
+        for path in ["/metrics?model=nope", "/metrics?model=nope&format=prometheus"] {
+            let (status, body, _) = routed(state.clone(), "GET", path).await;
+            assert_eq!(status, 404, "{path}");
+            assert_eq!(body["error"]["message"], json!("model not found"), "{path}");
+        }
+        let (status, body, _) = routed(state.clone(), "GET", "/metrics?model=basalt").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["engine"]["model"], json!("basalt"));
+        let (status, _, headers) =
+            routed(state, "GET", "/metrics?model=basalt&format=prometheus").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some(prometheus::CONTENT_TYPE)
+        );
+    }
+
+    /// test_prometheus.py's scrape path at the endpoint: `?format=prometheus` answers the text
+    /// exposition with its content type and no-cache, and test_kv_metrics.py's
+    /// `test_both_refusal_reasons_read_zero_before_any`: both KV refusal reasons render zero
+    /// before any request.
+    #[tokio::test]
+    async fn the_metrics_endpoint_renders_prometheus_text() {
+        let state = idle_service_state();
+        let (status, _, headers) = routed(state.clone(), "GET", "/metrics?format=prometheus").await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some(prometheus::CONTENT_TYPE)
+        );
+        assert_eq!(
+            headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let text = routed_text(state, "GET", "/metrics?format=prometheus").await;
+        assert!(text.ends_with('\n'), "the exposition ends with a newline");
+        assert!(text.contains("# TYPE basalt_requests_running gauge"));
+        assert!(text
+            .contains("basalt_kv_refused_total{model_name=\"basalt\",reason=\"admit\"} 0"));
+        assert!(text
+            .contains("basalt_kv_refused_total{model_name=\"basalt\",reason=\"grow\"} 0"));
+    }
+
+    /// test_prometheus.py's `test_accept_header_negotiation` at the endpoint: a scraper's Accept
+    /// header reads the text exposition; a JSON client keeps JSON.
+    #[tokio::test]
+    async fn the_metrics_endpoint_negotiates_on_the_accept_header() {
+        let state = idle_service_state();
+        let (status, _, headers) = routed_with(
+            state.clone(),
+            "GET",
+            "/metrics",
+            &[("Accept", "text/plain;version=0.0.4")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some(prometheus::CONTENT_TYPE)
+        );
+        let (status, body, headers) =
+            routed_with(state, "GET", "/metrics", &[("Accept", "application/json")]).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert_eq!(body["engine"]["model"], json!("basalt"));
+    }
+
+    /// The slot rows: handler.py's `/slots` answers the shown model's rows as a JSON array.
+    #[tokio::test]
+    async fn the_slots_endpoint_answers_the_slot_rows() {
+        let (status, body, _) = routed(idle_service_state(), "GET", "/slots").await;
+        assert_eq!(status, 200);
+        assert!(body.is_array(), "the slot rows are a JSON array");
+    }
+
+    /// The `/v1/status` fold: the shown model's `v1_status` under the engine version, the model
+    /// list, the swap and the router's extra fields — with no registry, no startup block rides.
+    #[tokio::test]
+    async fn the_v1_status_endpoint_folds_the_router_state() {
+        let (status, body, _) = routed(idle_service_state(), "GET", "/v1/status").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["service"], json!("basalt"));
+        assert_eq!(body["models"][0]["id"], json!("basalt"));
+        assert!(body["swap"].is_null(), "no swap has run");
+        assert!(body["engine"].is_null(), "the test engine states no build");
+        assert!(body.get("startup").is_none(), "no registry is attached");
+    }
+
+    /// The API key gates the status routes like every non-public GET — handler.py's
+    /// `_authorized` on `do_GET`.
+    #[tokio::test]
+    async fn the_status_routes_carry_the_api_key() {
+        let state = state_with_access("secret", "https://chat.example.com");
+        for path in ["/status", "/metrics", "/slots", "/v1/status"] {
+            let (status, _, _) = routed_with(state.clone(), "GET", path, &[]).await;
+            assert_eq!(status, 401, "{path} should need the key");
+            let (status, _, _) = routed_with(
+                state.clone(),
+                "GET",
+                path,
+                &[("Authorization", "Bearer secret")],
+            )
+            .await;
+            assert_ne!(status, 401, "{path} should answer with the key");
+        }
+    }
+}
