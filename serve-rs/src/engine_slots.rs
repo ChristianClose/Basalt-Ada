@@ -215,7 +215,7 @@ pub fn check_bdone(
 /// Whether an INFO fact is set, the way Python reads it: `info_facts` coerces a numeric fact to an
 /// int, so a number is set when it is not zero and any other text is set when it is not empty.
 /// Python's `(self.info or {}).get(key)` truthiness in `EngineSlots._may_go_solo`.
-fn fact_set(info: &HashMap<String, String>, key: &str) -> bool {
+pub(crate) fn fact_set(info: &HashMap<String, String>, key: &str) -> bool {
     match info.get(key) {
         None => false,
         Some(value) => match crate::engine_lines::int_fact(value) {

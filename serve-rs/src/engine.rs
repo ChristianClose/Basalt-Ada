@@ -541,7 +541,7 @@ pub enum GenEvent {
 /// seam reports as the latest run's. One lock: Python's GIL serialises these reads and writes for
 /// free; here it is explicit.
 #[derive(Debug, Default)]
-struct RunFigures {
+pub(crate) struct RunFigures {
     /// Python's `self.last` (`process.py:337`): the most recent DONE's figures — the run's
     /// [`RunState`]; `None` until the first run completes (Python's `{}` reads as "no run yet").
     last: Option<RunState>,
@@ -569,6 +569,22 @@ struct RunFigures {
     windows: i64,
     /// Python's `tl.tokens` (`process.py:203-213`): the tokens those windows hold. Same story.
     tokens: i64,
+}
+
+impl RunFigures {
+    /// Python's `EngineBatch._count_window` (`process_batch.py:461`): a `BT` line delivered
+    /// `tokens` tokens — one more window of the batched run in progress, holding `tokens`.
+    pub(crate) fn count_window(&mut self, tokens: i64) {
+        self.windows += 1;
+        self.tokens += tokens;
+    }
+
+    /// Python's `EngineBatch._reset_windows` (`process_batch.py:29`): a request's batched run
+    /// starts, so the windows counted so far are no longer the run in progress'.
+    pub(crate) fn reset_windows(&mut self) {
+        self.windows = 0;
+        self.tokens = 0;
+    }
 }
 
 /// Python's `self.spawn` (`process.py:293`): the spawn configuration kept "to start it again" —

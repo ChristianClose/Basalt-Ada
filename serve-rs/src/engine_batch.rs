@@ -23,13 +23,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::engine_control::{monotonic_secs, WakeEvent};
+use crate::engine_control::{
+    attach_wake, monotonic_secs, LineQueue, ProgressDeadline, ProgressPump, PumpOutcome,
+    QueueEmpty, WakeEvent,
+};
 use crate::engine_lines::request_err;
-use crate::engine_run::{EngineProc, EngineRun, QueueItem};
-use crate::engine_solo::{SoloFailure, SoloFlow, HEARTBEAT_S, KILL_WAIT_S, SILENT_NOTE};
-use crate::engine_slots::{check_bdone, is_digit_word, SlotState, WaitEntry};
-use crate::engine_stats::{note_bdone, RunState, SlotDrafts};
+use crate::engine_run::{EngineProc, EngineRun, Queue, QueueItem};
+use crate::engine_solo::{SoloFailure, SoloFlow, SoloYield, HEARTBEAT_S, KILL_WAIT_S, SILENT_NOTE};
+use crate::engine_slots::{
+    check_bdone, fact_set, is_digit_word, RequestStamps, SlotState, WaitEntry, BDONE_WAIT_S,
+    YIELDS_MAX,
+};
+use crate::engine_stats::{note_bdone, PromptProgress, RunState, SlotDrafts};
 use crate::errors::RequestError;
+use crate::logprobs::{self as logprobs, PickToken};
 use crate::prompt::PromptText;
 
 /// The `PROMPT` payload handing the engine a text prompt: `PROMPT <byte-len><header-words>\n<body>`
@@ -321,6 +328,15 @@ pub struct BatchCtx<'a> {
     pub batch_progress: &'a dyn Fn() -> f64,
     /// The silence allowance, seconds (Python's `self.silence_s`); `0.0` waits forever.
     pub silence_s: f64,
+    /// The engine's `INFO` facts (Python's `self.info`): `solo_any_slot`, `slot0_solo`,
+    /// `continuous`, `prefill_yield_media`, `slot_context`, `text_prompt`. Read-only during a run.
+    pub info: &'a Mutex<HashMap<String, String>>,
+    /// The model's `--max-context` (Python's `self.max_context`): a slot's room default.
+    pub max_context: i64,
+    /// The engine's run figures (Python's `tl.windows`/`tl.tokens` through `_count_window`/
+    /// `_reset_windows`): the batched path counts a run's `BT` windows here, and
+    /// [`EngineFacts::window_stats`] reads them back.
+    pub run_figs: &'a Mutex<crate::engine::RunFigures>,
 }
 
 /// Python's `EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")`: the
@@ -1009,6 +1025,256 @@ pub fn release_slot_when_done(
         born,
         silence_s,
     })
+}
+
+/// Tokens the engine keeps free in a slot's context beyond prompt and answer (Python's
+/// `SLOT_MARGIN`, `process_batch.py:13`).
+pub const SLOT_MARGIN: i64 = 8;
+
+/// A [`LineQueue`] over the engine's shared [`Queue`]: the [`ProgressPump`] the batched path's
+/// control and slot loops drive. The queue's [`QueueItem::Wake`] sentinel (a cancel/stop that woke
+/// a blocked reader) carries no line, so it is consumed here and the wait continues — exactly the
+/// Python `_WAKE` the `_control` and slot loops skip.
+struct QueueLines {
+    q: Arc<Queue>,
+}
+
+impl LineQueue for QueueLines {
+    fn get(&mut self, timeout: f64) -> Result<Option<String>, QueueEmpty> {
+        let end = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                return Err(QueueEmpty);
+            }
+            match self.q.get_timeout(end - now) {
+                Ok(QueueItem::Line(line)) => return Ok(Some(line)),
+                Ok(QueueItem::Eof) => return Ok(None),
+                // Python's `_WAKE`: a cancel/stop woke the reader; skip it and keep waiting.
+                Ok(QueueItem::Wake) => continue,
+                Err(empty) => return Err(empty),
+            }
+        }
+    }
+
+    fn get_nowait(&mut self) -> Result<Option<String>, QueueEmpty> {
+        match self.q.get_nowait() {
+            Ok(QueueItem::Line(line)) => Ok(Some(line)),
+            Ok(QueueItem::Eof) => Ok(None),
+            // A wake carries no line: report the queue empty so the caller retries.
+            Ok(QueueItem::Wake) => Err(QueueEmpty),
+            Err(empty) => Err(empty),
+        }
+    }
+}
+
+/// Python's `self._ctl_mode`: which phase's control lines are being read. A solo run's `DONE` ends
+/// it; a batch admission's `BADM`/`BWAIT` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtlMode {
+    Solo,
+    Batch,
+}
+
+/// Python's `self._ctl_result`: how a control read ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CtlResult {
+    /// `("done", None)`: a solo run's DONE.
+    Done,
+    /// `("badm", cont)`: an admission's BADM; `cont` is true when the code word is `1` or `2`.
+    Badm { cont: bool },
+    /// `("wait",)`: an admission's BWAIT — no KV room, nothing ran.
+    Wait,
+}
+
+/// What a batch slot phase ends on (Python's `phase` variable): `None` once the engine is done with
+/// it, `Solo`/`Admit` while a read runs, `Slot` while the slot's windows stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    None,
+    Solo,
+    Admit,
+    Slot,
+}
+
+/// The request half of a batched run: the prompt and its handle, the sampling keys, the cap and the
+/// per-request figures — Python's `generate_batched` parameters and the `self.last`/`tl.state` the
+/// run folds its lines into.
+pub struct BatchRequest<'a> {
+    /// The prompt's token ids (Python's `ids` when not a [`PromptText`]).
+    pub ids: Vec<i64>,
+    /// The text prompt (Python's `ids` when it IS a [`PromptText`]); `None` for an ids prompt.
+    pub text: Option<&'a mut PromptText>,
+    /// The sampling keys rendered into the engine's sampling (Python's `sampling_keys`).
+    pub keys: String,
+    /// The answer cap (Python's `max_new`).
+    pub max_new: i64,
+    /// The embeddings handle (Python's `embeddings`); `Some` sends a `GENI`/`BGENI` line.
+    pub embeddings: Option<&'a str>,
+    /// The session whose conversation the slots keep (Python's `session`); `None` has no session.
+    pub session: Option<&'a str>,
+    /// Whether the session is pinned to one slot (Python's `pin_session`).
+    pub pin_session: bool,
+    /// The model's end-of-sequence ids (Python's `self.eos_ids()`).
+    pub eos_ids: Vec<i64>,
+    /// The per-request prompt-read state (Python's `tl.state`); the control loop folds PP/PL/RESUME
+    /// into it and `sync_resume` reads it.
+    pub progress: &'a mut PromptProgress,
+    /// The per-request run stats; its `last` is what the handler reports after the run (Python's
+    /// `self.last`).
+    pub last: &'a mut RunState,
+    /// The request's slot stamps (Python's `stamps`); `slot_hint`/`stamp_slot` read and write it.
+    pub stamps: Option<&'a mut RequestStamps>,
+}
+
+/// The owned mutable state a batched run carries between its phases — Python's `_generate_batched`
+/// locals. The request's borrows (`progress`/`last`/`text`/`stamps`) ride in [`BatchRequest`].
+struct Batched {
+    out: Vec<PickToken>,
+    pending: Vec<PickToken>,
+    extra: Vec<i64>,
+    meet: Vec<usize>,
+    epoch: Vec<usize>,
+    turns: HashSet<usize>,
+    handle: i64,
+    held_gen: u64,
+    cap_limit: i64,
+    eff_prompt: Option<i64>,
+    eff_cap_seen: bool,
+    resume_synced: bool,
+    slot: Option<usize>,
+    slot_gen: Option<u64>,
+    reserved: Option<usize>,
+    reserved_gen: Option<u64>,
+    solo_slot: Option<usize>,
+    run0: usize,
+    admit0: usize,
+    run_size: usize,
+    phase: Phase,
+    stop_sent: bool,
+    place: usize,
+    yields: usize,
+    solo_again: usize,
+    carry: [i64; 3],
+    first: Vec<i64>,
+    last0_gen: u64,
+    holding: bool,
+    born: u64,
+    ctl_result: Option<CtlResult>,
+    ctl_yielded: Option<(usize, i64)>,
+    ctl_erred: bool,
+    received: i64,
+}
+
+/// Python's `size()`: the held prompt's tokens plus the tokens an earlier run of this request
+/// generated.
+fn batched_size(n: usize, extra: &[i64]) -> usize {
+    n + extra.len()
+}
+
+/// Python's `meets()`: what each slot still covers of the prompt — nothing once the slot changed.
+fn batched_meets(state: &Batched, slot_epoch: &[usize]) -> Vec<usize> {
+    (0..state.meet.len())
+        .map(|b| {
+            let covers = state.epoch.get(b) == slot_epoch.get(b);
+            if covers {
+                state.meet[b]
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+/// Python's `note(slot)`: the slot now holds a start of the prompt — its own run's tokens.
+fn batched_note(state: &mut Batched, slot: usize, slot_held: &[usize], slot_epoch: &[usize]) {
+    if let (Some(m), Some(e)) = (slot_held.get(slot), slot_epoch.get(slot)) {
+        if slot < state.meet.len() {
+            state.meet[slot] = *m;
+            state.epoch[slot] = *e;
+        } else {
+            state.meet.resize(slot + 1, 0);
+            state.epoch.resize(slot + 1, 0);
+            state.meet[slot] = *m;
+            state.epoch[slot] = *e;
+        }
+    }
+}
+
+/// Python's `_read_moved` (`process_control.py:626`): the prompt read went past its high-water
+/// position, so the shared batch progress moves — a slot that waits behind the read gets a fresh
+/// deadline instead of expiring on an engine that is still reading.
+fn read_moved(ctx: &BatchCtx<'_>) {
+    ctx.run.state().lock().unwrap_or_else(|e| e.into_inner()).batch_progress = monotonic_secs();
+}
+
+/// Python's `sync_resume` (`process_batch.py:75`): fold the request's RESUME/cap/prompt figures
+/// into the answer cap and the effective figures, once per run. `base_out` is the tokens this
+/// request had generated before the read (`run0`/`admit0`).
+fn sync_resume(progress: &mut PromptProgress, state: &mut Batched, last: &mut RunState, base_out: usize) {
+    if state.resume_synced {
+        return;
+    }
+    let pp = progress.prompt_progress();
+    if pp.cap.is_none() && pp.prompt.is_none() {
+        return;
+    }
+    state.resume_synced = true;
+    if let Some(prompt) = pp.prompt {
+        // Python: `eff_prompt = max(1, int(pp["prompt"]) - base_out)`
+        state.eff_prompt = Some((prompt - base_out as i64).max(1));
+    }
+    if let Some(cap) = pp.cap {
+        state.cap_limit = state.cap_limit.min(base_out as i64 + cap);
+        state.eff_cap_seen = true;
+    }
+    progress.set_resume_effective(
+        state.eff_prompt,
+        if state.eff_cap_seen { Some(state.cap_limit) } else { None },
+    );
+    stamp_eff_last(state, last);
+}
+
+/// Python's `stamp_eff` (`process_batch.py:91`): record the effective cap/prompt on `last` once a
+/// fresh run has rebound it (Python's `self.last is not last0`, read as the durable generation).
+fn stamp_eff_last(state: &Batched, last: &mut RunState) {
+    if last.last_gen == state.last0_gen {
+        return; // `last is last0`: no fresh run has rebound it yet.
+    }
+    if state.eff_cap_seen {
+        last.last.effective_cap = Some(state.cap_limit);
+    }
+    if let Some(eff_prompt) = state.eff_prompt {
+        last.last.effective_prompt = Some(eff_prompt);
+    }
+}
+
+/// Python's `attach` (`process_batch.py:46`): the control lines are held, so re-hold the prompt if
+/// the engine restarted and re-read what its slots cover of it when the epoch moved on.
+fn attach(ctx: &BatchCtx<'_>, req: &mut BatchRequest<'_>, state: &mut Batched, do_match: bool) -> Result<(), SoloFailure> {
+    let cur_gen = ctx.gen.load(Ordering::SeqCst);
+    if state.held_gen != cur_gen {
+        // The engine restarted while this request waited: hold the prompt again.
+        let payload = match req.text.as_deref() {
+            Some(text) => prompt_payload(&text.body, &text.header_words()),
+            None => prompt_ids_payload(&req.ids, req.embeddings.is_some()),
+        };
+        let (handle, _n) = hold_prompt(ctx, &payload, req.text.as_deref_mut())?;
+        state.handle = handle;
+        state.held_gen = cur_gen;
+        state.meet = Vec::new();
+        state.epoch = Vec::new();
+        state.turns = HashSet::new();
+    }
+    let slot_epoch: Vec<usize> = ctx.slots.lock().unwrap_or_else(|e| e.into_inner()).epoch.clone();
+    if do_match && (state.meet.is_empty() || state.epoch != slot_epoch) {
+        let snap = slot_epoch.clone();
+        let (meet, turns) = meet(ctx, state.handle)?;
+        state.meet = meet;
+        state.turns = turns;
+        state.epoch = snap;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
