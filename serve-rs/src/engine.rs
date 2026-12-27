@@ -43,7 +43,7 @@ use crate::engine_run::{route, EngineProc, EngineRun, Route};
 use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
 };
-use crate::engine_stats::{PromptProgress, RunState};
+use crate::engine_stats::{ProgressState, PromptProgress, RunState};
 use crate::errors::{ControlFailure, ServerFailure};
 use crate::grammar::{GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY};
 use crate::logit_bias::REQUEST_KEY as BIAS_KEY;
@@ -513,6 +513,32 @@ pub enum GenEvent {
 // The engine process
 // ---------------------------------------------------------------------------
 
+/// The run figures the generate bridge persists when a run ends — Python's engine-level `last`,
+/// `progress` and `prefill_tok_s_mean` plus its thread-local `tl.state`, which this engine-level
+/// seam reports as the latest run's. One lock: Python's GIL serialises these reads and writes for
+/// free; here it is explicit.
+#[derive(Debug, Default)]
+struct RunFigures {
+    /// Python's `self.last` (`process.py:337`): the most recent DONE's figures — the run's
+    /// [`RunState`]; `None` until the first run completes (Python's `{}` reads as "no run yet").
+    last: Option<RunState>,
+    /// The durable rebind counter for `last`: Python rebinds `self.last` on every DONE, and the
+    /// service's staleness check compares generations (`service_finish`'s `before_gen` against
+    /// `fresh.last_gen`). Each completed run stamps the next generation onto what it persists.
+    last_gen: u64,
+    /// Python's `self.progress` (`process.py:343`): the engine-level `(read, total)` of the last
+    /// PP/PL line of any request; `None` until a run has read a prompt.
+    progress: Option<(i64, i64)>,
+    /// Python's `self.prefill_tok_s_mean` (`process.py:342`): the engine-level prefill mean from
+    /// the last PL line; `None` until a run has stated one.
+    prefill_tok_s_mean: Option<f64>,
+    /// Python's `tl.state` (`process.py:244`'s thread-local, exposed as `engine.prompt_progress()`):
+    /// the latest run's prompt-read state. Python keeps it thread-local — the request thread's own
+    /// read — so a read during a pass sees the previous pass's state until the pass completes; the
+    /// engine-level seam reports the latest run's. Empty until a PP/PL/RESUME line fills it.
+    prompt_state: ProgressState,
+}
+
 /// A running engine process. Cloning is cheap (an `Arc` bump) and hands out another handle to the same
 /// process, so request handlers can hold a stable reference without borrowing shared state across awaits.
 ///
@@ -556,6 +582,13 @@ pub struct Engine {
     /// Python's `unloaded` (`process.py:631`): the engine was explicitly unloaded, not crashed — the
     /// load path tells the two apart.
     unloaded: Arc<AtomicBool>,
+    /// The run figures the generate bridge persists when a run ends (Python's engine-level
+    /// `last`/`progress`/`prefill_tok_s_mean` and its thread-local `tl.state`).
+    run_figs: Arc<std::sync::Mutex<RunFigures>>,
+    /// Python's `self.gen` (`process.py:302`): the engine process's generation. Python increments it
+    /// at every activation (`_activate`, `process.py:497`); this engine is constructed once its
+    /// process is up, so it starts at 1, and a restart (the wider EngineControl port) would bump it.
+    gen: Arc<AtomicU64>,
 }
 
 impl Engine {
@@ -970,11 +1003,12 @@ fn reply_figures(line: &str) -> Map<String, Value> {
 // lifecycle exchange over the real child — the driver's checkpoint/restore with the SLEEP/WAKE
 // commands — and the state reads that go with it (`asleep`/`restore_s`/`death_note`). The unload
 // family (`supports_unload`/`unload`/`close`/`discard`/`reap`/`unloaded`) lands below too: the
-// QUIT/terminate/kill ladder over the real child. The live progress reads
-// (`last`/`gen`/`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`)
-// and the rest (`restart`/`apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with
-// the wider EngineControl port; until then the trait's defaults stand in, so an engine that cannot
-// be asked reads as "does not report it", exactly as Python's `getattr` defaults do.
+// QUIT/terminate/kill ladder over the real child. The run figures the generate bridge persists
+// (`last`/`gen`/`progress`/`prefill_tok_s_mean`/`prompt_progress`) land with it; `window_stats`
+// and `queue_depth` — the engine's slot and console machinery — and the rest (`restart`/
+// `apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with the wider EngineControl
+// port; until then the trait's defaults stand in, so an engine that cannot be asked reads as
+// "does not report it", exactly as Python's `getattr` defaults do.
 // ---------------------------------------------------------------------------
 impl EngineFacts for Engine {
     /// The context size the engine reported at READY (Python's `engine.max_context`).
@@ -1231,6 +1265,56 @@ impl EngineFacts for Engine {
         })
     }
 
+    /// Python's `getattr(engine, "last", None)` (`process.py:337`): the most recent DONE's figures —
+    /// the generate bridge persists each completed run's state, stamped with the durable rebind
+    /// generation. `None` until the first run completes.
+    fn last(&self) -> Option<RunState> {
+        self.run_figs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last
+            .clone()
+    }
+
+    /// Python's `getattr(engine, "gen", ...)` (`process.py:302`): the engine process's generation —
+    /// this engine reports the one activation it has had.
+    fn gen(&self) -> Option<i64> {
+        Some(self.gen.load(Ordering::SeqCst) as i64)
+    }
+
+    /// Python's `getattr(engine, "progress", None)` (`process.py:343`): the engine-level `(read,
+    /// total)` of the last PP/PL line of any request — the latest run's, `None` until a run has
+    /// read a prompt.
+    fn progress(&self) -> Option<(i64, i64)> {
+        self.run_figs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .progress
+    }
+
+    /// Python's `getattr(engine, "prefill_tok_s_mean", ...)` (`process.py:342`): the engine-level
+    /// prefill mean from the last PL line — the latest run's, `None` until a run has stated one.
+    fn prefill_tok_s_mean(&self) -> Option<f64> {
+        self.run_figs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prefill_tok_s_mean
+    }
+
+    /// Python's `engine.prompt_progress()` (`process.py:244`): the prompt-read state — Python keeps
+    /// it thread-local (the request thread's own read); this engine-level seam reports the latest
+    /// run's, so a read during a pass sees the previous pass's state until the pass completes. The
+    /// state is empty until a PP/PL/RESUME line fills it, as Python's `tl.state` is.
+    fn prompt_progress(&self) -> Option<ProgressState> {
+        Some(
+            self.run_figs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .prompt_state
+                .clone(),
+        )
+    }
+
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
     /// unload's accounting.
     fn pid(&self) -> Option<u32> {
@@ -1392,6 +1476,15 @@ impl Engine {
         let mut progress = PromptProgress::default();
         let mut last = RunState::default();
 
+        // Python's `_reset_read` at the run's start (`process_solo.py:95-97`): the engine-level
+        // progress figures are this run's from now on — a run's figures never carry the previous
+        // run's over.
+        {
+            let mut figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+            figs.progress = None;
+            figs.prefill_tok_s_mean = None;
+        }
+
         // A text prompt goes out as GENT and ids as GEN; `generate_once` resolves a text prompt to ids
         // first when the engine takes ids or the prompt carries embeddings.
         let (ids, text) = match &mut pass.prompt {
@@ -1424,7 +1517,25 @@ impl Engine {
             text_prompt: self.takes_text_prompt(),
         };
 
-        generate_once(&engine, request, pass.cancel, pass.stop_soon, emit)
+        let outcome = generate_once(&engine, request, pass.cancel, pass.stop_soon, emit);
+
+        // Python's `_parse_done` rebinds `self.last` on every DONE (`process.py:699`), and the
+        // engine-level progress figures are the run's (Python's `self.progress`/
+        // `self.prefill_tok_s_mean`, and its thread-local `tl.state` — this seam reports the latest
+        // run's). Persist them so `last()`/`gen()` and the status reads return real values, stamping
+        // the durable rebind generation the service's staleness check compares (`service_finish`'s
+        // `before_gen` against `fresh.last_gen`).
+        let mut figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+        if last.last_gen > 0 {
+            figs.last_gen += 1;
+            let mut state = last;
+            state.last_gen = figs.last_gen;
+            figs.last = Some(state);
+        }
+        figs.progress = progress.progress;
+        figs.prefill_tok_s_mean = progress.prefill_tok_s_mean;
+        figs.prompt_state = progress.prompt_progress();
+        outcome
     }
 }
 
@@ -1499,6 +1610,8 @@ pub async fn start(
         silent_note: Arc::new(std::sync::Mutex::new(None)),
         ended: Arc::new(AtomicBool::new(false)),
         unloaded: Arc::new(AtomicBool::new(false)),
+        run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+        gen: Arc::new(AtomicU64::new(1)),
     })
 }
 
@@ -1984,6 +2097,8 @@ mod tests {
             silent_note: Arc::new(std::sync::Mutex::new(None)),
             ended: Arc::new(AtomicBool::new(false)),
             unloaded: Arc::new(AtomicBool::new(false)),
+            run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+            gen: Arc::new(AtomicU64::new(1)),
         };
         (engine, sender)
     }
@@ -2042,6 +2157,8 @@ mod tests {
                 silent_note: Arc::new(std::sync::Mutex::new(None)),
                 ended: Arc::new(AtomicBool::new(false)),
                 unloaded: Arc::new(AtomicBool::new(false)),
+                run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+                gen: Arc::new(AtomicU64::new(1)),
             }
         };
 
@@ -2621,6 +2738,112 @@ while True:
                 "the discard gives no state back: the engine is not asleep"
             );
         }
+    }
+
+    /// A real python3 engine double that reports its prompt-read progress on the wire, as the real
+    /// engine does: `PP`/`PL` lines mid-prompt (feeding the engine-level `progress`/
+    /// `prefill_tok_s_mean` and the thread-local `tl.state`), then the token stream and the `DONE`
+    /// line carrying the reply's figures (the rebind Python's `_parse_done` makes). Unique file per
+    /// call for the same reason [`control_double`]'s is.
+    fn progress_double() -> std::path::PathBuf {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("basalt_progress_double_{count}.py"));
+        std::fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import sys
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+sys.stdin.readline()
+print("PP 40 140 12.5", flush=True)
+print("PL 140 140 25.0 5600.0", flush=True)
+print("T 65", flush=True)
+print("T 66", flush=True)
+print("DONE 2 140 25.0 25.0 length 0 0 0", flush=True)
+while sys.stdin.readline():
+    pass
+"#,
+        )
+        .expect("write the progress double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the progress double executable");
+        }
+        path
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_reports_its_run_figures_from_real_replies() {
+        let double = progress_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the progress double starts and reports READY");
+
+        // Nothing stated yet: `last`/`progress`/`prefill_tok_s_mean` are `None` (Python's `{}` and
+        // `None` before the first run), and the reported prompt state is the empty one.
+        assert!(EngineFacts::last(&engine).is_none());
+        assert_eq!(EngineFacts::gen(&engine), Some(1));
+        assert!(EngineFacts::progress(&engine).is_none());
+        assert!(EngineFacts::prefill_tok_s_mean(&engine).is_none());
+        assert_eq!(
+            EngineFacts::prompt_progress(&engine).unwrap_or_default(),
+            ProgressState::default()
+        );
+
+        // Serve one completion; the run's PP/PL/DONE lines persist the figures.
+        let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+        let ids = [1u32, 2, 3];
+        let mut pass = EnginePass {
+            prompt: PassPrompt::Ids(&ids),
+            cap: 8,
+            sampling: None,
+            cancel: &cancel,
+            stop_soon: None,
+            embeddings: None,
+            session: None,
+            stamps: None,
+            pin_session: false,
+        };
+        let mut tokens: Vec<i64> = Vec::new();
+        let mut emit = |item: SoloYield| -> SoloFlow {
+            if let SoloYield::Token(token) = item {
+                tokens.push(token.id);
+            }
+            SoloFlow::Continue
+        };
+        let result = EngineFacts::generate(&engine, &mut pass, &mut emit);
+        assert!(
+            result.is_ok(),
+            "the generate bridge failed: {result:?}"
+        );
+        assert_eq!(tokens, vec![65, 66]);
+
+        // The DONE line's figures are persisted as the engine's `last`, stamped with the durable
+        // rebind generation the service's staleness check compares (`before_gen`).
+        let last = EngineFacts::last(&engine).expect("the run's figures persisted");
+        assert_eq!(last.last_gen, 1, "the rebind generation is durable");
+        assert_eq!(last.last.generated, Some(2), "the reply's generated count");
+        assert_eq!(
+            last.last.prompt_tokens, Some(140),
+            "the reply's prompt count"
+        );
+        assert_eq!(last.last.finish.as_deref(), Some("length"));
+        assert_eq!(
+            last.read_ms, 25.0,
+            "the DONE's prompt-read ms, as Python folds it"
+        );
+        // The PP/PL lines filled the engine-level progress reads, as Python's `_note_read`/
+        // `_note_live` do: the last PL line put the prompt at 140 of 140 and stated the prefill.
+        assert_eq!(EngineFacts::progress(&engine), Some((140, 140)));
+        assert_eq!(EngineFacts::prefill_tok_s_mean(&engine), Some(5600.0));
+        // The thread-local `tl.state` the engine reports: the run's read, as Python's does.
+        let state = EngineFacts::prompt_progress(&engine).expect("the engine reports its state");
+        assert_eq!((state.read, state.total), (Some(140), Some(140)));
+        assert_eq!(state.ms, Some(25.0));
+        engine.shutdown().await;
     }
 
     // -- GENT construction --------------------------------------------------
