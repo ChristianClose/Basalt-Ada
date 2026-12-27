@@ -585,6 +585,13 @@ impl RunFigures {
         self.windows = 0;
         self.tokens = 0;
     }
+
+    /// Python's `self.progress = None` (`process_batch.py:27`): a batched request's start clears the
+    /// engine-level progress figure, so a concurrent `/slots` read sees the new request's first PP/PL
+    /// line and not the previous request's.
+    pub(crate) fn reset_progress(&mut self) {
+        self.progress = None;
+    }
 }
 
 /// Python's `self.spawn` (`process.py:293`): the spawn configuration kept "to start it again" —

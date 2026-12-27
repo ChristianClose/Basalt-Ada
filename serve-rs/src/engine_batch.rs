@@ -27,7 +27,7 @@ use crate::engine_control::{
     attach_wake, monotonic_secs, LineQueue, ProgressDeadline, ProgressPump, PumpOutcome,
     QueueEmpty, WakeEvent,
 };
-use crate::engine_lines::request_err;
+use crate::engine_lines::{int_fact, request_err};
 use crate::engine_run::{EngineProc, EngineRun, Queue, QueueItem};
 use crate::engine_solo::{SoloFailure, SoloFlow, SoloYield, HEARTBEAT_S, KILL_WAIT_S, SILENT_NOTE};
 use crate::engine_slots::{
@@ -1130,6 +1130,9 @@ pub struct BatchRequest<'a> {
 /// The owned mutable state a batched run carries between its phases — Python's `_generate_batched`
 /// locals. The request's borrows (`progress`/`last`/`text`/`stamps`) ride in [`BatchRequest`].
 struct Batched {
+    /// The held prompt's token count (Python's `n`, the `_hold_prompt` answer): `size()` is this
+    /// plus the tokens an earlier run of this request generated.
+    n: usize,
     out: Vec<PickToken>,
     pending: Vec<PickToken>,
     extra: Vec<i64>,
@@ -1275,6 +1278,1486 @@ fn attach(ctx: &BatchCtx<'_>, req: &mut BatchRequest<'_>, state: &mut Batched, d
         state.epoch = snap;
     }
     Ok(())
+}
+
+// ===========================================================================
+// The batched body: `generate_batched` (process_batch.py:19) and the inlined
+// `_control` generator (process_control.py:520).
+// ===========================================================================
+
+/// Python's `self._send(text)` (`process_control.py:501`): write a line to the engine's stdin; a
+/// gone pipe is the engine's death.
+fn send(ctx: &BatchCtx<'_>, text: &str) -> Result<(), SoloFailure> {
+    ctx.run
+        .write_stdin(&format!("{text}\n"))
+        .map_err(|_| died(ctx))
+}
+
+/// Whether the request carries an embeddings handle (Python's `embeddings`, a falsy value for none).
+fn has_embeddings(request: &BatchRequest<'_>) -> bool {
+    request.embeddings.map_or(false, |e| !e.is_empty())
+}
+
+/// Python's `can_yield()` (`process_batch.py:75`): a media prompt yields only when the engine says
+/// a prefill may yield media.
+fn can_yield(request: &BatchRequest<'_>, ctx: &BatchCtx<'_>) -> bool {
+    if !has_embeddings(request) {
+        return true;
+    }
+    ctx.info
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("prefill_yield_media")
+        .and_then(|value| int_fact(value))
+        == Some(1)
+}
+
+/// Python's `turns` set as a slice: `pick_slot`/`note_slot_choice` only test membership.
+fn sorted_turns(state: &Batched) -> Vec<usize> {
+    let mut turns: Vec<usize> = state.turns.iter().copied().collect();
+    turns.sort_unstable();
+    turns
+}
+
+/// Python's `while pending: t = pending.pop(0); out.append(t); yield t` — the token flush that
+/// follows every control-line event, with the `sync_resume` that precedes it when `sync_base` is
+/// given and the queue is not empty. `Err(())` is the consumer's GeneratorExit.
+fn flush_pending(
+    request: &mut BatchRequest<'_>,
+    state: &mut Batched,
+    sync_base: Option<usize>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+) -> Result<(), ()> {
+    if let Some(base) = sync_base {
+        if !state.pending.is_empty() {
+            sync_resume(request.progress, state, request.last, base);
+        }
+    }
+    while !state.pending.is_empty() {
+        let token = state.pending.remove(0);
+        state.out.push(token.clone());
+        if let SoloFlow::Stop = emit(SoloYield::Token(token)) {
+            return Err(());
+        }
+    }
+    Ok(())
+}
+
+/// Detaches a wake callback when it goes out of scope — Python's `_control` finally
+/// (`process_control.py:622`), which runs on every exit path including an early `?`.
+struct WakeDetach(Box<dyn Fn() + Send>);
+
+impl Drop for WakeDetach {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Python's `ask_yield` (`process_batch.py:345`) and the solo heartbeat's BYIELD
+/// (`process_batch.py:185`): a much shorter waiting request moves this read aside. The solo variant
+/// also reserves the slot the partial read waits in; `asked` (Python's `yield_sent`/`asked`) makes it
+/// happen once per read.
+fn byield(
+    ctx: &BatchCtx<'_>,
+    request: &BatchRequest<'_>,
+    state: &mut Batched,
+    mode: CtlMode,
+    asked: &mut bool,
+) -> Result<(), SoloFailure> {
+    let size = batched_size(state.n, &state.extra);
+    let eligible = match mode {
+        CtlMode::Solo => {
+            !*asked
+                && state.out.is_empty()
+                && can_yield(request, ctx)
+                && (state.yields as i64) < YIELDS_MAX
+                && {
+                    let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    st.shorter_waiting(size, if state.solo_slot.is_none() { 2 } else { 1 })
+                }
+        }
+        CtlMode::Batch => {
+            !*asked
+                && can_yield(request, ctx)
+                && (state.yields as i64) < YIELDS_MAX
+                && {
+                    let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    st.shorter_waiting(size, 1)
+                }
+        }
+    };
+    if !eligible {
+        return Ok(());
+    }
+    match mode {
+        CtlMode::Solo => {
+            // Python 187-195: the slot the partial read waits in, reserved on the first ask.
+            if state.solo_slot.is_none() {
+                let picked = {
+                    let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    let meets = batched_meets(state, &st.epoch);
+                    let turns = sorted_turns(state);
+                    let picked =
+                        st.pick_slot(&meets, size, request.session, request.pin_session, &turns, None);
+                    if let Some(slot) = picked {
+                        st.note_slot_choice(slot, &meets, size, request.session, &turns);
+                        st.busy[slot] = true;
+                        st.claim_slot(slot, request.session);
+                    }
+                    picked
+                };
+                if let Some(slot) = picked {
+                    state.reserved = Some(slot);
+                    state.reserved_gen = Some(ctx.gen.load(Ordering::SeqCst));
+                }
+            }
+            // Python 196-198: a solo run in a slot parks its read in that slot.
+            if let Some(slot) = state.reserved {
+                send(ctx, &format!("BYIELD {slot}"))?;
+                *asked = true;
+            }
+        }
+        CtlMode::Batch => {
+            // Python 349-350: the slot's own read gives way.
+            if let Some(slot) = state.slot {
+                send(ctx, &format!("BYIELD {slot}"))?;
+            }
+            *asked = true;
+        }
+    }
+    Ok(())
+}
+
+/// What a control read ends on (Python's `_control` returning): `Ended` at its terminator (DONE in
+/// solo, BADM/BWAIT in batch — `state.ctl_result` says which), `Left` at the consumer's
+/// GeneratorExit.
+enum ControlEnd {
+    Ended,
+    Left,
+}
+
+/// The consumer's answer to a heartbeat yield: `Stop` ends the read (Python's GeneratorExit).
+#[inline]
+fn left_on_stop(flow: SoloFlow) -> Option<ControlEnd> {
+    match flow {
+        SoloFlow::Stop => Some(ControlEnd::Left),
+        SoloFlow::Continue => None,
+    }
+}
+
+/// Python's `_control` generator (`process_control.py:520`), inlined together with its caller's
+/// per-yield body (`process_batch.py:176`/`351`): read a GEN/BGEN's control lines, flushing each
+/// token to the consumer and heartbeating. `mode` selects the solo/batch heartbeat's BYIELD;
+/// `stop_when` (solo only) sends STOP once it is true; `base_out` is the run's first output index
+/// for `sync_resume`.
+#[allow(clippy::too_many_arguments)]
+fn run_control(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    state: &mut Batched,
+    cancel: &Arc<WakeEvent>,
+    stop_soon: Option<&Arc<WakeEvent>>,
+    mode: CtlMode,
+    prompt_len: usize,
+    base_out: usize,
+    stop_when: Option<&dyn Fn() -> bool>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+) -> Result<ControlEnd, SoloFailure> {
+    // Python 525-532: the read's locals, the deadline, the pump and the wake callbacks.
+    let mut stopped = false;
+    let mut yield_sent = false;
+    let mut clock = ProgressDeadline::new(ctx.silence_s, prompt_len as i64);
+    let run = Arc::clone(ctx.run);
+    let lines = Arc::clone(run.lines());
+    let mut pump = ProgressPump::new(
+        QueueLines {
+            q: Arc::clone(&lines),
+        },
+        {
+            let run = Arc::clone(&run);
+            move || run.state().lock().unwrap_or_else(|e| e.into_inner()).batch_progress
+        },
+    );
+    let mut beat = monotonic_secs();
+    let mut lp: Option<(i64, f64, Vec<(i64, f64)>)> = None;
+    let _detach_cancel = WakeDetach(attach_wake(Some(Arc::clone(cancel)), &lines));
+    let _detach_stop = WakeDetach(attach_wake(stop_soon.map(Arc::clone), &lines));
+
+    loop {
+        // Python 535-540: stop_soon (solo only) and cancel stop the run once.
+        if !stopped && matches!(mode, CtlMode::Solo) {
+            if let Some(event) = stop_soon {
+                if event.is_set() {
+                    send(ctx, "STOP")?;
+                    stopped = true;
+                }
+            }
+        }
+        if !stopped && cancel.is_set() {
+            send(ctx, "STOP")?;
+            stopped = true;
+        }
+        match pump.next(&clock) {
+            Err(_passed) => {
+                // Python 543-545: the deadline passed — the engine lost step.
+                state.ctl_erred = true;
+                return Err(batch_timeout(
+                    ctx,
+                    "the engine stopped answering a batch admission or solo run",
+                ));
+            }
+            Ok(PumpOutcome::NoLine) => {
+                // Python 546-555: no line within the wait — the idle callback and a heartbeat only.
+                if !stopped && cancel.is_set() {
+                    send(ctx, "STOP")?;
+                    stopped = true;
+                }
+                if matches!(mode, CtlMode::Batch) {
+                    byield(ctx, request, state, CtlMode::Batch, &mut yield_sent)?;
+                }
+                if monotonic_secs() - beat >= HEARTBEAT_S {
+                    beat = monotonic_secs();
+                    byield(ctx, request, state, mode, &mut yield_sent)?;
+                    if let Some(end) = left_on_stop(emit(SoloYield::Heartbeat)) {
+                        return Ok(end);
+                    }
+                }
+                continue;
+            }
+            Ok(PumpOutcome::Eof) => {
+                // Python 560-561: the engine closed the stream.
+                return Err(died(ctx));
+            }
+            Ok(PumpOutcome::Line(line)) => {
+                beat = monotonic_secs();
+                pump.note_line(&clock);
+                if let Some(rest) = line.strip_prefix("P ") {
+                    // Python 562-564: the P line of the next T line.
+                    let fields: Vec<String> =
+                        rest.split_whitespace().map(str::to_string).collect();
+                    lp = logprobs::parse_line(&fields);
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("T ") {
+                    // Python 565-572: a token. A malformed id leaves the P line unconsumed (the
+                    // solo path's reading of Python's `int(line[2:])` raising).
+                    clock.token();
+                    if let Ok(tid) = rest.trim().parse::<i64>() {
+                        state.pending.push(logprobs::token(tid, lp.take()));
+                    }
+                    lp = None;
+                    if !stopped && (cancel.is_set() || stop_when.map_or(false, |when| when())) {
+                        send(ctx, "STOP")?;
+                        stopped = true;
+                    }
+                    // Python 178-183/352-357: flush this admission's tokens to the consumer.
+                    if flush_pending(request, state, Some(base_out), emit).is_err() {
+                        return Ok(ControlEnd::Left);
+                    }
+                    continue;
+                }
+                if line.starts_with("PP ") {
+                    // Python 573-584: a prompt-read progress line.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    if fields.len() >= 3 && is_digit_word(fields[1]) && is_digit_word(fields[2]) {
+                        request.progress.note_read(&fields);
+                        request.progress.prefill_tok_s_mean =
+                            if fields.len() >= 5 { fields[4].parse().ok() } else { None };
+                        let rate = request.progress.prefill_tok_s_mean.unwrap_or(0.0);
+                        if clock.pp(fields[1].parse().unwrap_or(0), rate) {
+                            read_moved(ctx);
+                        }
+                    }
+                    if !stopped && cancel.is_set() {
+                        send(ctx, "STOP")?;
+                        stopped = true;
+                    }
+                    byield(ctx, request, state, mode, &mut yield_sent)?;
+                    if let Some(end) = left_on_stop(emit(SoloYield::Heartbeat)) {
+                        return Ok(end);
+                    }
+                    continue;
+                }
+                if line.starts_with("PL ") {
+                    // Python 585-594: a live prompt-read progress line.
+                    request.progress.note_live(&line);
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    if fields.len() >= 3 && is_digit_word(fields[1]) && is_digit_word(fields[2]) {
+                        if clock.live(fields[1].parse().unwrap_or(0), Some(fields[2].parse().unwrap_or(0)))
+                        {
+                            read_moved(ctx);
+                        }
+                    }
+                    if !stopped && cancel.is_set() {
+                        send(ctx, "STOP")?;
+                        stopped = true;
+                    }
+                    byield(ctx, request, state, mode, &mut yield_sent)?;
+                    if let Some(end) = left_on_stop(emit(SoloYield::Heartbeat)) {
+                        return Ok(end);
+                    }
+                    continue;
+                }
+                if line.starts_with("RESUME ") {
+                    // Python 595-599: a reused-prefix line.
+                    request.progress.note_resume(&line);
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    if fields.len() > 1 && is_digit_word(fields[1]) {
+                        clock.resume(fields[1].parse().unwrap_or(0));
+                    }
+                    continue;
+                }
+                if line.starts_with("DONE") {
+                    // Python 600-602: a run's DONE folds into the request's stats.
+                    let progress = request.progress.prompt_progress();
+                    request.last.parse_done(&line, progress.cap, progress.prompt);
+                    // Python 619-621: solo mode ends the control read at DONE.
+                    if matches!(mode, CtlMode::Solo) {
+                        state.ctl_result = Some(CtlResult::Done);
+                        return Ok(ControlEnd::Ended);
+                    }
+                    continue;
+                }
+                if line.starts_with("BWAIT ") {
+                    // Python 603-605: no KV room for the admission now.
+                    state.ctl_result = Some(CtlResult::Wait);
+                    return Ok(ControlEnd::Ended);
+                }
+                if line.starts_with("BADM ") {
+                    // Python 606-611: the admission's BADM.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    state.ctl_result = Some(CtlResult::Badm {
+                        cont: fields.len() >= 3 && (fields[2] == "1" || fields[2] == "2"),
+                    });
+                    return Ok(ControlEnd::Ended);
+                }
+                if line.starts_with("YIELDED ") {
+                    // Python 612-615: the slot gave way — <slot> <tokens read>.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    if fields.len() >= 3 && is_digit_word(fields[1]) && is_digit_word(fields[2]) {
+                        state.ctl_yielded =
+                            Some((fields[1].parse().unwrap_or(0), fields[2].parse().unwrap_or(0)));
+                    }
+                    continue;
+                }
+                if line.starts_with("ERR") {
+                    // Python 616-618: the engine refused it and is idle.
+                    state.ctl_erred = true;
+                    return Err(SoloFailure::Request(request_err(
+                        line.get(4..).unwrap_or("").trim(),
+                        None,
+                    )));
+                }
+                // Any other line: ignored.
+            }
+        }
+    }
+}
+
+/// What a batch slot phase ends on: `Again` continues the request on the solo path (Python's
+/// `break` at `process_batch.py:502`), `Done` ends it (Python's `return` at `503`).
+enum SlotEnd {
+    Again,
+    Done,
+}
+
+/// Python's batch slot streaming loop (`process_batch.py:425`): read a slot's `BP`/`BT`/`BDONE`
+/// lines, delivering each window's tokens and ending the request at its BDONE.
+fn run_slot_phase(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    stop_soon: Option<&Arc<WakeEvent>>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    state: &mut Batched,
+    slot: usize,
+    slot_gen: u64,
+) -> Result<SlotEnd, SoloFailure> {
+    // Python 425-430: the slot read's locals, the deadline and the pump over the slot's own queue.
+    let mut going_solo = false;
+    let mut slot_lp: Vec<Option<(i64, f64, Vec<(i64, f64)>)>> = Vec::new();
+    let mut clock = ProgressDeadline::new(ctx.silence_s, 0);
+    let run = Arc::clone(ctx.run);
+    let q = Arc::clone(&run.queues().slot_q[slot]);
+    let mut pump = ProgressPump::new(
+        QueueLines { q },
+        {
+            let run = Arc::clone(&run);
+            move || run.state().lock().unwrap_or_else(|e| e.into_inner()).batch_progress
+        },
+    );
+    let mut beat = monotonic_secs();
+
+    loop {
+        // Python 432-434: stop_soon ends the windows under way, then BDONE.
+        if !state.stop_sent && !going_solo {
+            if let Some(event) = stop_soon {
+                if event.is_set() {
+                    send(ctx, &format!("BSTOP {slot}"))?;
+                    state.stop_sent = true;
+                }
+            }
+        }
+        match pump.next(&clock) {
+            Err(_passed) => {
+                // Python 437-439: the deadline passed — the engine lost step.
+                state.phase = Phase::None;
+                return Err(batch_timeout(
+                    ctx,
+                    &format!("the engine stopped answering batch slot {slot}"),
+                ));
+            }
+            Ok(PumpOutcome::NoLine) => {
+                // Python 440-447: no line within the wait — heartbeat/cancel only.
+                if cancel.is_set() && !state.stop_sent {
+                    send(ctx, &format!("BSTOP {slot}"))?;
+                    state.stop_sent = true;
+                }
+                if monotonic_secs() - beat >= HEARTBEAT_S {
+                    beat = monotonic_secs();
+                    if let SoloFlow::Stop = emit(SoloYield::Heartbeat) {
+                        return Ok(SlotEnd::Done);
+                    }
+                }
+                continue;
+            }
+            Ok(PumpOutcome::Eof) => {
+                // Python 450-452: the engine closed the stream.
+                state.phase = Phase::None;
+                return Err(died(ctx));
+            }
+            Ok(PumpOutcome::Line(line)) => {
+                beat = monotonic_secs();
+                pump.note_line(&clock);
+                if line.starts_with("BP ") {
+                    // Python 453-455: a kept pick's logprobs, ahead of its BT line.
+                    let fields: Vec<String> =
+                        line.split_whitespace().skip(2).map(str::to_string).collect();
+                    slot_lp.push(logprobs::parse_line(&fields));
+                    continue;
+                }
+                if line.starts_with("BT ") {
+                    // Python 456-475: a window of this slot's tokens.
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    let tokens = &fields[2.min(fields.len())..];
+                    state.received += tokens.len() as i64;
+                    clock.window(tokens.len() as i64);
+                    ctx.run_figs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .count_window(tokens.len() as i64);
+                    let lps = std::mem::take(&mut slot_lp);
+                    for (k, word) in tokens.iter().enumerate() {
+                        let tid: i64 = word.parse().unwrap_or(0);
+                        let lp = if k < lps.len() { lps[k].clone() } else { None };
+                        let token = logprobs::token(tid, lp);
+                        state.out.push(token.clone());
+                        if cancel.is_set() {
+                            // Python 466-470: the consumer can close partway through the window.
+                            if !state.stop_sent {
+                                send(ctx, &format!("BSTOP {slot}"))?;
+                                state.stop_sent = true;
+                            }
+                            continue;
+                        }
+                        if let SoloFlow::Stop = emit(SoloYield::Token(token)) {
+                            return Ok(SlotEnd::Done);
+                        }
+                    }
+                    // Python 472-475: alone now — continue solo.
+                    if !going_solo && !state.stop_sent && !cancel.is_set() {
+                        let info = ctx.info.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        let left = state.cap_limit - state.out.len() as i64;
+                        let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.may_go_solo(
+                            left,
+                            state.solo_again as i64,
+                            has_embeddings(request),
+                            &info,
+                        ) {
+                            send(ctx, &format!("BSTOP {slot}"))?;
+                            going_solo = true;
+                        }
+                    }
+                    continue;
+                }
+                if line.starts_with("BDONE ") {
+                    // Python 476-503: the slot's window ended.
+                    state.phase = Phase::None;
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    {
+                        let mut drafts = ctx.slot_drafts.lock().unwrap_or_else(|e| e.into_inner());
+                        note_bdone(&mut drafts, slot, &fields, wall_clock_secs());
+                    }
+                    request.last.bdone_last(&fields);
+                    check_bdone(
+                        slot,
+                        &fields,
+                        state.received,
+                        cancel.is_set(),
+                        state.stop_sent || going_solo,
+                    )
+                    .map_err(SoloFailure::Request)?;
+                    // Python 483-485: the slot holds the prompt and every token fed (all but the last).
+                    {
+                        let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                        let count = if state.received != 0 {
+                            batched_size(state.n, &state.extra) as i64 + state.received - 1
+                        } else {
+                            0
+                        };
+                        st.hold(slot, count, cancel.is_set());
+                        batched_note(state, slot, &st.held, &st.epoch);
+                        st.stamp_slot(request.stamps.as_deref_mut(), slot);
+                    }
+                    // Python 486-489: continue on the solo path when the engine cancelled it.
+                    let last_eos =
+                        state.out.last().map_or(false, |t| request.eos_ids.contains(&t.id));
+                    let soft = stop_soon.map_or(false, |e| e.is_set());
+                    let again = going_solo
+                        && fields.len() >= 4
+                        && fields[3] == "cancel"
+                        && !cancel.is_set()
+                        && (state.out.len() as i64) < state.cap_limit
+                        && !last_eos
+                        && !soft;
+                    request.last.carry_run(
+                        &mut state.carry,
+                        &mut state.first,
+                        state.last0_gen,
+                        !again,
+                    );
+                    if !again {
+                        stamp_eff_last(state, request.last);
+                        return Ok(SlotEnd::Done);
+                    }
+                    // Python 492-502: release the slot and continue solo with these tokens.
+                    if ctx.gen.load(Ordering::SeqCst) == slot_gen {
+                        let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                        st.used[slot] = wall_clock_secs();
+                        st.busy[slot] = false;
+                        ctx.slots_cv.notify_all();
+                    }
+                    state.slot = None;
+                    state.slot_gen = None;
+                    state.extra = state.out.iter().map(|t| t.id).collect();
+                    state.solo_again += 1;
+                    return Ok(SlotEnd::Again);
+                }
+                // Any other line: ignored.
+            }
+        }
+    }
+}
+
+/// The engine's answer to a heartbeat while waiting for the control lines: [`take_control`] with
+/// the consumer's yield wired in as its beat.
+fn take_control_now(
+    ctx: &BatchCtx<'_>,
+    cancel: &Arc<WakeEvent>,
+    plen: usize,
+    after_epoch: Option<usize>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+) -> Result<ControlTurn, SoloFailure> {
+    let mut beat = || emit(SoloYield::Heartbeat);
+    take_control(ctx, cancel, plen, after_epoch, &mut beat)
+}
+
+/// Python's `process_batch.py:552`'s `elif` branch: the BDONE is still to come, so the counts of the
+/// DONE before it are not this request's — drop them and the carried drafts.
+fn pop_draft_counts(last: &mut RunState) {
+    last.last.drafts_accepted = None;
+    last.last.drafts_offered = None;
+    last.last.windows = None;
+}
+
+/// What the solo phase (`process_batch.py:156`) ends on: `Finished` returns the request (Python's
+/// `return` at 227, or the consumer's GeneratorExit), `Continue` moves on to the admission loop.
+enum SoloPhaseEnd {
+    Finished,
+    Continue,
+}
+
+/// Python's solo phase (`process_batch.py:156`): a lone request runs solo (GEN/SGEN), reading its
+/// control lines and giving way to a much shorter waiting one. `Ok(SoloPhaseEnd::Finished)` ends the
+/// request; `Ok(SoloPhaseEnd::Continue)` falls through to the admission loop; `Err` is the engine's
+/// end.
+fn solo_phase(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    stop_soon: Option<&Arc<WakeEvent>>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    state: &mut Batched,
+) -> Result<SoloPhaseEnd, SoloFailure> {
+    // Python 157-161: the GEN/SGEN/GENI/SGENI head — a slot's conversation, else slot 0's.
+    let left = state.cap_limit - state.out.len() as i64;
+    let gk = gen_keys_with_gprompt(&request.keys, !state.out.is_empty(), state.n);
+    let r = gen_ref(state.handle, &state.extra);
+    let head = match (state.solo_slot, request.embeddings) {
+        (Some(solo_slot), Some(emb)) => format!("SGENI {solo_slot} {left}{gk} {emb}"),
+        (Some(solo_slot), None) => format!("SGEN {solo_slot} {left}{gk}"),
+        (None, Some(emb)) => format!("GENI {left}{gk} {emb}"),
+        (None, None) => format!("GEN {left}{gk}"),
+    };
+    // Python 162-166: a solo run reads the prompt at once.
+    request.progress.reset_read();
+    state.resume_synced = false;
+    send(ctx, &format!("{head} {r}"))?;
+    if let Some(stamps) = request.stamps.as_deref_mut() {
+        if stamps.admitted.is_none() {
+            stamps.admitted = Some(wall_clock_secs());
+        }
+    }
+    // Python 167-169: the run's first output index and size; the slot's hold is overwritten.
+    state.run0 = state.out.len();
+    state.run_size = batched_size(state.n, &state.extra);
+    if let Some(solo_slot) = state.solo_slot {
+        let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+        st.hold(solo_slot, 0, false);
+    }
+    // Python 170-172: the control read's mode and state.
+    state.phase = Phase::Solo;
+    state.ctl_result = None;
+    state.ctl_yielded = None;
+    state.ctl_erred = false;
+    // Python 173-175: a request waiting moves this one into a slot, if one can ever hold it.
+    let others = || {
+        let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+        st.waiting > 0
+    };
+    // Python 176-199: read the control lines; a consumer leaving ends the request.
+    let prompt_len = batched_size(state.n, &state.extra);
+    let base_out = state.run0;
+    match run_control(
+        ctx,
+        request,
+        state,
+        cancel,
+        stop_soon,
+        CtlMode::Solo,
+        prompt_len,
+        base_out,
+        Some(&others),
+        emit,
+    )? {
+        ControlEnd::Left => return Ok(SoloPhaseEnd::Finished),
+        ControlEnd::Ended => {}
+    }
+    // Python 200-207: DONE was read — fold the figures, flush the last tokens.
+    state.phase = Phase::None;
+    if state.ctl_yielded.is_none() {
+        let base = state.run0;
+        sync_resume(request.progress, state, request.last, base);
+    }
+    request.last.note_first_reused(&mut state.first, state.last0_gen);
+    if flush_pending(request, state, None, emit).is_err() {
+        return Ok(SoloPhaseEnd::Finished);
+    }
+    // Python 208-219: the slot the partial read waited in, or the release of one that did not give way.
+    let yielded_slot = state.ctl_yielded.map(|y| y.0);
+    if yielded_slot.is_some() && state.reserved.is_some() && yielded_slot == state.reserved {
+        // Python 209: the read gave way in the reserved slot — it becomes this request's slot.
+        let reserved = state.reserved.unwrap();
+        state.slot = Some(reserved);
+        state.slot_gen = state.reserved_gen;
+        state.reserved = None;
+        state.reserved_gen = None;
+    } else if state.reserved.is_some() {
+        // Python 210-219: did not give way — release the slot.
+        let reserved = state.reserved.unwrap();
+        if ctx.gen.load(Ordering::SeqCst) == state.reserved_gen.unwrap_or(0) {
+            let generated = state.out.len().saturating_sub(state.run0);
+            let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            st.solo_kept(
+                state.solo_slot,
+                state.run_size as i64,
+                generated,
+                cancel.is_set(),
+                wall_clock_secs(),
+            );
+            if let Some(solo_slot) = state.solo_slot {
+                batched_note(state, solo_slot, &st.held, &st.epoch);
+                st.stamp_slot(request.stamps.as_deref_mut(), solo_slot);
+            }
+            st.busy[reserved] = false;
+            ctx.slots_cv.notify_all();
+        }
+        state.reserved = None;
+        state.reserved_gen = None;
+    }
+    // Python 220-229: with no slot, the request is over unless it continues in a batch slot.
+    if state.slot.is_none() {
+        let finish = request.last.last.finish.clone();
+        let left = state.cap_limit - state.out.len() as i64;
+        let soft = stop_soon.map_or(false, |e| e.is_set());
+        let last_eos = state.out.last().map_or(false, |t| request.eos_ids.contains(&t.id));
+        let done = cancel.is_set()
+            || soft
+            || left <= 0
+            || finish
+                .as_deref()
+                .map_or(false, |f| f == "stop" || f == "length" || f == "error")
+            || (!state.out.is_empty() && last_eos);
+        if done {
+            request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, true);
+            stamp_eff_last(state, request.last);
+            return Ok(SoloPhaseEnd::Finished);
+        }
+        request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, false);
+        // Python 229: continues in a batch slot — the tokens it generated join the prompt's tail.
+        state.extra = state.out.iter().map(|t| t.id).collect();
+    }
+    Ok(SoloPhaseEnd::Continue)
+}
+
+/// What the admission loop (`process_batch.py:232`) ends on.
+enum AdmissionEnd {
+    /// Python's `break` at 412 with a continuing BADM — the request streams in the slot.
+    Cont,
+    /// Python's `break` at 412 with a non-continuing BADM — the request is over.
+    NotCont,
+    /// Python's `return` (cancel, or the room check with output) — the request is over.
+    Returned,
+    /// The consumer's GeneratorExit — the request is over.
+    Left,
+    /// The engine's end.
+    Err(SoloFailure),
+}
+
+/// Python's admission loop (`process_batch.py:230`) and its inner `finally` (413): pick a slot, take
+/// the control lines, advertise the request (BGEN), and read its admission. The inner finally (the
+/// ticket and the room place) runs on every exit, as Python's `finally` does.
+fn admission_phase(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    state: &mut Batched,
+) -> AdmissionEnd {
+    // Python 230: this request's place in the slot line.
+    let mut ticket: Option<usize> = None;
+    let mut end = AdmissionEnd::Returned;
+    'adm: loop {
+        // Python 233-283: with no slot, prefer the one holding this prompt's start, else the longest unused.
+        if state.slot.is_none() {
+            let mut refresh = false;
+            'pick: loop {
+                // Python 238-242: a slot whose held prefix went stale is refreshed before being picked.
+                {
+                    let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    let stale = st.order.iter().any(|&b| {
+                        !st.busy[b]
+                            && st.held[b] > 0
+                            && state.epoch.get(b).map_or(true, |&e| e != st.epoch[b])
+                    });
+                    if stale {
+                        refresh = true;
+                        break 'pick;
+                    }
+                }
+                // Python 244-275: join the room line, pick a slot, and go when the room allows.
+                let go = {
+                    let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    let ends = ctx.run.state().lock().unwrap_or_else(|e| e.into_inner()).slot_ends;
+                    let idle = !st.busy.iter().any(|&b| b);
+                    // Python 244-249: a request not yet entitled to ask holds no place in the line.
+                    if st.admission.room_may_ask(state.place, ends, idle) {
+                        if ticket.is_none() {
+                            let pinned = if request.pin_session {
+                                request.session.map(str::to_string)
+                            } else {
+                                None
+                            };
+                            ticket = Some(st.admission.join(pinned));
+                        }
+                    } else if let Some(t) = ticket {
+                        st.admission.leave(t);
+                        ticket = None;
+                    }
+                    // Python 250-264: pick the slot and go when the room allows.
+                    let cur_meets = batched_meets(state, &st.epoch);
+                    let size = batched_size(state.n, &state.extra);
+                    let turns = sorted_turns(state);
+                    let hint = st.slot_hint(request.stamps.as_deref());
+                    let picked =
+                        st.pick_slot(&cur_meets, size, request.session, request.pin_session, &turns, hint);
+                    let mut go = false;
+                    if let (Some(t), Some(slot)) = (ticket, picked) {
+                        let busy_sessions: HashSet<String> = st
+                            .order
+                            .iter()
+                            .copied()
+                            .filter(|&b| st.busy[b])
+                            .filter_map(|b| st.owner.get(&b).cloned())
+                            .collect();
+                        if st.admission.may_go(t, &busy_sessions) {
+                            st.note_slot_choice(slot, &cur_meets, size, request.session, &turns);
+                            st.busy[slot] = true;
+                            st.claim_slot(slot, request.session);
+                            state.slot = Some(slot);
+                            state.slot_gen = Some(ctx.gen.load(Ordering::SeqCst));
+                            st.admission.leave(t);
+                            ticket = None;
+                            ctx.slots_cv.notify_all();
+                            go = true;
+                        }
+                    }
+                    if go {
+                        go
+                    } else {
+                        state.slot = None;
+                        // Python 266-272: never wait for a slot holding the control lines.
+                        if state.holding {
+                            st.admitting = st.admitting.saturating_sub(1);
+                            ctx.ctl.release();
+                            state.holding = false;
+                            ctx.slots_cv.notify_all();
+                        }
+                        // Python 273: wait for a slot to end or a request to be admitted.
+                        let (_guard, _waited) = ctx
+                            .slots_cv
+                            .wait_timeout(st, Duration::from_secs(10))
+                            .unwrap_or_else(|e| e.into_inner());
+                        false
+                    }
+                };
+                if go {
+                    break 'pick;
+                }
+                // Python 274-275: cancelled while waiting for a slot.
+                if cancel.is_set() {
+                    end = AdmissionEnd::Returned;
+                    break 'adm;
+                }
+            }
+            // Python 276-283: a stale slot's match is re-read before asking again.
+            if refresh {
+                if !state.holding {
+                    let size = batched_size(state.n, &state.extra);
+                    match take_control_now(ctx, cancel, size, None, emit) {
+                        Ok(ControlTurn::Acquired) => {
+                            state.holding = true;
+                            state.born = ctx.gen.load(Ordering::SeqCst);
+                        }
+                        Ok(_) => {
+                            end = AdmissionEnd::Returned;
+                            break 'adm;
+                        }
+                        Err(e) => {
+                            end = AdmissionEnd::Err(e);
+                            break 'adm;
+                        }
+                    }
+                }
+                if let Err(e) = attach(ctx, request, state, true) {
+                    end = AdmissionEnd::Err(e);
+                    break 'adm;
+                }
+                continue 'adm;
+            }
+        }
+        // Python 284-293: waited for the slot — take the control lines again.
+        if !state.holding {
+            let size = batched_size(state.n, &state.extra);
+            match take_control_now(ctx, cancel, size, None, emit) {
+                Ok(ControlTurn::Acquired) => {
+                    state.holding = true;
+                    state.born = ctx.gen.load(Ordering::SeqCst);
+                }
+                Ok(_) => {
+                    end = AdmissionEnd::Returned;
+                    break 'adm;
+                }
+                Err(e) => {
+                    end = AdmissionEnd::Err(e);
+                    break 'adm;
+                }
+            }
+            let slot_gen = state.slot_gen.unwrap_or(0);
+            if let Err(e) = attach(ctx, request, state, slot_gen != state.born) {
+                end = AdmissionEnd::Err(e);
+                break 'adm;
+            }
+            // Python 290-293: the engine restarted while waiting — re-pick on the new generation.
+            if slot_gen != state.born {
+                state.slot = None;
+                state.slot_gen = None;
+                state.ctl_yielded = None;
+                continue 'adm;
+            }
+        }
+        // Python 294-310: gave way — the waiting requests go first, then ask again.
+        if let Some(yielded) = state.ctl_yielded {
+            let slot = state.slot.unwrap_or(0);
+            {
+                let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                st.hold(slot, yielded.1, false);
+                batched_note(state, slot, &st.held, &st.epoch);
+            }
+            state.ctl_yielded = None;
+            state.yields += 1;
+            release_control(ctx);
+            state.holding = false;
+            let ctl_epoch = {
+                let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                st.ctl_epoch
+            };
+            let size = batched_size(state.n, &state.extra);
+            match take_control_now(ctx, cancel, size, Some(ctl_epoch), emit) {
+                Ok(ControlTurn::Acquired) => {}
+                Ok(_) => {
+                    end = AdmissionEnd::Returned;
+                    break 'adm;
+                }
+                Err(e) => {
+                    end = AdmissionEnd::Err(e);
+                    break 'adm;
+                }
+            }
+            state.holding = true;
+            state.born = ctx.gen.load(Ordering::SeqCst);
+            let slot_gen = state.slot_gen.unwrap_or(0);
+            if let Err(e) = attach(ctx, request, state, slot_gen != state.born) {
+                end = AdmissionEnd::Err(e);
+                break 'adm;
+            }
+            // Python 308-310: the engine restarted while waiting — re-pick on the new generation.
+            if slot_gen != state.born {
+                state.slot = None;
+                state.slot_gen = None;
+                continue 'adm;
+            }
+        }
+        // Python 311-320: the slot's room, and the answer room this request leaves.
+        let slot = state.slot.unwrap_or(0);
+        let slot_ctx = {
+            let info = ctx.info.lock().unwrap_or_else(|e| e.into_inner());
+            let sc = info.get("slot_context").and_then(|v| int_fact(v)).unwrap_or(0);
+            if sc != 0 { sc } else { ctx.max_context }
+        };
+        let room = slot_ctx - batched_size(state.n, &state.extra) as i64 - SLOT_MARGIN;
+        let mut left = state.cap_limit - state.out.len() as i64;
+        if left < 1 || room < 1 {
+            // Python 314-319: no room — finish with what there is, or refuse.
+            if !state.out.is_empty() || left < 1 {
+                request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, true);
+                stamp_eff_last(state, request.last);
+                end = AdmissionEnd::Returned;
+                break 'adm;
+            }
+            end = AdmissionEnd::Err(SoloFailure::Request(RequestError::Overflow(
+                crate::errors::room_error(batched_size(state.n, &state.extra) as i64, slot_ctx),
+            )));
+            break 'adm;
+        }
+        left = left.min(room);
+        // Python 321-322: a slot's stale lines are dropped before its admission.
+        {
+            let q = Arc::clone(&ctx.run.queues().slot_q[slot]);
+            while q.get_nowait().is_ok() {}
+        }
+        // Python 323-330: advertise the request — a peer handing its prompt in joins the first admission.
+        let (more, r) = {
+            let st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let info = ctx.info.lock().unwrap_or_else(|e| e.into_inner());
+            let incoming = state.out.is_empty()
+                && fact_set(&info, "continuous")
+                && st.batch > 1
+                && ctx.prompt_lock.try_lock().is_err()
+                && st.busy.iter().filter(|&&b| b).count() == 1;
+            let more = if st.waiting > 0 || incoming { " more=1" } else { "" };
+            (more, gen_ref(state.handle, &state.extra))
+        };
+        let gk = gen_keys_with_gprompt(&request.keys, !state.out.is_empty(), state.n);
+        let head = match request.embeddings {
+            Some(emb) => format!("BGENI {slot} {left}{gk}{more} {emb}"),
+            None => format!("BGEN {slot} {left}{gk}{more}"),
+        };
+        // Python 331-343: the admission is sent; the slot's hold is overwritten.
+        request.progress.reset_read();
+        state.resume_synced = false;
+        state.admit0 = state.out.len();
+        if let Err(e) = send(ctx, &format!("{head} {r}")) {
+            end = AdmissionEnd::Err(e);
+            break 'adm;
+        }
+        let mut stamped = false;
+        if let Some(stamps) = request.stamps.as_deref_mut() {
+            if stamps.admitted.is_none() {
+                stamped = true;
+                stamps.admitted = Some(wall_clock_secs());
+            }
+        }
+        {
+            let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            st.hold(slot, 0, false);
+        }
+        state.phase = Phase::Admit;
+        state.ctl_result = None;
+        state.ctl_yielded = None;
+        state.ctl_erred = false;
+        // Python 345-360: read the admission's control lines (the batch mode's BYIELD is the idle callback).
+        let prompt_len = batched_size(state.n, &state.extra);
+        let base_out = state.admit0;
+        match run_control(
+            ctx,
+            request,
+            state,
+            cancel,
+            None,
+            CtlMode::Batch,
+            prompt_len,
+            base_out,
+            None,
+            emit,
+        ) {
+            Ok(ControlEnd::Left) => {
+                end = AdmissionEnd::Left;
+                break 'adm;
+            }
+            Ok(ControlEnd::Ended) => {}
+            Err(e) => {
+                end = AdmissionEnd::Err(e);
+                break 'adm;
+            }
+        }
+        // Python 361-394: no KV room now — the slot goes back and the request asks again once one ends.
+        if matches!(state.ctl_result, Some(CtlResult::Wait)) {
+            request.progress.reset_read();
+            state.phase = Phase::None;
+            if stamped {
+                if let Some(stamps) = request.stamps.as_deref_mut() {
+                    stamps.admitted = None;
+                }
+            }
+            {
+                let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                let ends = ctx.run.state().lock().unwrap_or_else(|e| e.into_inner()).slot_ends;
+                st.admission.room_refused(state.place, ends);
+                st.busy[slot] = false;
+                ctx.slots_cv.notify_all();
+            }
+            state.slot = None;
+            state.slot_gen = None;
+            release_control(ctx);
+            state.holding = false;
+            // Python 375-385: wait for the room, heartbeating; cancelled ends the request.
+            let mut beat = monotonic_secs();
+            loop {
+                {
+                    let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    let ends = ctx
+                        .run
+                        .state()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .slot_ends;
+                    let idle = !st.busy.iter().any(|&b| b);
+                    if st.admission.room_may_ask(state.place, ends, idle) {
+                        break;
+                    }
+                    let (_guard, _waited) = ctx
+                        .slots_cv
+                        .wait_timeout(st, Duration::from_secs(1))
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+                if cancel.is_set() {
+                    break;
+                }
+                if monotonic_secs() - beat >= HEARTBEAT_S {
+                    beat = monotonic_secs();
+                    if let SoloFlow::Stop = emit(SoloYield::Heartbeat) {
+                        end = AdmissionEnd::Left;
+                        break 'adm;
+                    }
+                }
+            }
+            if cancel.is_set() {
+                end = AdmissionEnd::Returned;
+                break 'adm;
+            }
+            // Python 386-393: a newer request may have pushed this prompt out — hold it again before asking.
+            if state.held_gen == ctx.gen.load(Ordering::SeqCst) {
+                let payload = match request.text.as_deref() {
+                    Some(text) => prompt_payload(&text.body, &text.header_words()),
+                    None => prompt_ids_payload(&request.ids, request.embeddings.is_some()),
+                };
+                let old = state.handle;
+                match hold_prompt(ctx, &payload, request.text.as_deref_mut()) {
+                    Ok((handle, _n)) => {
+                        state.handle = handle;
+                        let _ = send(ctx, &format!("PFREE {old}"));
+                    }
+                    Err(e) => {
+                        end = AdmissionEnd::Err(e);
+                        break 'adm;
+                    }
+                }
+            }
+            continue 'adm;
+        }
+        // Python 395-412: the admission's BADM — continue in the slot, or the request is over.
+        let cont = matches!(state.ctl_result, Some(CtlResult::Badm { cont: true }));
+        let yielded_here = !cont
+            && state.ctl_yielded.map_or(false, |y| y.0 == slot)
+            && !cancel.is_set();
+        if !yielded_here {
+            let base = state.admit0;
+            sync_resume(request.progress, state, request.last, base);
+        }
+        request.last.note_first_reused(&mut state.first, state.last0_gen);
+        state.phase = if cont { Phase::Slot } else { Phase::None };
+        // Python 403: count this admission's T before another request takes the control channel.
+        state.received =
+            state.out.len() as i64 - state.admit0 as i64 + state.pending.len() as i64;
+        if flush_pending(request, state, None, emit).is_err() {
+            end = AdmissionEnd::Left;
+            break 'adm;
+        }
+        // Python 408-409: gave way — retry after the shorter request.
+        if yielded_here {
+            continue 'adm;
+        }
+        // Python 410-411: gave way, then cancelled — not the next admission's.
+        if !cont && state.ctl_yielded.map_or(false, |y| y.0 == slot) {
+            state.ctl_yielded = None;
+        }
+        end = if cont { AdmissionEnd::Cont } else { AdmissionEnd::NotCont };
+        break 'adm;
+    }
+    // Python 413-418: the inner finally — the ticket and the room place go back.
+    {
+        let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = ticket {
+            st.admission.leave(t);
+        }
+        st.admission.room_leave(state.place);
+        ctx.slots_cv.notify_all();
+    }
+    end
+}
+
+/// Python's `_generate_batched` body (`process_batch.py:126`): the phase machine — solo while alone,
+/// a batch slot when others arrive, solo again when left alone. The outer `finally` (504) is run by
+/// [`run_request_body`], so every exit path keeps the engine and the server in step.
+fn run_phase_machine(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    stop_soon: Option<&Arc<WakeEvent>>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    state: &mut Batched,
+) -> Result<(), SoloFailure> {
+    // Python 127: the control lines are held — read what the slots cover of the prompt.
+    if let Err(e) = attach(ctx, request, state, true) {
+        return Err(e);
+    }
+    'outer: loop {
+        // Python 129-134: a request that let the control lines go takes them again.
+        if !state.holding {
+            let size = batched_size(state.n, &state.extra);
+            match take_control_now(ctx, cancel, size, None, emit)? {
+                ControlTurn::Acquired => {}
+                _ => return Ok(()),
+            }
+            state.holding = true;
+            state.born = ctx.gen.load(Ordering::SeqCst);
+            attach(ctx, request, state, true)?;
+        }
+        // Python 135-155: alone in a slot — run solo there when a slot can hold the prompt.
+        state.solo_slot = None;
+        let left = state.cap_limit - state.out.len() as i64;
+        let alone = {
+            let info = ctx.info.lock().unwrap_or_else(|e| e.into_inner());
+            let any_slot = fact_set(&info, "solo_any_slot");
+            let slot0_solo = fact_set(&info, "slot0_solo");
+            let continuous = fact_set(&info, "continuous");
+            let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let alone = !st.busy.iter().any(|&b| b)
+                && st.waiting == 0
+                && (any_slot || !slot0_solo)
+                && !continuous;
+            if alone && left > 1 && any_slot {
+                let solo_meets = batched_meets(state, &st.epoch);
+                let size = batched_size(state.n, &state.extra);
+                let turns = sorted_turns(state);
+                let hint = st.slot_hint(request.stamps.as_deref());
+                match st.pick_slot(&solo_meets, size, request.session, request.pin_session, &turns, hint) {
+                    None => false,
+                    Some(solo_slot) => {
+                        st.note_slot_choice(solo_slot, &solo_meets, size, request.session, &turns);
+                        st.busy[solo_slot] = true;
+                        st.claim_slot(solo_slot, request.session);
+                        state.reserved = Some(solo_slot);
+                        state.reserved_gen = Some(ctx.gen.load(Ordering::SeqCst));
+                        state.solo_slot = Some(solo_slot);
+                        true
+                    }
+                }
+            } else {
+                alone
+            }
+        };
+        // Python 156-229: the solo run.
+        if alone && left > 1 {
+            match solo_phase(ctx, request, cancel, stop_soon, emit, state)? {
+                SoloPhaseEnd::Finished => return Ok(()),
+                SoloPhaseEnd::Continue => {}
+            }
+        }
+        // Python 230-418: the admission loop and its inner finally.
+        match admission_phase(ctx, request, cancel, emit, state) {
+            AdmissionEnd::Cont => {}
+            AdmissionEnd::NotCont => {
+                request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, true);
+                stamp_eff_last(state, request.last);
+                return Ok(());
+            }
+            AdmissionEnd::Returned | AdmissionEnd::Left => return Ok(()),
+            AdmissionEnd::Err(e) => return Err(e),
+        }
+        // Python 419-420: the control lines go back before the slot streams.
+        release_control(ctx);
+        state.holding = false;
+        // Python 425-503: the slot streams this request's windows.
+        let slot = state.slot.unwrap_or(0);
+        let slot_gen = state.slot_gen.unwrap_or(0);
+        match run_slot_phase(ctx, request, cancel, stop_soon, emit, state, slot, slot_gen)? {
+            // Python 502: the engine cancelled it — continue on the solo path.
+            SlotEnd::Again => continue 'outer,
+            SlotEnd::Done => return Ok(()),
+        }
+    }
+}
+
+/// Python's outer `finally` (`process_batch.py:504`): the consumer left early or the run errored —
+/// keep the engine and the server in step. Drains the run's DONE/BADM, releases the control lines,
+/// the reserved slot and the batch slot.
+fn outer_finally(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    state: &mut Batched,
+) {
+    // Python 506-533: the drain, swallowing the engine's end.
+    let drain = (|| -> Result<(), SoloFailure> {
+        let mut phase = state.phase;
+        // Python 507-510: the engine gone, or it ended on the engine's ERR — nothing to drain.
+        if matches!(phase, Phase::Solo | Phase::Admit)
+            && (ctx.gen.load(Ordering::SeqCst) != state.born || !(ctx.alive)())
+        {
+            phase = Phase::None;
+        }
+        if matches!(phase, Phase::Solo | Phase::Admit) && state.ctl_erred {
+            phase = Phase::None;
+        }
+        let drained = matches!(phase, Phase::Solo | Phase::Admit);
+        let mut admit_line: Option<String> = None;
+        // Python 513-523: read this run's DONE (solo) or BADM/BWAIT (admit).
+        if phase == Phase::Solo {
+            send(ctx, "STOP")?;
+            drain_control(ctx, &["DONE"], Some(state.born), Some(&mut *request.last))?;
+        } else if phase == Phase::Admit {
+            send(ctx, "STOP")?;
+            admit_line = drain_control(ctx, &["BADM", "BWAIT"], Some(state.born), Some(&mut *request.last))?;
+            if let Some(line) = &admit_line {
+                if line.starts_with("BADM ") {
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    if fields.len() >= 3 && (fields[2] == "1" || fields[2] == "2") {
+                        let base = state.admit0;
+                        sync_resume(request.progress, state, request.last, base);
+                        // Python 521-522: the control drain can consume the admission token before BADM.
+                        state.received = (fields[2] == "1") as i64;
+                        phase = Phase::Slot;
+                    }
+                }
+            }
+        }
+        state.phase = phase;
+        // Python 524-531: a request that ran in earlier runs too — fold its figures.
+        if drained && phase != Phase::Slot {
+            let waited = admit_line.as_ref().map_or(false, |l| l.starts_with("BWAIT"))
+                || matches!(state.ctl_result, Some(CtlResult::Wait));
+            if !waited && state.ctl_yielded.is_none() {
+                let base = if phase == Phase::Solo { state.run0 } else { state.admit0 };
+                sync_resume(request.progress, state, request.last, base);
+            }
+            request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, true);
+            stamp_eff_last(state, request.last);
+        }
+        Ok(())
+    })();
+    let _drained = drain; // Python 532-533: `except EngineDied: pass`.
+
+    // Python 534-535: the control lines go back.
+    if state.holding {
+        release_control(ctx);
+    }
+    // Python 536-541: the reserved slot, kept if a solo run ended in it.
+    if let (Some(reserved), Some(reserved_gen)) = (state.reserved, state.reserved_gen) {
+        if ctx.gen.load(Ordering::SeqCst) == reserved_gen {
+            let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if state.solo_slot == Some(reserved) {
+                let generated = state.out.len().saturating_sub(state.run0);
+                st.solo_kept(
+                    state.solo_slot,
+                    state.run_size as i64,
+                    generated,
+                    cancel.is_set(),
+                    wall_clock_secs(),
+                );
+            }
+            st.busy[reserved] = false;
+            ctx.slots_cv.notify_all();
+        }
+    }
+    // Python 542-560: the batch slot — released when its BDONE comes, or freed now.
+    if let (Some(slot), Some(slot_gen)) = (state.slot, state.slot_gen) {
+        if ctx.gen.load(Ordering::SeqCst) == slot_gen {
+            if state.phase == Phase::Slot {
+                {
+                    let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    st.used[slot] = wall_clock_secs();
+                    st.hold(slot, 0, false);
+                }
+                let size = batched_size(state.n, &state.extra) as i64;
+                match release_slot_when_done(
+                    ctx,
+                    slot,
+                    Some(size),
+                    BDONE_WAIT_S,
+                    Some(cancel),
+                    slot_gen,
+                    Some(state.received),
+                ) {
+                    SlotRelease::Freed(Some(fields)) => {
+                        let fs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
+                        request.last.bdone_last(&fs);
+                        request.last.carry_run(&mut state.carry, &mut state.first, state.last0_gen, true);
+                        stamp_eff_last(state, request.last);
+                    }
+                    SlotRelease::Freed(None) => {
+                        pop_draft_counts(request.last);
+                        state.carry = [0, 0, 0];
+                    }
+                    SlotRelease::Background(bg) => {
+                        // Python 552-556 + the daemon thread: the BDONE is still to come.
+                        pop_draft_counts(request.last);
+                        state.carry = [0, 0, 0];
+                        std::thread::spawn(move || bg.run());
+                    }
+                }
+            } else {
+                let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+                st.used[slot] = wall_clock_secs();
+                st.busy[slot] = false;
+                ctx.slots_cv.notify_all();
+            }
+        }
+    }
+}
+
+/// Python's `EngineBatch.generate_batched` (`process_batch.py:19`): the batched request's entry —
+/// hold the prompt once, settle a counted prompt's cap, run the phase machine, and drop the prompt.
+/// An early-leaving consumer is STOPped/BSTOPped and drained by [`run_request_body`]'s outer finally.
+pub fn generate_batched(
+    ctx: &BatchCtx<'_>,
+    request: &mut BatchRequest<'_>,
+    cancel: &Arc<WakeEvent>,
+    stop_soon: Option<&Arc<WakeEvent>>,
+    emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+) -> Result<(), SoloFailure> {
+    // Python 22-23: the engine is gone — the request was not sent.
+    if !(ctx.alive)() {
+        return Err(SoloFailure::Died(
+            "the engine is unavailable; this request was not sent".to_string(),
+        ));
+    }
+    // Python 24-26: a fresh request clears the engine-level progress and window figures and the read.
+    ctx.run_figs.lock().unwrap_or_else(|e| e.into_inner()).reset_progress();
+    ctx.run_figs.lock().unwrap_or_else(|e| e.into_inner()).reset_windows();
+    request.progress.reset_read();
+    // Python 27-28: the prompt goes to the engine once, as a text it tokenizes or as ids.
+    let payload = match request.text.as_deref() {
+        Some(text) => prompt_payload(&text.body, &text.header_words()),
+        None => prompt_ids_payload(&request.ids, request.embeddings.is_some()),
+    };
+    let (handle, n) = hold_prompt(ctx, &payload, request.text.as_deref_mut())?;
+    let last0_gen = request.last.last_gen;
+    let mut state = Batched {
+        n: n as usize,
+        out: Vec::new(),
+        pending: Vec::new(),
+        extra: Vec::new(),
+        meet: Vec::new(),
+        epoch: Vec::new(),
+        turns: HashSet::new(),
+        handle,
+        held_gen: ctx.gen.load(Ordering::SeqCst),
+        cap_limit: request.max_new,
+        eff_prompt: None,
+        eff_cap_seen: false,
+        resume_synced: false,
+        slot: None,
+        slot_gen: None,
+        reserved: None,
+        reserved_gen: None,
+        solo_slot: None,
+        run0: 0,
+        admit0: 0,
+        run_size: 0,
+        phase: Phase::None,
+        stop_sent: false,
+        place: 0,
+        yields: 0,
+        solo_again: 0,
+        carry: [0, 0, 0],
+        first: Vec::new(),
+        last0_gen,
+        holding: false,
+        born: 0,
+        ctl_result: None,
+        ctl_yielded: None,
+        ctl_erred: false,
+        received: 0,
+    };
+    // Python 29-34: settle a counted prompt's cap, then run the phase machine.
+    let outcome = (|| -> Result<(), SoloFailure> {
+        if let Some(text) = request.text.as_deref_mut() {
+            request.max_new = text
+                .settle(n, request.max_new, ctx.max_context)
+                .map_err(|overflow| SoloFailure::Request(RequestError::Overflow(overflow)))?;
+            state.cap_limit = request.max_new;
+            // Python 31: a heartbeat after the settle.
+            if let SoloFlow::Stop = emit(SoloYield::Heartbeat) {
+                return Ok(());
+            }
+        }
+        // Python 112-125 + 126-503: the request's per-run state, then the phase machine.
+        let size = batched_size(state.n, &state.extra);
+        match take_control_now(ctx, cancel, size, None, emit)? {
+            ControlTurn::Acquired => {}
+            // Python 113-114: cancelled before the request was sent.
+            _ => return Ok(()),
+        }
+        state.holding = true;
+        state.born = ctx.gen.load(Ordering::SeqCst);
+        state.place = {
+            let mut st = ctx.slots.lock().unwrap_or_else(|e| e.into_inner());
+            st.admission.arrive()
+        };
+        request.last.read_ms = 0.0;
+        request.last.net_read = None;
+        run_phase_machine(ctx, request, cancel, stop_soon, emit, &mut state)
+    })();
+    // Python 36-42: the engine drops the held prompt.
+    if state.held_gen == ctx.gen.load(Ordering::SeqCst) && (ctx.alive)() {
+        let _ = send(ctx, &format!("PFREE {}", state.handle));
+    }
+    // Python 504-560: the outer finally — keep the engine and the server in step.
+    outer_finally(ctx, request, cancel, &mut state);
+    outcome
 }
 
 #[cfg(test)]
