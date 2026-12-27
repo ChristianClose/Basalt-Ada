@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
@@ -50,6 +51,7 @@ use crate::logprobs::REQUEST_KEY as LOGPROBS_KEY;
 use crate::service_core::{EngineFacts, EnginePass, PassPrompt};
 use crate::suspend;
 use crate::vision::VisionEngine;
+use crate::vram;
 
 /// How long to wait for the engine's READY line. A cold model load is not a hang, so this is generous; it
 /// mirrors `ENGINE_READY_S` in `serve/engine/process.py`.
@@ -533,6 +535,24 @@ pub struct Engine {
     pub can_stop: bool,
     /// The engine's `INFO` facts gathered during start-up.
     pub info: HashMap<String, String>,
+    /// Python's `sleep_lock` (`process.py:300`): the lifecycle exchanges — sleep, wake, unload,
+    /// close, discard — run one at a time. Python's lock is reentrant (discard takes it, then
+    /// unload, then close); this port models that reentrancy with locked inner methods, so the
+    /// lock itself is plain.
+    sleep_lock: Arc<std::sync::Mutex<()>>,
+    /// Python's `asleep` (`process_control.py:288`): the engine gave its VRAM back and is parked.
+    asleep: Arc<AtomicBool>,
+    /// Python's `parked` (`process_control.py:289`): the VRAM the driver moved out of each card at
+    /// sleep ({gpu: MiB}), handed to wake's vram_check; None where NVML could not read it.
+    parked: Arc<std::sync::Mutex<Option<HashMap<u32, u64>>>>,
+    /// Python's `restore_s` (`process_control.py:301`): the seconds the driver's state restore
+    /// took, as f64 bits.
+    restore_s: Arc<AtomicU64>,
+    /// Python's `silent_note` (`process_control.py:309`): why the engine last ended silently — the
+    /// death note the service prints.
+    silent_note: Arc<std::sync::Mutex<Option<String>>>,
+    /// Python's `ended` (`process.py:452`): the engine is over — a retirement, a failed wake, a close.
+    ended: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -786,6 +806,12 @@ const VRAM_TIMEOUT_S: f64 = 120.0;
 const TRIM_TIMEOUT_S: f64 = 300.0;
 const TRACE_TIMEOUT_S: f64 = 15.0;
 const CACHE_TIMEOUT_S: f64 = 300.0;
+/// Python's `sleep(timeout=120.0)` and `wake(timeout=120.0)` defaults
+/// (`process_control.py:271`, `:290`): the SLEEP and WAKE exchanges ride the VRAM family's reply
+/// shape and patience — the engine's expert cache moves out on SLEEP and back on WAKE, and the
+/// driver's state move rides with them.
+const SLEEP_TIMEOUT_S: f64 = 120.0;
+const WAKE_TIMEOUT_S: f64 = 120.0;
 
 impl Engine {
     /// Send one control command and collect the engine's reply line, as Python's `_vram_command` does:
@@ -883,6 +909,29 @@ impl Engine {
             })
         })
     }
+
+    /// Python's `with self.sleep_lock:` (`process.py:300`): the lifecycle exchanges — sleep, wake,
+    /// unload, close, discard — run one at a time. Python's lock is reentrant (discard takes it,
+    /// then unload, then close each take it again); this port models that reentrancy with locked
+    /// inner methods, so the lock itself is plain. A poisoned lock is Python's: the lock outlives
+    /// any panic that held it.
+    fn sleep_guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sleep_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Python's `_kill_silent` (`process.py:848`): end the child and wait for it, ignoring a child
+    /// already going or one that outlives the wait — `restart()`/`close()` handles one still
+    /// exiting. The `block_in_place` carries the child lock across the synchronous seam exactly as
+    /// [`EngineFacts::alive`] does.
+    fn kill_silent(&self) {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let mut child = self.child.lock().await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+            });
+        });
+    }
 }
 
 /// Parse the `key=value` figures off a control reply's words after its first, as Python's
@@ -914,10 +963,12 @@ fn reply_figures(line: &str) -> Map<String, Value> {
 //
 // The `generate` bridge below lands the production `EngineFacts::generate` (p4-engine-control): it
 // drives `engine_solo::generate_once` over the live engine, so the server serves a completion over a
-// real engine instead of the trait default's zero tokens. The mutating lifecycle commands
-// (`asleep`/`restart`/`reap`/`wake`/`apply_vram_reserve`/`restore_s`/`death_note`/`log_path`/
-// `exit_code`/`unloaded`/`load_status`), the live progress reads (`window_stats`/`progress`/
-// `queue_depth`/`prefill_tok_s_mean`/`prompt_progress`) and the `last`/`gen` figures follow with the
+// real engine instead of the trait default's zero tokens. The sleep/wake seam below lands the
+// lifecycle exchange over the real child — the driver's checkpoint/restore with the SLEEP/WAKE
+// commands — and the state reads that go with it (`asleep`/`restore_s`/`death_note`). The unload
+// family (`supports_unload`/`unload`/`close`/`discard`/`reap`/`unloaded`), the live progress reads
+// (`last`/`gen`/`window_stats`/`progress`/`queue_depth`/`prefill_tok_s_mean`/`prompt_progress`) and
+// the rest (`restart`/`apply_vram_reserve`/`log_path`/`exit_code`/`load_status`) follow with the
 // wider EngineControl port; until then the trait's defaults stand in, so an engine that cannot be
 // asked reads as "does not report it", exactly as Python's `getattr` defaults do.
 // ---------------------------------------------------------------------------
@@ -991,6 +1042,110 @@ impl EngineFacts for Engine {
     /// cgroup seam keeps the "cannot sleep" behaviour.
     fn can_sleep(&self) -> bool {
         suspend::available()
+    }
+
+    /// Python's `self.asleep` (`process_control.py:288`): the engine gave its VRAM back and is parked.
+    fn asleep(&self) -> bool {
+        self.asleep.load(Ordering::SeqCst)
+    }
+
+    /// Python's `EngineControl.sleep` (`process_control.py:271`): the SLEEP command gives the expert
+    /// cache's VRAM back, then the driver moves the rest of the engine's GPU state to host memory
+    /// and releases the VRAM. `ram_check` — asked once the cache is down — says why the rest would
+    /// not fit in RAM; on a refusal the engine wakes itself back and returns it, as it was.
+    fn sleep(&self, ram_check: &dyn Fn() -> Result<(), ControlFailure>) -> Result<(), ControlFailure> {
+        // Python: `with self.sleep_lock:`.
+        let _sleep_guard = self.sleep_guard();
+        // Python: `out = self._vram_command("SLEEP", timeout)` — the VRAM family's reply shape.
+        self.control_command("SLEEP", "SLEEP", VRAM_REPLY_PREFIX, SLEEP_TIMEOUT_S, true)?;
+        // Python: `why = ram_check() ...; held = None; if why is None: held = process_by_gpu;
+        //          why = suspend.suspend(...)`.
+        let mut why = ram_check().err();
+        let mut parked = None;
+        if why.is_none() {
+            let pid = self.pid().unwrap_or(0);
+            // What the driver is about to move out of VRAM, per card (Python's `vram.process_by_gpu`).
+            parked = vram::process_by_gpu(pid, None).map(|held| held.into_iter().collect());
+            why = suspend::suspend(pid as i32).map(ControlFailure::Refused);
+        }
+        if let Some(why) = why {
+            // Python: the engine wakes itself back, then the refusal is raised — a RamShort keeps
+            // its numbers, and so does its variant here.
+            self.control_command("WAKE", "WAKE", VRAM_REPLY_PREFIX, SLEEP_TIMEOUT_S, true)?;
+            return Err(why);
+        }
+        *self.parked.lock().unwrap_or_else(|e| e.into_inner()) = parked;
+        self.asleep.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Python's `EngineControl.wake` (`process_control.py:290`): the driver puts the GPU state back,
+    /// then the WAKE command refills the expert cache from RAM. `vram_check` — asked first — says
+    /// why the VRAM the state needs is not free (`WakeBlocked`: the engine untouched and still
+    /// asleep). When the GPU state or the caches cannot come back, the engine is ended here and its
+    /// death note is the failed wake, so the caller's load starts it again at once.
+    fn wake(
+        &self,
+        vram_check: &dyn Fn(Option<&HashMap<u32, u64>>) -> Option<String>,
+    ) -> Result<(), ServerFailure> {
+        // Python: `with self.sleep_lock:`.
+        let _sleep_guard = self.sleep_guard();
+        // Python: `why = vram_check(self.parked) if vram_check is not None else None`.
+        let parked = self.parked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(why) = vram_check(parked.as_ref()) {
+            return Err(ServerFailure::WakeBlocked(why));
+        }
+        // Python: `t = time.time(); why = suspend.resume(self.proc.pid);
+        //          self.restore_s = time.time() - t`.
+        let pid = self.pid().unwrap_or(0);
+        let started = std::time::Instant::now();
+        let why = suspend::resume(pid as i32);
+        self.restore_s
+            .store(started.elapsed().as_secs_f64().to_bits(), Ordering::SeqCst);
+        let mut why = why;
+        if why.is_none() {
+            // Python: the engine is awake and the WAKE command refills the caches. Its ValueError
+            // (an ERR reply) reads as the why that ends the engine below; its EngineDied family
+            // propagates — the engine is already retired by the command's own timeout path.
+            self.asleep.store(false, Ordering::SeqCst);
+            match self.control_command("WAKE", "WAKE", VRAM_REPLY_PREFIX, WAKE_TIMEOUT_S, true) {
+                Ok(_) => return Ok(()),
+                Err(ControlFailure::Refused(message)) => why = Some(message),
+                // Python catches `ValueError`: a RamShort's message is its `str()`.
+                Err(ControlFailure::Ram(ram)) => why = Some(ram.to_string()),
+                Err(ControlFailure::Engine(failure)) => return Err(failure),
+                // Unreachable: the VRAM family retires on a timeout, so Python raises EngineDied here.
+                Err(ControlFailure::Timeout(message)) => {
+                    return Err(ServerFailure::EngineDied(message));
+                }
+            }
+        }
+        // Python: `self.asleep = False; self.silent_note = f"waking the model failed ({why})";
+        //          self.ended = True; self._kill_silent(self.proc); raise EngineDied(why)`.
+        self.asleep.store(false, Ordering::SeqCst);
+        let why = why.unwrap_or_default();
+        *self.silent_note.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(format!("waking the model failed ({why})"));
+        self.ended.store(true, Ordering::SeqCst);
+        self.kill_silent();
+        Err(ServerFailure::EngineDied(why))
+    }
+
+    /// Python's `engine.restore_s`: the seconds the driver's state restore took; 0.0 until a wake.
+    fn restore_s(&self) -> f64 {
+        f64::from_bits(self.restore_s.load(Ordering::SeqCst))
+    }
+
+    /// Python's `engine.death_note()` (`process.py:567`): why the engine last ended. A silent note
+    /// — a retirement or a failed wake — is the answer; the Python then falls back to the engine's
+    /// log-file tail and exit status, which this engine's stderr ring does not retain, so it reads
+    /// "" until that port lands.
+    fn death_note(&self) -> String {
+        self.silent_note
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_default()
     }
 
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
@@ -1254,6 +1409,12 @@ pub async fn start(
         max_context,
         can_stop,
         info,
+        sleep_lock: Arc::new(std::sync::Mutex::new(())),
+        asleep: Arc::new(AtomicBool::new(false)),
+        parked: Arc::new(std::sync::Mutex::new(None)),
+        restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
+        silent_note: Arc::new(std::sync::Mutex::new(None)),
+        ended: Arc::new(AtomicBool::new(false)),
     })
 }
 
@@ -1354,12 +1515,19 @@ impl Engine {
         Ok(())
     }
 
-    /// Retire a wedged engine (Python's `EngineControl._retire`): a live child is ended now, so a late reply
-    /// cannot leave the command stream half-read. The `silent_note` this records awaits the wider
-    /// `EngineControl` port; until then the reason is not kept.
-    async fn retire(&self, _why: &str) {
+    /// Retire a wedged engine (Python's `EngineControl._retire`, `process_control.py:444`): the
+    /// engine is over, and a live child that carries no death note yet takes this reason as it —
+    /// retirement is the cause. The child is ended now, so a late reply cannot leave the command
+    /// stream half-read.
+    async fn retire(&self, why: &str) {
+        self.ended.store(true, Ordering::SeqCst);
         let mut child = self.child.lock().await;
         if matches!(child.try_wait(), Ok(None)) {
+            // Python: `not self.silent_note` — a death note already recorded stands.
+            let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
+            if note.is_none() {
+                *note = Some(format!("{why}; the engine was retired"));
+            }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
         }
@@ -1635,6 +1803,12 @@ mod tests {
             max_context: 0,
             can_stop: false,
             info,
+            sleep_lock: Arc::new(std::sync::Mutex::new(())),
+            asleep: Arc::new(AtomicBool::new(false)),
+            parked: Arc::new(std::sync::Mutex::new(None)),
+            restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
+            silent_note: Arc::new(std::sync::Mutex::new(None)),
+            ended: Arc::new(AtomicBool::new(false)),
         };
         (engine, sender)
     }
@@ -1686,6 +1860,12 @@ mod tests {
                 max_context,
                 can_stop: false,
                 info,
+                sleep_lock: Arc::new(std::sync::Mutex::new(())),
+                asleep: Arc::new(AtomicBool::new(false)),
+                parked: Arc::new(std::sync::Mutex::new(None)),
+                restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
+                silent_note: Arc::new(std::sync::Mutex::new(None)),
+                ended: Arc::new(AtomicBool::new(false)),
             }
         };
 
@@ -1935,16 +2115,32 @@ mod tests {
     }
 
     /// A python3 engine double that speaks the start-up handshake and then answers the control
-    /// commands the production engine's control seams send: TRIM/VRAM reply with their figures, TRACE
-    /// with a dump path, CACHE CLEAR with the emptied-cache figures, and it loops so several commands
-    /// can be driven in one test. As with `engine_double`, python3 with `flush=True` pushes every line
-    /// to the reader as it is written.
+    /// commands the production engine's control seams send: TRIM/VRAM reply with their figures,
+    /// SLEEP/WAKE with the VRAM family's reply shape, TRACE with a dump path, CACHE CLEAR with the
+    /// emptied-cache figures, and it loops so several commands can be driven in one test. It
+    /// initialises CUDA best-effort at start-up: a child that called `cuInit` is checkpointable, so
+    /// the sleep/wake seam can drive the real driver over it (a machine without libcuda keeps the
+    /// double alive and its sleep degrades, exactly as Python's does). As with `engine_double`,
+    /// python3 with `flush=True` pushes every line to the reader as it is written.
     fn control_double() -> std::path::PathBuf {
-        let path = std::env::temp_dir().join("basalt_control_double.py");
+        // A unique file per call: tests run in parallel, and rewriting a script another test is
+        // exec'ing fails with ETXTBSY ("Text file busy", os error 26).
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!("basalt_control_double_{count}.py"));
         std::fs::write(
             &path,
             r#"#!/usr/bin/env python3
+import ctypes
 import sys
+# Best-effort CUDA init: the sleep/wake seam checkpoints this process with the real driver, and a
+# child that never called cuInit reads CUDA_ERROR_NOT_INITIALIZED. A machine without libcuda keeps
+# the double alive; its sleep degrades, exactly as Python's does.
+try:
+    _cuda = ctypes.CDLL("libcuda.so.1")
+    _cuda.cuInit(0)
+except (OSError, AttributeError):
+    pass
 print("INFO batch_slots=0", flush=True)
 print("READY 4096 stop", flush=True)
 while True:
@@ -1955,6 +2151,9 @@ while True:
     if line.startswith("TRIM"):
         print("TRIM before_mib=1024 after_mib=2048", flush=True)
     elif line.startswith("VRAM"):
+        print("VRAM expert_slots=8 vram_free_mib=512", flush=True)
+    elif line in ("SLEEP", "WAKE"):
+        # Python's `_vram_command("SLEEP"/"WAKE")` reads the VRAM family's reply shape.
         print("VRAM expert_slots=8 vram_free_mib=512", flush=True)
     elif line == "TRACE":
         print("TRACE path=/tmp/basalt-trace.bin", flush=True)
@@ -2020,6 +2219,106 @@ while True:
         let cache = EngineFacts::clear_cache(&engine).expect("CACHE CLEAR is answered");
         assert_eq!(cache.get("conversations"), Some(&Value::from(3i64)));
         assert_eq!(cache.get("ram_mib"), Some(&Value::from(64i64)));
+
+        engine.shutdown().await;
+    }
+
+    /// The production `Engine` sleeps and wakes over a real process: SLEEP sends its command and the
+    /// driver checkpoints the child (its GPU state to host memory, the VRAM released), WAKE restores
+    /// the state and the command refills the caches — with the refusal paths Python's `sleep`/`wake`
+    /// define: a refused RAM check wakes the engine back, a blocked wake leaves it asleep, and a wake
+    /// whose state cannot come back ends the engine with its death note. This drives the real
+    /// `suspend` driver over the real child — the double initialised CUDA, so the driver can move its
+    /// state — on a runtime worker where each seam's `block_in_place` carries its blocking exchange.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_production_engine_sleeps_and_wakes_over_its_command_channel() {
+        let double = control_double();
+        let engine = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // The refusal path, on any machine: a RAM check that refuses leaves the engine as it was —
+        // the SLEEP went out, the WAKE-back came back, and the engine still answers.
+        let no_room = || -> Result<(), ControlFailure> {
+            Err(ControlFailure::Refused("the GPU state would not fit in RAM".to_string()))
+        };
+        let error = EngineFacts::sleep(&engine, &no_room)
+            .expect_err("the refused sleep wakes the engine back and returns the refusal");
+        assert!(matches!(error, ControlFailure::Refused(_)), "{error:?}");
+        assert!(!EngineFacts::asleep(&engine), "a refused sleep leaves the engine awake");
+        assert!(
+            EngineFacts::trim(&engine).is_ok(),
+            "the engine answers after the refused sleep"
+        );
+
+        if suspend::available() {
+            // The full cycle where the driver exists: the double initialised CUDA, so the driver
+            // moves its GPU state out on sleep and back on wake.
+            EngineFacts::sleep(&engine, &|| Ok(()))
+                .expect("the driver suspends the double");
+            assert!(EngineFacts::asleep(&engine), "the engine is asleep");
+            assert_eq!(
+                EngineFacts::alive(&engine),
+                Some(true),
+                "a sleeping engine still runs: its state is in host memory"
+            );
+
+            // The blocked wake: the VRAM its state needs is not free, and the engine is untouched.
+            let blocked = EngineFacts::wake(&engine, &|_parked| {
+                Some("pid 999 holds the VRAM".to_string())
+            })
+            .expect_err("the wake is blocked");
+            assert!(matches!(blocked, ServerFailure::WakeBlocked(_)), "{blocked:?}");
+            assert!(
+                EngineFacts::asleep(&engine),
+                "a blocked wake leaves the engine asleep"
+            );
+
+            // The wake that comes back: the driver's time is recorded, the caches refill, and the
+            // engine answers after — the command channel survived the checkpoint.
+            EngineFacts::wake(&engine, &|_parked| None).expect("the driver restores the state");
+            assert!(!EngineFacts::asleep(&engine), "the engine is awake");
+            assert!(EngineFacts::restore_s(&engine) > 0.0, "the restore time is recorded");
+            assert!(
+                EngineFacts::trim(&engine).is_ok(),
+                "the engine answers after the wake"
+            );
+        } else {
+            // A machine without the driver degrades exactly as Python's does: the SLEEP exchange ran,
+            // the driver refused, and the engine woke itself back — asleep was never set.
+            let error = EngineFacts::sleep(&engine, &|| Ok(()))
+                .expect_err("the driver cannot suspend here");
+            assert!(!EngineFacts::asleep(&engine), "a failed suspend leaves the engine awake");
+            assert!(
+                EngineFacts::trim(&engine).is_ok(),
+                "the engine answers after the failed sleep"
+            );
+        }
+
+        // The failed wake, on any machine: an engine that never slept has no GPU state to restore —
+        // the driver refuses, the engine is ended, and its death note is the failed wake (Python's
+        // `wake` failure path), exactly as a state that cannot come back ends it.
+        let other = start(&double, &[], None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("a second engine double starts");
+        let died = EngineFacts::wake(&other, &|_parked| None)
+            .expect_err("a wake with no GPU state to restore fails");
+        assert!(matches!(died, ServerFailure::EngineDied(_)), "{died:?}");
+        let note = EngineFacts::death_note(&other);
+        assert!(
+            note.starts_with("waking the model failed"),
+            "the death note is the failed wake: {note}"
+        );
+        assert_eq!(
+            EngineFacts::alive(&other),
+            Some(false),
+            "the failed wake ended the engine"
+        );
+        assert!(!EngineFacts::asleep(&other), "the failed wake leaves the engine not asleep");
+        assert!(
+            EngineFacts::restore_s(&other) > 0.0,
+            "the failed wake still records the driver's time"
+        );
 
         engine.shutdown().await;
     }
