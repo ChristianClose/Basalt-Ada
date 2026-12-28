@@ -20,7 +20,7 @@ use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, ServerFailure, MODEL_BUSY_MESSAGE};
 use crate::monitor::{Monitor, MonitorHost};
 use crate::prompt::{PromptText, PromptTokenizer};
-use crate::router::RouterUnit;
+use crate::router::{RouterUnit, TotalsResetError};
 use crate::service_core::{CoreTokenizer, LoadKind, Outcome, ServiceCore};
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
@@ -385,6 +385,22 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// `v1_status` reports read through.
     fn set_telemetry(&self, sampler: Option<Arc<Telemetry>>) {
         *self.telemetry.lock().unwrap() = sampler;
+    }
+
+    /// Python's `/api/pricing` (handler.py:707-731) over this service: the price updates applied
+    /// under `status_lock`, the totals file rewritten when one is configured, and the totals body
+    /// answered — the core carries the whole decision ([`ServiceCore::set_pricing`]).
+    fn set_pricing(&self, updates: &[(String, Option<f64>)]) -> Value {
+        let mut core = self.core.lock().unwrap();
+        Value::Object(core.set_pricing(updates))
+    }
+
+    /// Python's `/api/totals-reset` (handler.py:733-745) over this service: the totals file moved
+    /// aside, the counts zeroed and the window restarted — the core carries the whole decision
+    /// ([`ServiceCore::reset_totals`]).
+    fn reset_totals(&self) -> Result<Value, TotalsResetError> {
+        let mut core = self.core.lock().unwrap();
+        core.reset_totals()
     }
 
     /// The model's `/metrics` report (Python's `svc.metrics()`). The hardware sampler: Python

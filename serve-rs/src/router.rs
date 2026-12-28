@@ -188,6 +188,16 @@ pub enum TurnState {
     Left,
 }
 
+/// Why `/api/totals-reset` could not reset (Python's missing-totals 400 and its uncaught
+/// `OSError`, handler.py:736-738).
+#[derive(Debug)]
+pub enum TotalsResetError {
+    /// No totals file is configured (Python's `if not shown.totals_path`).
+    NoFile,
+    /// The reset's file move failed (Python's uncaught `OSError`).
+    Io(String),
+}
+
 /// The seam the router's turn rules read a model through. Python reads Service attributes with
 /// `getattr` fallbacks; the Service implements this and the rule stays in the router.
 pub trait RouterUnit: Send + Sync {
@@ -472,6 +482,26 @@ pub trait RouterUnit: Send + Sync {
     /// its reports read the machine block off the real sampler.
     fn set_telemetry(&self, _sampler: Option<Arc<Telemetry>>) {
         let _ = _sampler;
+    }
+
+    // The console's costing controls: Python's `/api/pricing` (handler.py:707) sets the shown
+    // model's prices and answers the totals body, `/api/totals-reset` (handler.py:733) moves its
+    // totals file aside and restarts the window. The defaults state an empty totals and no file:
+    // a unit without a service carries neither, and the routes then report nothing.
+
+    /// Set the shown model's prices and answer the totals body (Python's `/api/pricing`,
+    /// handler.py:707-731): the updates applied under `status_lock`, the totals file rewritten,
+    /// and the totals with their prices folded in. The default states an empty totals.
+    fn set_pricing(&self, _updates: &[(String, Option<f64>)]) -> Value {
+        let _ = _updates;
+        Value::Object(Map::new())
+    }
+
+    /// Reset the shown model's costing window (Python's `/api/totals-reset`, handler.py:733-745):
+    /// the current totals file moved aside, the counts zeroed, the window restarted and the file
+    /// rewritten; the answer names the file the old window went to. The default states no file.
+    fn reset_totals(&self) -> Result<Value, TotalsResetError> {
+        Err(TotalsResetError::NoFile)
     }
 
     // The raw request operations: the raw routes render and count through a model's service. The

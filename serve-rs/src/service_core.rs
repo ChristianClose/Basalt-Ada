@@ -45,6 +45,7 @@ use crate::live::LiveRequest;
 use crate::prompt::PromptText;
 use crate::prometheus::PromStats;
 use crate::qwen4::{effort_kwargs, EffortChoice};
+use crate::router::TotalsResetError;
 use crate::service_finish::{HistoryRow, LiveEntry, RequestCtx, RequestStatus, SlotLast, WaitingRow};
 use crate::service_status::BestBook;
 
@@ -57,7 +58,7 @@ use crate::service_turn::{Fifo, VramQueue};
 use crate::structured::{anthropic_format, check_format};
 use crate::text::{control_literals, stop_strings, ByteTokenizer, ControlSource, Detokenizer, DetokSource};
 use crate::tool_calls::forced_call;
-use crate::totals::{totals_add_saved, totals_load_file, totals_with_cost, totals_write_file};
+use crate::totals::{totals_add_saved, totals_load_file, totals_reset_file, totals_with_cost, totals_write_file};
 use crate::vision::Vision;
 
 // ─── Constants (mirrors of the Python module) ────────────────────────────────
@@ -1734,6 +1735,85 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
                 }
             }
         }
+    }
+
+    /// Python's `/api/pricing` (handler.py:707-731) over this service: the price updates applied
+    /// under `status_lock` (a null price is Python's `None`, costing at zero —
+    /// serve/totals.py:130-132), the totals file rewritten when one is configured
+    /// (`if shown.totals_path`), and the totals body Python's `_json` answers — the window's
+    /// counts with the prices and the computed cost folded in.
+    pub fn set_pricing(&mut self, updates: &[(String, Option<f64>)]) -> Map<String, Value> {
+        // The lock is cloned off `self` so the guard borrows a local, not the service: Python
+        // holds `status_lock` across `_save_totals`, and `save_totals` takes `&mut self`
+        // (`service_finish` clones the lock the same way).
+        let lock = Arc::clone(&self.status_lock);
+        let _guard = lock.lock().unwrap();
+        for (field, value) in updates {
+            match field.as_str() {
+                // Python's `or 0`: a null price costs at zero.
+                "cost_input_per_million" => self.cost_input_per_million = value.unwrap_or(0.0),
+                "cost_output_per_million" => self.cost_output_per_million = value.unwrap_or(0.0),
+                "cost_cache_write_per_million" => self.cost_cache_write_per_million = *value,
+                "cost_cache_hit_per_million" => self.cost_cache_hit_per_million = *value,
+                _ => {}
+            }
+        }
+        self.save_totals();
+        // Python: `{"since": int(totals_since), "requests": requests_done, **totals}` with
+        // `totals_with_cost` folded in. The `int()` truncation is `as i64`'s.
+        let mut totals = Map::new();
+        totals.insert("since".to_string(), json!(self.totals_since as i64));
+        totals.insert("requests".to_string(), json!(self.requests_done));
+        for (key, value) in &self.totals {
+            totals.insert(key.clone(), value.clone());
+        }
+        totals_with_cost(
+            &mut totals,
+            self.cost_input_per_million,
+            self.cost_output_per_million,
+            self.cost_cache_write_per_million,
+            self.cost_cache_hit_per_million,
+        );
+        totals
+    }
+
+    /// Python's `/api/totals-reset` (handler.py:733-745) over this service: the totals file moved
+    /// aside, the counts zeroed, the window restarted at now and the file rewritten; the answer
+    /// names the file the old window went to, null when there was none. `Err` is the 400 for a
+    /// service without a totals file (Python's `if not shown.totals_path`) or the file move's
+    /// failure (Python's uncaught `OSError`).
+    pub fn reset_totals(&mut self) -> Result<Value, TotalsResetError> {
+        // Python reads `shown.totals_path` and refuses before any file work.
+        let path = match &self.totals_path {
+            None => return Err(TotalsResetError::NoFile),
+            Some(path) => path.clone(),
+        };
+        // Python moves the file aside BEFORE taking `status_lock` (handler.py:739).
+        let previous =
+            totals_reset_file(&path).map_err(|e| TotalsResetError::Io(e.to_string()))?;
+        // Cloned off `self` so the guard borrows a local, as in [`Self::set_pricing`].
+        let lock = Arc::clone(&self.status_lock);
+        let _guard = lock.lock().unwrap();
+        // Python's fresh `svc.totals`, the same dict `__init__` starts with.
+        let mut fresh = Map::new();
+        fresh.insert("prompt".to_string(), json!(0));
+        fresh.insert("reused".to_string(), json!(0));
+        fresh.insert("written".to_string(), json!(0));
+        fresh.insert("prompt_ms".to_string(), json!(0.0));
+        fresh.insert("decode_ms".to_string(), json!(0.0));
+        self.totals = fresh;
+        self.requests_done = 0;
+        // Python's `svc.totals_since = time.time()`, as the service's own window start is.
+        self.totals_since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        self.save_totals();
+        // Python's `str(prev) if prev else None`.
+        Ok(json!({
+            "status": "reset",
+            "previous": previous.map(|path| path.to_string_lossy().into_owned()),
+        }))
     }
 }
 

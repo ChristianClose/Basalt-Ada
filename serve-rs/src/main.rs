@@ -514,6 +514,13 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/monitor/clear",
             post(handler_console::monitor_clear).fallback(unrouted_fallback),
         )
+        // The costing controls: set the shown model's prices and move its totals aside. handler.py
+        // gates both as own-page routes read through the plain body cap.
+        .route("/api/pricing", post(handler_console::pricing).fallback(unrouted_fallback))
+        .route(
+            "/api/totals-reset",
+            post(handler_console::totals_reset).fallback(unrouted_fallback),
+        )
         // The console chat's read-only docs tools: a BM25 search and a page/section read over the
         // docs/ tree. handler.py's `_salty` answers them, authorised like the other /api/ routes —
         // the gate does that check, as these paths are not public. The settings view that shares
@@ -1574,13 +1581,24 @@ mod tests {
 
     /// A state with one real service named `name` behind `engine`, so the model routes have a row.
     fn state_with_service(name: &str, engine: Arc<dyn service_core::EngineFacts>) -> Arc<AppState> {
-        let core = service_core::ServiceCore::new(
+        state_with_service_totals(name, engine, None)
+    }
+
+    /// The same, with the service's totals file at `totals_path` — the console's costing routes
+    /// set the prices and reset the window on it.
+    fn state_with_service_totals(
+        name: &str,
+        engine: Arc<dyn service_core::EngineFacts>,
+        totals_path: Option<PathBuf>,
+    ) -> Arc<AppState> {
+        let mut core = service_core::ServiceCore::new(
             engine,
             text::ByteTokenizer,
             Box::new(qwen::Qwen::new()),
             name,
             None,
         );
+        core.totals_path = totals_path;
         let unit = service_unit::ServiceUnit::new(core, None);
         let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
         let built = router::Router::new(services, router::RouterConfig::default())
@@ -1829,6 +1847,197 @@ mod tests {
         assert_eq!(body, json!({ "remaining": 0 }));
         let (_, body, _) = routed(state, "GET", "/api/monitor").await;
         assert_eq!(body["requests"], json!([]));
+    }
+
+    /// handler.py's `/api/pricing` (707-731) over the real router: the shown model's prices set,
+    /// the totals answered with them folded in, and the gates the dispatch puts on the route.
+    #[tokio::test]
+    async fn the_pricing_route_sets_the_prices() {
+        let dir = std::env::temp_dir().join(format!("basalt-pricing-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = state_with_service_totals(
+            "basalt",
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            Some(dir.join("totals.json")),
+        );
+        // A foreign Origin: the route's own description words the refusal.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/pricing",
+            b"{}".to_vec(),
+            &[("Origin", "https://foreign.invalid"), ("Content-Type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "pricing can be changed only from the server's own page"
+        );
+        // The set itself: the price changes and the totals answer with it folded in — the cache
+        // prices left unset take the plain input price (serve/totals.py:133-134).
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/pricing",
+            b"{\"cost_input_per_million\": 3.0}".to_vec(),
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], json!("ok"));
+        assert_eq!(body["changed"], json!(["cost_input_per_million"]));
+        assert_eq!(body["totals"]["cost_input_per_million"], json!(3.0));
+        assert_eq!(body["totals"]["cost_cache_hit_per_million"], json!(3.0));
+        assert_eq!(body["totals"]["requests"], 0);
+        // A null price is accepted and costs at zero (Python's `or 0`).
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/pricing",
+            b"{\"cost_input_per_million\": null}".to_vec(),
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["totals"]["cost_input_per_million"], json!(0.0));
+        // The validation: a string, a bool and a negative number are each the request's fault.
+        for (payload, message) in [
+            (
+                b"{\"cost_input_per_million\": \"3\"}".to_vec(),
+                "cost_input_per_million: a number or null",
+            ),
+            (
+                b"{\"cost_input_per_million\": true}".to_vec(),
+                "cost_input_per_million: a number or null",
+            ),
+            (
+                b"{\"cost_output_per_million\": -1.5}".to_vec(),
+                "cost_output_per_million: a non-negative number or null",
+            ),
+        ] {
+            let note = format!("{payload:?}");
+            let (status, body, _) = routed_post_raw(
+                state.clone(),
+                "/api/pricing",
+                payload,
+                &[
+                    ("Origin", "http://localhost:8080"),
+                    ("Host", "localhost:8080"),
+                    ("Content-Type", "application/json"),
+                ],
+            )
+            .await;
+            assert_eq!(status, 400, "{note}");
+            assert_eq!(body["error"]["message"], message);
+        }
+        // A non-JSON content type: 415. An oversized body: the cap's 413. A non-object: 400.
+        let (status, _, _) = routed_post_raw(state.clone(), "/api/pricing", b"{}".to_vec(), &[]).await;
+        assert_eq!(status, 415);
+        let (status, _, _) = routed_post_raw(
+            state.clone(),
+            "/api/pricing",
+            vec![b' '; 65537],
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 413);
+        let (status, body, _) = routed_post_raw(
+            state,
+            "/api/pricing",
+            b"[]".to_vec(),
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "send a JSON object");
+    }
+
+    /// handler.py's `/api/totals-reset` (733-745) over the real router: the totals file moved
+    /// aside and named in the answer, the rewritten file starting fresh, and the no-file and
+    /// gate refusals.
+    #[tokio::test]
+    async fn the_totals_reset_route_moves_the_file() {
+        let dir = std::env::temp_dir().join(format!("basalt-totals-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let totals_path = dir.join("totals.json");
+        std::fs::write(
+            &totals_path,
+            b"{\"prompt\": 7, \"reused\": 0, \"written\": 0, \"prompt_ms\": 1.0, \"decode_ms\": 2.0}",
+        )
+        .unwrap();
+        let state = state_with_service_totals(
+            "basalt",
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            Some(totals_path.clone()),
+        );
+        // The gate: a foreign Origin.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/totals-reset",
+            b"{}".to_vec(),
+            &[("Origin", "https://foreign.invalid"), ("Content-Type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "totals can be reset only from the server's own page"
+        );
+        // The reset: the old window's file moved aside and named, the rewritten one starting fresh.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/totals-reset",
+            b"{}".to_vec(),
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], json!("reset"));
+        let previous = body["previous"].as_str().expect("the answer names the previous file");
+        assert_eq!(Path::new(previous), totals_path.with_extension("prev.json"));
+        let moved: Value = serde_json::from_slice(&std::fs::read(previous).unwrap()).unwrap();
+        assert_eq!(moved["prompt"], 7);
+        let fresh: Value = serde_json::from_slice(&std::fs::read(&totals_path).unwrap()).unwrap();
+        assert_eq!(fresh["prompt"], 0);
+        // A service without a totals file: the 400 naming the missing configuration.
+        let state = state_with_service_totals(
+            "basalt",
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            None,
+        );
+        let (status, body, _) = routed_post_raw(
+            state,
+            "/api/totals-reset",
+            b"{}".to_vec(),
+            &[
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "no totals file configured");
     }
 
     /// The control routes' body validation (test_sleep_control.py:175-179 and

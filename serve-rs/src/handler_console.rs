@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use crate::handler_control;
 use crate::handler_routes;
 use crate::monitor::{self, Monitor};
+use crate::router;
 use crate::AppState;
 
 /// The monitors of every configured model, in the router's order (Python's `router.services`).
@@ -67,4 +68,161 @@ pub async fn monitor_clear(
     let services = state.router.services();
     let monitors = monitors_of(&services);
     (StatusCode::OK, Json(monitor::clear(&monitors))).into_response()
+}
+
+/// handler.py:709-721's pricing validation: the four cost fields, each absent, null, or a finite
+/// non-negative number — a bool, a non-number, a non-finite or a negative one is the request's own
+/// fault (Python's `ValueError` → 400). The updates come back in the table's order, which is the
+/// order Python's `changed` list carries them in.
+pub fn pricing_updates(request: &Value) -> Result<Vec<(String, Option<f64>)>, String> {
+    /// The four price fields, in the order handler.py checks them.
+    const FIELDS: [&str; 4] = [
+        "cost_input_per_million",
+        "cost_output_per_million",
+        "cost_cache_write_per_million",
+        "cost_cache_hit_per_million",
+    ];
+    let mut updates = Vec::new();
+    for field in FIELDS {
+        let Some(value) = request.get(field) else { continue };
+        if value.is_null() {
+            updates.push((field.to_string(), None));
+            continue;
+        }
+        // Python's `isinstance(v, bool) or not isinstance(v, (int, float))`: a bool is not a
+        // number here, and neither is a string, a list or an object.
+        let number = match value {
+            Value::Number(number) => number,
+            _ => return Err(format!("{field}: a number or null")),
+        };
+        let figure = number
+            .as_f64()
+            .ok_or_else(|| format!("{field}: a number or null"))?;
+        if !figure.is_finite() {
+            return Err(format!("{field}: a finite number or null"));
+        }
+        if figure < 0.0 {
+            return Err(format!("{field}: a non-negative number or null"));
+        }
+        updates.push((field.to_string(), Some(figure)));
+    }
+    Ok(updates)
+}
+
+/// POST /api/pricing (handler.py:707-731): set the shown model's prices, rewrite its totals file
+/// and answer the totals with the prices folded in. The dispatch gates it as an own-page route and
+/// reads its body through the plain body cap — Python's `_body`, not `_control_body`.
+pub async fn pricing(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = handler_control::own_page_refusal(&headers, "/api/pricing") {
+        return response;
+    }
+    if let Some(response) = handler_control::body_limit_refusal(&body) {
+        return response;
+    }
+    let request = match handler_control::parse_control_object(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let updates = match pricing_updates(&request) {
+        Ok(updates) => updates,
+        Err(message) => return handler_control::invalid_request(&message),
+    };
+    // Python reads `router.shown()` before the lock; the starting refusal stands in for the
+    // `AttributeError` an empty router would raise, as the other console routes' stand-in does.
+    let Some(shown) = state.router.shown() else {
+        return crate::starting_refusal(&state);
+    };
+    let totals = shown.set_pricing(&updates);
+    let changed: Vec<&str> = updates.iter().map(|(field, _)| field.as_str()).collect();
+    (
+        StatusCode::OK,
+        Json(json!({ "status": "ok", "changed": changed, "totals": totals })),
+    )
+        .into_response()
+}
+
+/// POST /api/totals-reset (handler.py:733-745): move the shown model's totals file aside, restart
+/// its costing window and answer where the old window went. The dispatch gates it as an own-page
+/// route and reads its body through the plain body cap, as `/api/pricing` does.
+pub async fn totals_reset(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = handler_control::own_page_refusal(&headers, "/api/totals-reset") {
+        return response;
+    }
+    if let Some(response) = handler_control::body_limit_refusal(&body) {
+        return response;
+    }
+    if let Err(response) = handler_control::parse_control_object(&body) {
+        return response;
+    }
+    let Some(shown) = state.router.shown() else {
+        return crate::starting_refusal(&state);
+    };
+    match shown.reset_totals() {
+        Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
+        // Python's `{"error": "no totals file configured"}` for a service without one.
+        Err(router::TotalsResetError::NoFile) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": { "message": "no totals file configured" } })),
+        )
+            .into_response(),
+        // Python's uncaught `OSError` from the rename: an uncaught error leaves the connection,
+        // and the ported convention answers it a 500 naming the failure.
+        Err(router::TotalsResetError::Io(message)) => {
+            handler_control::server_error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// handler.py:709-721's validation as a pure decision: absent fields stay out of the updates,
+    /// nulls pass through as None, numbers pass through as figures, and a bool, a non-number,
+    /// a non-finite or a negative one is the request's fault with Python's own words.
+    #[test]
+    fn the_pricing_updates_follow_the_validation() {
+        // Absent fields: no updates at all.
+        assert_eq!(pricing_updates(&json!({})).unwrap(), Vec::new());
+        // Numbers in the table's order, with nulls kept as None.
+        let updates = pricing_updates(&json!({
+            "cost_cache_hit_per_million": null,
+            "cost_input_per_million": 3.0,
+            "cost_output_per_million": 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            updates,
+            vec![
+                ("cost_input_per_million".to_string(), Some(3.0)),
+                ("cost_output_per_million".to_string(), Some(0.0)),
+                ("cost_cache_hit_per_million".to_string(), None),
+            ]
+        );
+        // The refusals, each in Python's words.
+        assert_eq!(
+            pricing_updates(&json!({ "cost_input_per_million": "3" })).unwrap_err(),
+            "cost_input_per_million: a number or null"
+        );
+        assert_eq!(
+            pricing_updates(&json!({ "cost_input_per_million": true })).unwrap_err(),
+            "cost_input_per_million: a number or null"
+        );
+        assert_eq!(
+            pricing_updates(&json!({ "cost_input_per_million": [1] })).unwrap_err(),
+            "cost_input_per_million: a number or null"
+        );
+        assert_eq!(
+            pricing_updates(&json!({ "cost_output_per_million": -1.5 })).unwrap_err(),
+            "cost_output_per_million: a non-negative number or null"
+        );
+    }
 }
