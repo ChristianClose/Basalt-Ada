@@ -53,7 +53,7 @@ fn body_limit_text() -> String {
 
 /// handler.py:194's `_is_json_content_type`: the content type before its first parameter,
 /// case-insensitively, exactly `application/json`. An absent header reads as the empty string.
-fn is_json_content_type(headers: &HeaderMap) -> bool {
+pub(crate) fn is_json_content_type(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -66,7 +66,7 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         == JSON_MEDIA_TYPE
 }
 
-fn unsupported_media_type() -> Response {
+pub(crate) fn unsupported_media_type() -> Response {
     (
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
         Json(json!({ "error": { "message": "send application/json" } })),
@@ -74,15 +74,15 @@ fn unsupported_media_type() -> Response {
         .into_response()
 }
 
-fn not_found(message: &str) -> Response {
+pub(crate) fn not_found(message: &str) -> Response {
     (StatusCode::NOT_FOUND, Json(json!({ "error": { "message": message } }))).into_response()
 }
 
-fn invalid_request(message: &str) -> Response {
+pub(crate) fn invalid_request(message: &str) -> Response {
     error_response(StatusCode::BAD_REQUEST, message)
 }
 
-fn server_error(status: StatusCode, message: &str) -> Response {
+pub(crate) fn server_error(status: StatusCode, message: &str) -> Response {
     (
         status,
         Json(json!({ "error": { "type": "server_error", "message": message } })),
@@ -136,7 +136,7 @@ fn foreign_page_refusal(state: &Arc<AppState>, headers: &HeaderMap, path: &str) 
 
 /// handler_pages.py:96's `_own_page`: a JSON content type and no foreign Origin, so another
 /// site's page cannot control the model. `path`'s OWN_PAGE_ROUTES description words the 403.
-fn own_page_refusal(headers: &HeaderMap, path: &str) -> Option<Response> {
+pub(crate) fn own_page_refusal(headers: &HeaderMap, path: &str) -> Option<Response> {
     let Some(what) = handler_routes::own_page_route(path) else {
         // handler.py:602: `own_what is not None and not self._own_page(own_what)` — a path the
         // table does not name is not own-page gated.
@@ -183,7 +183,7 @@ fn own_page_refusal(headers: &HeaderMap, path: &str) -> Option<Response> {
 /// not a number is a 400, one outside the cap a 413. ("incomplete control request body" cannot
 /// arise here: hyper buffers the whole body before the handler runs, so a short read ends the
 /// connection rather than the dispatch.)
-fn control_body_refusal(headers: &HeaderMap, body: &[u8]) -> Option<Response> {
+pub(crate) fn control_body_refusal(headers: &HeaderMap, body: &[u8]) -> Option<Response> {
     let content_length = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok());
     if let Err(error) = handler_pages::control_body_length(content_length) {
         return Some(match error {
@@ -214,7 +214,7 @@ fn control_body_refusal(headers: &HeaderMap, body: &[u8]) -> Option<Response> {
 /// control cap: an oversized one is a 413 in the API's error shape (Python's `BadBody` reaches
 /// the outer handler at handler.py:851). A bad Content-Length is a 400 there too; hyper
 /// validates the header before the handler runs, so only the cap is enforced here.
-fn body_limit_refusal(body: &[u8]) -> Option<Response> {
+pub(crate) fn body_limit_refusal(body: &[u8]) -> Option<Response> {
     if i64::try_from(body.len()).is_ok_and(|length| length > CONTROL_BODY_MAX) {
         return Some(error_response(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -227,7 +227,7 @@ fn body_limit_refusal(body: &[u8]) -> Option<Response> {
 /// handler.py:635-637: the body as a JSON object — an empty one reads as `{}`, Python's
 /// `json.loads(self._body(body_limit) or b"{}")`. A body that is not JSON is the 400 the outer
 /// `except ValueError` answers; so is one that is not an object ("send a JSON object").
-fn parse_control_object(body: &[u8]) -> Result<Value, Response> {
+pub(crate) fn parse_control_object(body: &[u8]) -> Result<Value, Response> {
     if body.is_empty() {
         return Ok(json!({}));
     }

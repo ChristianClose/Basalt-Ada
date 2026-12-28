@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, ServerFailure, MODEL_BUSY_MESSAGE};
+use crate::monitor::{Monitor, MonitorHost};
 use crate::prompt::{PromptText, PromptTokenizer};
 use crate::router::RouterUnit;
 use crate::service_core::{CoreTokenizer, LoadKind, Outcome, ServiceCore};
@@ -28,14 +29,51 @@ use crate::service_status::{KvCell, SlotStats};
 use crate::telemetry::Telemetry;
 use crate::text::{ControlSource, DetokSource};
 
+/// The [`MonitorHost`] over a unit's core: Python's `Monitor(self)` reads the service itself —
+/// its model name, its live requests and its last timings (`serve/monitor.py`'s `self.svc`).
+///
+/// The monitor is built with a lock of its own rather than the core's shared `status_lock`
+/// (Python's `Monitor.__init__` takes `svc.status_lock`): the host reads through the core's
+/// mutex, and the service's own paths take the core lock before `status_lock`, so sharing it
+/// here would be an AB-BA deadlock against a request finishing. The monitor's lock orders
+/// before the core's one way only, which cannot cycle.
+struct CoreHost<T: CoreTokenizer + ControlSource + DetokSource>(Arc<Mutex<ServiceCore<T>>>);
+
+impl<T: CoreTokenizer + ControlSource + DetokSource> MonitorHost for CoreHost<T> {
+    fn model(&self) -> String {
+        self.0.lock().unwrap().model.clone()
+    }
+
+    fn live_reqs(&self) -> usize {
+        self.0.lock().unwrap().live_reqs.len()
+    }
+
+    fn last_timings(&self) -> Option<Value> {
+        // Python's `svc.last_timings`: the timings plus the `at` stamp the finish wrote
+        // (`service_finish.py`'s `dict(timings, at=int(time.time()))`), as the status report
+        // folds it (`service_status.rs`).
+        let core = self.0.lock().unwrap();
+        let (timings, at) = core.last_timings.as_ref()?;
+        let mut value = crate::service_run::timings_value(timings);
+        if let Some(object) = value.as_object_mut() {
+            object.insert("at".to_string(), serde_json::json!(at));
+        }
+        Some(value)
+    }
+}
+
 /// A model the Router drives: a [`ServiceCore`] behind the lock the `&self` seam needs, plus the
 /// facts the Router reads that the core does not carry. Mirrors Python's `Service` as a
 /// [`RouterUnit`].
 pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
-    /// The service's state and lifecycle, behind the lock the `&self` [`RouterUnit`] needs. The
+    /// The service's state and lifecycle, behind the lock the `&self` seam needs. The
     /// `Arc` is the handle the VRAM resize worker spawns into (Python's `_vram_worker` thread
     /// runs against the service itself); the lock is the one every seam takes.
     core: Arc<Mutex<ServiceCore<T>>>,
+    /// The request monitor the console reads and clears (Python's `svc.monitor`, built by
+    /// `Service.__init__`): it reads the model, the live requests and the last timings through
+    /// the same core.
+    monitor: Monitor,
     /// The numbered vision sidecar's card (Python's `vision_card`); None when it has none. The
     /// service does not carry it yet — it lands with the vision sidecar config.
     vision_card: Option<i64>,
@@ -46,11 +84,15 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
     telemetry: Mutex<Option<Arc<Telemetry>>>,
 }
 
-impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceUnit<T> {
+impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
     /// Wrap a constructed service as the unit the Router drives.
     pub fn new(core: ServiceCore<T>, vision_card: Option<i64>) -> Self {
+        let core = Arc::new(Mutex::new(core));
+        // Python's `Service.__init__`: `self.monitor = Monitor(self)`.
+        let monitor = Monitor::new(Arc::new(CoreHost(Arc::clone(&core))));
         Self {
-            core: Arc::new(Mutex::new(core)),
+            core,
+            monitor,
             vision_card,
             telemetry: Mutex::new(None),
         }
@@ -76,6 +118,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     fn vision_card(&self) -> Option<i64> {
         self.vision_card
+    }
+
+    /// Python's `svc.monitor`: the console's monitor routes read and clear it through the
+    /// router's services.
+    fn monitor(&self) -> Option<&Monitor> {
+        Some(&self.monitor)
     }
 
     fn reading(&self) -> usize {

@@ -37,6 +37,7 @@ mod gemma4;
 mod glm5next;
 mod grammar;
 mod handler_body;
+mod handler_console;
 mod handler_control;
 mod handler_pages;
 mod handler_raw;
@@ -505,6 +506,14 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api-monitor", get(console_index).fallback(unrouted_fallback))
         .route("/fonts/{*name}", get(font_asset).fallback(unrouted_fallback))
         .route("/web/{*name}", get(web_asset).fallback(unrouted_fallback))
+        // The request monitor: its records over every model, and the clear that forgets the
+        // finished ones. handler.py answers the read authorised like the other /api/ routes and
+        // gates the clear as an own-page control route with the control-body cap.
+        .route("/api/monitor", get(handler_console::monitor_data).fallback(unrouted_fallback))
+        .route(
+            "/api/monitor/clear",
+            post(handler_console::monitor_clear).fallback(unrouted_fallback),
+        )
         // The console chat's read-only docs tools: a BM25 search and a page/section read over the
         // docs/ tree. handler.py's `_salty` answers them, authorised like the other /api/ routes —
         // the gate does that check, as these paths are not public. The settings view that shares
@@ -1740,6 +1749,86 @@ mod tests {
         let (status, body, _) = routed(state, "GET", "/sleep").await;
         assert_eq!(status, 404);
         assert_eq!(body["error"]["message"], "not found");
+    }
+
+    /// handler.py's `/api/monitor` (456-463) and `/api/monitor/clear` (604-606) over the real
+    /// router: the empty ring with its per-model capacity, a named request's record or its 404,
+    /// a blank id reading as no id, and the clear gated as an own-page control route.
+    #[tokio::test]
+    async fn the_monitor_routes_answer_the_console() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        // No requests recorded: the empty ring, its in-flight count and the record capacity.
+        let (status, body, _) = routed(state.clone(), "GET", "/api/monitor").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["requests"], json!([]));
+        assert_eq!(body["in_flight"], 0);
+        assert_eq!(body["capacity"], 100);
+        // A named request no model keeps: the 404. A blank id reads as no id (the full ring).
+        let (status, body, _) = routed(state.clone(), "GET", "/api/monitor?id=zzz").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "request not found");
+        let (status, _, _) = routed(state.clone(), "GET", "/api/monitor?id=").await;
+        assert_eq!(status, 200);
+        // A recorded request: begun and finished on this thread, as the request path will do.
+        let services = state.router.services();
+        let mon = services[0].monitor().expect("the service carries a monitor");
+        let handle = mon.begin("/v1/chat/completions", &json!({ "model": "basalt" }));
+        let id = handle.lock().unwrap().id.clone();
+        mon.finish();
+        let (status, body, _) = routed(state.clone(), "GET", "/api/monitor").await;
+        assert_eq!(status, 200);
+        let requests = body["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["id"], json!(id));
+        assert_eq!(requests[0]["model"], json!("basalt"));
+        assert_eq!(requests[0]["state"], json!("completed"));
+        // The named request answers on its own.
+        let (status, body, _) = routed(state.clone(), "GET", &format!("/api/monitor?id={id}")).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["id"], json!(id));
+        // A foreign Origin: the route's own description words the refusal.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/monitor/clear",
+            b"{}".to_vec(),
+            &[("Content-Type", "application/json"), ("Origin", "https://foreign.invalid")],
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "the request monitor can be cleared only from the server's own page"
+        );
+        // A non-JSON content type: 415 — and an oversized body: the control cap's 413.
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/api/monitor/clear", b"{}".to_vec(), &[]).await;
+        assert_eq!(status, 415);
+        assert_eq!(body["error"]["message"], "send application/json");
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/monitor/clear",
+            vec![b' '; 65537],
+            &[("Content-Type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, 413);
+        assert_eq!(body["error"]["message"], "control request body is limited to 64 KiB");
+        // The server's own page: the finished request is forgotten, the count left is none.
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/api/monitor/clear",
+            b"{}".to_vec(),
+            &[
+                ("Content-Type", "application/json"),
+                ("Origin", "http://localhost:8080"),
+                ("Host", "localhost:8080"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body, json!({ "remaining": 0 }));
+        let (_, body, _) = routed(state, "GET", "/api/monitor").await;
+        assert_eq!(body["requests"], json!([]));
     }
 
     /// The control routes' body validation (test_sleep_control.py:175-179 and

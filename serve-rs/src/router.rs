@@ -238,6 +238,12 @@ pub trait RouterUnit: Send + Sync {
     fn alive(&self) -> bool {
         true
     }
+    /// The replica's request monitor (Python's `svc.monitor`): the records the console's
+    /// /api/monitor gathers and /api/monitor/clear clears. A unit without a service carries
+    /// none, and the monitor routes then read and clear nothing for it.
+    fn monitor(&self) -> Option<&crate::monitor::Monitor> {
+        None
+    }
 
     // The swap worker's commands: a swap ends the victim engines (park them, with a cache, or
     // swap them out), marks the new model's replicas loading, then starts them. The Service
