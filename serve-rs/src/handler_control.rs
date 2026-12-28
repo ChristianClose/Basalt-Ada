@@ -1,15 +1,21 @@
 //! The control surface handler.py's `do_POST` answers: the load/unload, sleep/wake and pause
-//! controls, the named-model `/v1/load` family, and the engine's trim/trace/cache commands.
-//! Python is the authority (`handler.py:595-793`); the Router's control methods — `load`,
-//! `unload`, `sleep_control`, `sleep_model`, `pause`, `trim`, `trace`, `clear_cache` — are the
-//! service layer this module wires, not re-implements.
+//! controls, the named-model `/v1/load` family, the engine's trim/trace/cache commands, and the
+//! running request's answer-now control. Python is the authority (`handler.py:595-793`); the
+//! Router's control methods — `load`, `unload`, `sleep_control`, `sleep_model`, `pause`, `trim`,
+//! `trace`, `clear_cache`, `live_answer_now` — are the service layer this module wires, not
+//! re-implements.
 //!
-//! Every control route is an own-page route (handler.py's `OWN_PAGE_ROUTES`): a JSON content
-//! type and a same-host Origin are required before the body is read, so another site's page
-//! cannot control the server (handler_pages.py:96's `_own_page`). `/load` and `/unload` carry
-//! the control-body gate (handler.py:604): their body is read and discarded, capped at 64 KiB
-//! (handler_pages.py:62's `_control_body`). The other control routes read their body through
-//! the 64 KiB-capped `_body` (handler.py:635) and parse it as a JSON object.
+//! Every control route but `/v1/answer_now` is an own-page route (handler.py's
+//! `OWN_PAGE_ROUTES`): a JSON content type and a same-host Origin are required before the body
+//! is read, so another site's page cannot control the server (handler_pages.py:96's
+//! `_own_page`). `/load` and `/unload` carry the control-body gate (handler.py:604): their body
+//! is read and discarded, capped at 64 KiB (handler_pages.py:62's `_control_body`). The other
+//! control routes read their body through the 64 KiB-capped `_body` (handler.py:635) and parse
+//! it as a JSON object.
+//!
+//! `/v1/answer_now` is the exception: `OWN_PAGE_ROUTES` does not name it, so no own-page gate
+//! applies to it and — handler.py:634's `body_limit` following `own_what` — its body skips the
+//! 64 KiB control cap as well. Only the foreign-page check (handler.py:597) stands before it.
 //!
 //! The `/v1/vram` route is NOT here: its production path ties into the VRAM-reserve worker
 //! (the `_vram_worker` / `VramQueue` slice), which lands with that work; `set_vram` is
@@ -727,4 +733,46 @@ pub async fn cache_clear(State(state): State<Arc<AppState>>, headers: HeaderMap,
         return response;
     }
     engine_command_response(state.router.clear_cache())
+}
+
+/// POST /v1/answer_now (handler.py:747-755): ask a running request to end its thinking and
+/// answer. Not an own-page route — handler.py's `OWN_PAGE_ROUTES` does not name it — so no
+/// own-page gate and no control-body cap apply (handler.py:634's `body_limit` follows
+/// `own_what`); only the foreign-page check stands before its body, which is parsed as a JSON
+/// object like the other control routes'. A named request takes no session; otherwise the
+/// session headers or the body's own `session_id` name it (handler.py:752). A refusal is
+/// answered with its own status and body (handler.py:753-754).
+pub async fn answer_now(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = foreign_page_refusal(&state, &headers, "/v1/answer_now") {
+        return response;
+    }
+    let request = match parse_control_object(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // handler.py:748-750: `request_id` is a string or absent — JSON null reads as absent — and
+    // anything else is the request's own fault, which the outer `except ValueError` answers 400.
+    let rid = match request.get("request_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return invalid_request("request_id: a string"),
+    };
+    // handler.py:752: `None if rid else self._session_id(req)` — a named request takes no
+    // session; otherwise the session headers or the body's own `session_id` name it.
+    let session = match rid {
+        Some(text) if !text.is_empty() => None,
+        _ => handler_raw::session_id_from(&headers, &request),
+    };
+    match state.router.live_answer_now(rid, session.as_deref()) {
+        Ok(out) => (StatusCode::OK, Json(out)).into_response(),
+        Err(refused) => {
+            let status =
+                StatusCode::from_u16(refused.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(refused.body())).into_response()
+        }
+    }
 }

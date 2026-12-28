@@ -521,6 +521,8 @@ async fn main() {
 fn build_router(state: Arc<AppState>) -> Router {
     let routed = Router::new()
         .route("/health", get(health).fallback(unrouted_fallback))
+        // handler.py:506's alias: `/api/health` is the same health check under the API's name.
+        .route("/api/health", get(health).fallback(unrouted_fallback))
         .route("/v1/models", get(list_models).fallback(unrouted_fallback))
         .route("/models", get(list_models).fallback(unrouted_fallback))
         // OpenAI's model retrieve (handler.py's `_one_model`): the row the list has for this id,
@@ -626,6 +628,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/trace", post(handler_control::trace).fallback(unrouted_fallback))
         .route("/v1/cache/clear", post(handler_control::cache_clear).fallback(unrouted_fallback))
         .route("/v1/vram", post(handler_control::vram).fallback(unrouted_fallback))
+        // handler.py:747's answer-now control: not an own-page route, so only the foreign-page
+        // check stands between a request and its body (handler_control.rs documents the rest).
+        .route("/v1/answer_now", post(handler_control::answer_now).fallback(unrouted_fallback))
         .route(
             "/v1/chat/completions",
             post(openai::chat_completions).fallback(unrouted_fallback),
@@ -2880,6 +2885,87 @@ mod tests {
         assert_eq!(body["error"]["message"], "this engine has no conversation cache");
     }
 
+    /// handler.py:747-755's answer-now route: a named request takes the signal and is answered
+    /// 200 with its state; a session header names the session's newest running request, as
+    /// `_session_id` feeds it (handler.py:752).
+    #[tokio::test]
+    async fn the_answer_now_route_signals_a_running_request() {
+        let state =
+            state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        let named = state.router.live_open("chatcmpl-9", None, None);
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/answer_now",
+            br#"{"request_id": "chatcmpl-9"}"#.to_vec(),
+            &json,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            json!({"object": "answer_now", "request_id": "chatcmpl-9", "state": "queued"})
+        );
+        assert!(named.answer_now_is_set());
+        let older = state.router.live_open("chatcmpl-1", Some("s"), None);
+        let newest = state.router.live_open("chatcmpl-2", Some("s"), None);
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/answer_now",
+            b"{}".to_vec(),
+            &[("Content-Type", "application/json"), ("x-session-id", "s")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            body,
+            json!({"object": "answer_now", "request_id": "chatcmpl-2", "state": "queued"})
+        );
+        assert!(newest.answer_now_is_set());
+        assert!(!older.answer_now_is_set());
+    }
+
+    /// The refusals handler.py:753-754 answers with their own status and body: naming no target
+    /// is a 400 (live.py's `no_target`), an unknown id the not-found shape, and a `request_id`
+    /// that is not a string the request's own fault (handler.py:749-750's ValueError).
+    #[tokio::test]
+    async fn the_answer_now_route_carries_its_refusals() {
+        let state =
+            state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let json = [("Content-Type", "application/json")];
+        let (status, body, _) =
+            routed_post_raw(state.clone(), "/v1/answer_now", b"{}".to_vec(), &json).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            json!({"error": {"type": "invalid_request_error", "code": "no_target",
+                             "message": "name the request: request_id, or session_id (or a session header)"}})
+        );
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/answer_now",
+            br#"{"request_id": "nope"}"#.to_vec(),
+            &json,
+        )
+        .await;
+        assert_eq!(status, 404);
+        assert_eq!(
+            body,
+            json!({"error": {"type": "not_found_error", "code": "unknown_request",
+                             "message": "no running or recent request nope"}})
+        );
+        let (status, body, _) = routed_post_raw(
+            state.clone(),
+            "/v1/answer_now",
+            br#"{"request_id": 5}"#.to_vec(),
+            &json,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["message"], "request_id: a string");
+    }
+
     /// handler.py:597's foreign-page check, for a /v1 control route: without an API key another
     /// site's page is refused in the forbidden shape before the own-page gate's 403; with one,
     /// the foreign-page check stands down and the own-page gate answers instead.
@@ -3750,6 +3836,19 @@ mod tests {
         // GET /health with no key: answered (public), not 401.
         let (status, _, _) = routed_with(state, "GET", "/health", &[]).await;
         assert_eq!(status, 200);
+    }
+
+    /// handler.py:506's `("/health", "/api/health")`: the alias answers exactly what the health
+    /// check answers — the same status and the same body.
+    #[tokio::test]
+    async fn the_api_health_route_is_an_alias_of_health() {
+        let state = state_with(vec![]);
+        let (status, body, _) = routed(state.clone(), "GET", "/health").await;
+        let (alias_status, alias_body, _) = routed(state, "GET", "/api/health").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(alias_status, status);
+        assert_eq!(alias_body, body);
     }
 
     /// The raw response body as text — the documentation pages are HTML, which `routed`'s JSON parse

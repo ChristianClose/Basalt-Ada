@@ -508,8 +508,9 @@ const SESSION_HEADERS: [&str; 8] = [
 
 /// The conversation this request belongs to, or None when it names no session (Python's
 /// `_session_id`): the first session header carrying a non-blank value — stripped, as Python's is —
-/// else the request body's own `session_id` when it is a non-blank string, verbatim.
-fn session_id_from(headers: &HeaderMap, request: &Value) -> Option<String> {
+/// else the request body's own `session_id` when it is a non-blank string, verbatim.  Shared with
+/// the `/v1/answer_now` control route, which feeds it to the live registry (handler.py:752).
+pub(crate) fn session_id_from(headers: &HeaderMap, request: &Value) -> Option<String> {
     for name in SESSION_HEADERS {
         let value = headers
             .get(name)

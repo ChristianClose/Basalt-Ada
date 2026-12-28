@@ -30,7 +30,7 @@ use crate::console::tagged;
 use crate::dialect::Caps;
 use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, RequestError, ServerFailure};
-use crate::live::{LiveRequest, LiveRequests};
+use crate::live::{AnswerNowRefused, LiveRequest, LiveRequests};
 use crate::parking::ModelCache;
 use crate::pool_load::{parallel_loads_admitted, PoolReplica};
 use crate::prometheus::Peaks;
@@ -1777,6 +1777,17 @@ impl Router {
     /// which `_end_request` calls).
     pub fn live_close(&self, req: &Arc<LiveRequest>) {
         self.state.lock().unwrap().live.close(req);
+    }
+
+    /// Ask a running request to end its thinking and answer (Python's `router.live.answer_now`,
+    /// which the handler's `/v1/answer_now` branch calls). The registry sits under the router's
+    /// state lock here, as with `live_open`; `answer_now` is a short lookup and a signal either way.
+    pub fn live_answer_now(
+        &self,
+        request_id: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<Value, AnswerNowRefused> {
+        self.state.lock().unwrap().live.answer_now(request_id, session)
     }
 
     /// Whether the server is stopping (Python's `router.stopping`), which the engine death's restart
