@@ -721,6 +721,13 @@ pub struct Engine {
     /// fed by a lifetime reader for the engine's whole life. `None` on a solo engine, whose
     /// requests build a fresh run each.
     shared_run: Arc<std::sync::Mutex<Option<Arc<EngineRun>>>>,
+    /// The server's tokio runtime, captured at [`start`]. [`EngineFacts::alive`] is the one engine
+    /// seam that reaches the async child, so it is the one that must cross onto a runtime — and the
+    /// threads that call it are not all runtime workers: the telemetry sampler's and the VRAM
+    /// worker's are bare threads with no runtime context of their own. Python's `Engine.alive` is a
+    /// plain `proc.poll()` and crosses nothing; this handle is what lets the seam bridge from those
+    /// threads instead of panicking on `Handle::current()`.
+    rt: Arc<tokio::runtime::Handle>,
 }
 
 impl Engine {
@@ -1323,15 +1330,23 @@ impl EngineFacts for Engine {
 
     /// Python's `Engine.alive`: whether the engine's process is still running. `ServiceCore::loaded`
     /// reads it (`alive().unwrap_or(true)`), so an engine that does not answer would read as loaded
-    /// forever; the child's own state is the truth. The `block_in_place` carries the child lock across
-    /// the synchronous seam exactly as [`EngineFacts::generate`] does, and the alive check inside
-    /// [`Engine::control_command`] is inlined for the same reason (it must not nest this).
+    /// forever; the child's own state is the truth. This is the one engine seam that reaches the async
+    /// child, so it is the one that must cross onto a runtime — and its callers are not all runtime
+    /// workers: the telemetry sampler's and the VRAM worker's are bare threads. A worker blocks in
+    /// place, yielding itself so the lifetime reader and the per-request feeder keep driving the
+    /// engine; a bare thread blocks directly on the runtime [`start`] captured in [`Engine::rt`].
+    /// Python's `Engine.alive` is a plain `proc.poll()`; this is the tokio crossing that stands in.
     fn alive(&self) -> Option<bool> {
-        Some(tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                matches!(self.child.lock().await.try_wait(), Ok(None))
-            })
-        }))
+        Some(match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    matches!(self.child.lock().await.try_wait(), Ok(None))
+                })
+            }),
+            Err(_) => self
+                .rt
+                .block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) }),
+        })
     }
 
     /// Python's `engine.can_sleep`: whether the driver can suspend the process at all — the same read
@@ -2494,6 +2509,7 @@ pub async fn start(
         prompt_lock: Arc::new(std::sync::Mutex::new(())),
         slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         shared_run: Arc::new(std::sync::Mutex::new(None)),
+        rt: Arc::new(tokio::runtime::Handle::current()),
     })
 }
 
@@ -3005,6 +3021,7 @@ mod tests {
             prompt_lock: Arc::new(std::sync::Mutex::new(())),
             slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             shared_run: Arc::new(std::sync::Mutex::new(None)),
+            rt: Arc::new(tokio::runtime::Handle::current()),
         };
         (engine, sender)
     }
@@ -3083,6 +3100,7 @@ mod tests {
                 prompt_lock: Arc::new(std::sync::Mutex::new(())),
                 slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 shared_run: Arc::new(std::sync::Mutex::new(None)),
+                rt: Arc::new(tokio::runtime::Handle::current()),
             }
         };
 
@@ -3107,6 +3125,19 @@ mod tests {
         assert_eq!(seam.known_ctx(), 2048);
         assert_eq!(seam.batch(), 0);
         assert_eq!(seam.info().expect("an info dict").len(), 0);
+    }
+
+    /// The telemetry sampler's and the VRAM worker's threads are bare — they carry no tokio runtime
+    /// context. `alive` is the seam they reach through `loaded`, so it must answer from them: it
+    /// blocks on the runtime `start` captured, not on a worker it does not have. The bug this stands
+    /// against — `alive` calling `Handle::current()` on such a thread — panicked and poisoned the
+    /// service's core mutex, turning every later request into a 500.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alive_answers_from_a_thread_that_carries_no_runtime() {
+        let engine = engine_with(HashMap::new()).await.0;
+        // A thread that is none of the runtime's workers — exactly the telemetry sampler's position.
+        let probe = std::thread::spawn(move || EngineFacts::alive(&engine));
+        assert_eq!(probe.join().expect("the probe thread returns"), Some(true));
     }
 
     /// The reply loop over the engine's real channel: each `ENC OK` becomes the encoder's `OK` line,
