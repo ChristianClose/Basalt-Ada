@@ -3297,6 +3297,374 @@ mod tests {
         engine.shutdown().await;
     }
 
+    /// The batched path's DoD: the production `Engine` over a batch-capable python3 double serves
+    /// `REQUESTS` concurrent requests through the `EngineFacts::generate` seam. Every request is
+    /// admitted to a batch slot; every slot is held while the others are admitted and released when
+    /// its request ends; every request's tokens come back to its own request; and the run's window
+    /// figures fill from the double's `BT` lines. This is what the replay doubles (all
+    /// `batch_slots=0`) never proved: the batched path over a real process, driven concurrently.
+    ///
+    /// The double reports `batch_slots=REQUESTS` and `continuous=1` — a continuous-batching engine,
+    /// so no request ever falls back to a solo `GEN` and every request takes a slot — and it gates
+    /// its first batch window until every slot holds a request. The gate is what makes the test
+    /// exact: the windows prove all `REQUESTS` ran at once, and since a request resets the run
+    /// figures at its start, the gate guarantees every reset preceded the first counted window —
+    /// the window totals below are exact, not racy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn the_production_engine_batches_concurrent_requests_through_the_generate_bridge() {
+        // The concurrent requests and the batch slots: the smallest shape that proves real
+        // batching — every request holds a slot while the others are admitted. The runtime gets
+        // eight workers: each request's blocking bridge carries one worker (block_in_place), while
+        // the lifetime reader, the slot watcher and this test need workers of their own.
+        const REQUESTS: usize = 3;
+        // The answer cap each request asks for — the BGEN `left` the double serves.
+        const CAP: i64 = 8;
+        // The engine's stop token: the double ends every reply with it, and the test expects it
+        // back as the request's last token.
+        const STOP_TOKEN: i64 = 257;
+        // Request i's prompt ids are [MARKER + i, MARKER + i + 1]. The double's reply is a
+        // deterministic function of the prompt's first id — [REPLY_BASE * m + 1, REPLY_BASE * m +
+        // 2, STOP_TOKEN] — so the requests' tokens are tellable apart and provably each its own.
+        const MARKER: u32 = 1;
+        const REPLY_BASE: i64 = 100;
+        // The batch windows each request's slot serves after its admission: the reply is three
+        // tokens — one at the admission, the other two as one-token windows.
+        const WINDOWS_PER_REQUEST: i64 = 2;
+        const WINDOW_TOKENS: i64 = 1;
+        // How long the slot watcher waits for every slot to be busy at once, and its polling pace.
+        const ALL_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+        const ALL_BUSY_POLL: Duration = Duration::from_millis(5);
+
+        let (double, log_path) = batch_double(REQUESTS, REPLY_BASE, STOP_TOKEN);
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the batch-capable engine double starts and reports READY");
+        assert_eq!(
+            engine.batch(),
+            REQUESTS,
+            "the engine took the batch slots the double reported"
+        );
+
+        // The slot watcher observes the held SlotState while the requests run: every slot busy at
+        // once is the batch holding them together.
+        let slots = Arc::clone(&engine.slots);
+        let watcher = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + ALL_BUSY_TIMEOUT;
+            while tokio::time::Instant::now() < deadline {
+                let busy = slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .busy
+                    .iter()
+                    .filter(|&&held| held)
+                    .count();
+                if busy == REQUESTS {
+                    return true;
+                }
+                tokio::time::sleep(ALL_BUSY_POLL).await;
+            }
+            false
+        });
+
+        // The concurrent requests: each drives the generate seam on its own runtime worker and
+        // collects its own tokens.
+        let mut handles = Vec::new();
+        for i in 0..REQUESTS {
+            let engine = engine.clone();
+            handles.push(tokio::spawn(async move {
+                let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+                let ids = [MARKER + i as u32, MARKER + i as u32 + 1];
+                let mut pass = EnginePass {
+                    prompt: PassPrompt::Ids(&ids),
+                    cap: CAP,
+                    sampling: None,
+                    cancel: &cancel,
+                    stop_soon: None,
+                    embeddings: None,
+                    session: None,
+                    stamps: None,
+                    pin_session: false,
+                };
+                let mut tokens: Vec<i64> = Vec::new();
+                let mut emit = |item: SoloYield| -> SoloFlow {
+                    if let SoloYield::Token(token) = item {
+                        tokens.push(token.id);
+                    }
+                    SoloFlow::Continue
+                };
+                let result = EngineFacts::generate(&engine, &mut pass, &mut emit);
+                (result, tokens)
+            }));
+        }
+
+        // Every request's tokens come back to its own request — the batch routed them per-request.
+        for (i, handle) in handles.into_iter().enumerate() {
+            let (result, tokens) = handle.await.expect("the request task does not panic");
+            assert!(result.is_ok(), "request {i} failed: {result:?}");
+            let base = (MARKER + i as u32) as i64;
+            assert_eq!(
+                tokens,
+                vec![base * REPLY_BASE + 1, base * REPLY_BASE + 2, STOP_TOKEN],
+                "request {i}'s tokens come back through its own seam"
+            );
+        }
+        assert!(
+            watcher.await.expect("the slot watcher does not panic"),
+            "every slot was busy at once: the batch held all {REQUESTS} requests together"
+        );
+
+        // The held SlotState reflects the run: every slot released when its request ended, and
+        // every one keeps the conversation it served for the next turn. The batched run is shared
+        // across the concurrent requests and persists.
+        let state = engine.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            state.busy.iter().all(|&busy| !busy),
+            "every slot was released when its request ended"
+        );
+        assert!(
+            state.held.iter().all(|&held| held > 0),
+            "every slot holds its conversation for the next turn"
+        );
+        assert!(
+            state.used.iter().all(|&used| used > 0.0),
+            "every slot recorded when it last ran"
+        );
+        drop(state);
+        assert!(
+            engine
+                .shared_run
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_some(),
+            "the batched run is shared across the concurrent requests"
+        );
+
+        // The window figures fill from the double's BT lines: every request's slot served
+        // WINDOWS_PER_REQUEST one-token windows, and the double's gate guarantees every request
+        // started — resetting the figures — before the first window counted, so the totals are
+        // exact.
+        let windows = REQUESTS as i64 * WINDOWS_PER_REQUEST;
+        assert_eq!(
+            EngineFacts::window_stats(&engine),
+            Some((windows, windows * WINDOW_TOKENS)),
+            "the BT windows filled the run figures"
+        );
+
+        // The double's log: every request was admitted to a slot, each admission while the slots
+        // before it held requests (the holds overlapped), and the first batch window covered every
+        // slot at once (the batch ran them together).
+        let log = std::fs::read_to_string(&log_path).expect("the batch double wrote its log");
+        let admitted: Vec<Vec<&str>> = log
+            .lines()
+            .filter(|line| line.starts_with("BGEN "))
+            .map(|line| line.split(' ').collect())
+            .collect();
+        assert_eq!(
+            admitted.len(),
+            REQUESTS,
+            "every request was admitted to a batch slot: {log}"
+        );
+        let holds: Vec<usize> = admitted
+            .iter()
+            .map(|fields| fields[3].parse().expect("the logged active count"))
+            .collect();
+        assert_eq!(
+            holds,
+            (0..REQUESTS).collect::<Vec<_>>(),
+            "each request was admitted while the slots before it held requests: {log}"
+        );
+        let first_window: Option<std::collections::HashSet<usize>> = log
+            .lines()
+            .find(|line| line.starts_with("WINDOW "))
+            .map(|line| {
+                line.split(' ')
+                    .skip(1)
+                    .map(|slot| slot.parse().expect("the logged slot"))
+                    .collect()
+            });
+        assert_eq!(
+            first_window,
+            Some((0..REQUESTS).collect::<std::collections::HashSet<_>>()),
+            "the first batch window covered every slot at once: {log}"
+        );
+
+        engine.shutdown().await;
+    }
+
+    /// A batch-capable python3 engine double: it reports `batch_slots=REQUESTS` and
+    /// `continuous=1` at start-up, holds every `PROMPTI` prompt, and serves each `BGEN` admission
+    /// inside a slot — one `T` token plus the admission's `DONE`, then `BADM` (the slot continues),
+    /// then the rest of the reply as batch windows: `BT` lines interleaved across every occupied
+    /// slot, one token each, ending with the stop token and the slot's `BDONE`. It is the exact
+    /// line protocol `generate_batched` sends and expects, mirrored from the `FAKE_BATCH` engine in
+    /// `serve/tests/test_parallel.py`.
+    ///
+    /// The double gates its first window until every slot holds a request, so the windows prove the
+    /// batch ran all `REQUESTS` at once. It logs to a per-call file: one
+    /// `BGEN <slot> <prompt tokens> <slots active>` line per admission (the active count when the
+    /// admission ran — how the test proves the holds overlapped) and one `WINDOW <slots>` line per
+    /// batch window. Like `control_double`, the name is unique per call: tests run in parallel, and
+    /// a reused name can hit ETXTBSY while a child of a previous run still holds it.
+    fn batch_double(requests: usize, reply_base: i64, stop_token: i64) -> (PathBuf, PathBuf) {
+        static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let stem = format!("basalt_batch_double_{}_{count}", std::process::id());
+        let path = std::env::temp_dir().join(format!("{stem}.py"));
+        let log_path = std::env::temp_dir().join(format!("{stem}.log"));
+        // The script's dict literals double their braces: the script is a format! template.
+        let script = format!(
+            r#"#!/usr/bin/env python3
+# A batch-capable engine double for the batched path's DoD test. It reports
+# batch_slots=SLOTS and continuous=1 at start-up, holds every PROMPTI prompt, and serves each
+# BGEN admission inside a slot: one T token plus the admission's DONE, then BADM (the slot
+# continues), then the rest of the reply as batch windows -- BT lines interleaved across every
+# occupied slot, one token each, ending with the stop token and the slot's BDONE.
+#
+# The GATE: the first window waits until every slot holds a request, so the windows prove the
+# batch ran all SLOTS requests at once -- and that every request had started (and reset the run
+# figures) before any window counted.
+#
+# It logs one "BGEN <slot> <prompt tokens> <slots active>" line per admission (the active count
+# when the admission ran) and one "WINDOW <slots>" line per batch window, to LOG_PATH.
+import os
+import queue
+import sys
+import threading
+import time
+
+SLOTS = {slots}
+STEP = 0.02
+GATE_S = 5.0
+STOP = {stop}
+REPLY_BASE = {reply_base}
+LOG_PATH = "{log}"
+
+lines = queue.Queue()
+prompts = {{}}
+held_slot = {{}}
+active = {{}}
+gate_until = 0.0
+lock = threading.Lock()
+log = open(LOG_PATH, "w")
+
+
+def note(text):
+    with lock:
+        log.write(text + "\n")
+        log.flush()
+
+
+def emit(*words):
+    with lock:
+        print(" ".join(str(w) for w in words), flush=True)
+
+
+def reader():
+    hseq = 0
+    for raw in sys.stdin:
+        line = raw.strip()
+        if line.startswith("PROMPTI"):
+            parts = line.split()
+            ids = [int(x) for x in parts[1].split(",") if x] if len(parts) > 1 else []
+            hseq += 1
+            with lock:
+                prompts[hseq] = ids
+            emit("PROMPT", hseq, len(ids))
+        elif line:
+            lines.put(line)
+    lines.put(None)
+
+
+def reply(ids):
+    # A deterministic function of the prompt: marker m answers with
+    # [REPLY_BASE * m + 1, REPLY_BASE * m + 2, STOP] -- the test tells the requests apart by it.
+    base = ids[0] if ids else 0
+    return [REPLY_BASE * base + 1, REPLY_BASE * base + 2, STOP]
+
+
+def window():
+    note("WINDOW " + " ".join(str(b) for b in sorted(active)))
+    for b in sorted(active):
+        toks, produced, max_new = active[b][0], active[b][1], active[b][2]
+        t = toks.pop(0) if toks else STOP
+        produced += 1
+        emit("BT", b, t)
+        if t == STOP or produced >= max_new:
+            fin = "stop" if t == STOP else "length"
+            emit("BDONE", b, produced, fin, "1.0")
+            held_slot[b] = active[b][3] + active[b][4][: produced - 1]
+            del active[b]
+        else:
+            active[b][1] = produced
+
+
+threading.Thread(target=reader, daemon=True).start()
+emit("INFO", "batch_slots=%d" % SLOTS, "continuous=1")
+emit("READY", "4096", "stop")
+
+while True:
+    try:
+        line = lines.get(timeout=STEP if active else None)
+    except queue.Empty:
+        line = ""
+    if line is None or line == "QUIT":
+        break
+    if not line:
+        if active:
+            if len(active) < SLOTS and time.monotonic() < gate_until:
+                continue
+            window()
+        continue
+    if line.startswith("BGEN "):
+        f = line.split()
+        slot = int(f[1])
+        max_new = int(f[2])
+        ids = prompts.get(int(f[-1][1:]), [])
+        toks = reply(ids)
+        note("BGEN %d %d %d" % (slot, len(ids), len(active)))
+        if not active:
+            gate_until = time.monotonic() + GATE_S
+        emit("T", toks[0])
+        emit("DONE", 1, len(ids), "0.0", "1.0", "length", 0, 0, 0)
+        active[slot] = [toks[1:], 1, max_new, ids, toks]
+        emit("BADM", slot, 1)
+    elif line.startswith("PMATCH "):
+        h = line.split()[1]
+        emit(
+            "PMATCH",
+            h,
+            " ".join("0:%d" % len(held_slot.get(b, [])) for b in range(SLOTS)),
+        )
+    elif line.startswith("BSTOP "):
+        b = int(line.split()[1])
+        if b in active:
+            active[b][2] = 0
+    elif line.startswith("PFREE "):
+        with lock:
+            prompts.pop(int(line.split()[1]), None)
+    elif line.startswith("BYIELD") or line in ("STOP", "STATS"):
+        pass
+    else:
+        emit("ERR", "unknown", line[:20])
+
+sys.stdout.flush()
+os._exit(0)
+"#,
+            slots = requests,
+            stop = stop_token,
+            reply_base = reply_base,
+            log = log_path.display(),
+        );
+        std::fs::write(&path, script).expect("writes the batch-capable engine double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the batch double executable");
+        }
+        (path, log_path)
+    }
+
     /// A python3 engine double written to a temp executable: it reports the start-up handshake (an INFO
     /// fact, then READY with a context and the stop token), reads the one request line the service
     /// writes, then streams two tokens and a DONE — the exact line shapes `SoloRun::feed` parses. It is
