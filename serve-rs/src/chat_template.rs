@@ -43,6 +43,9 @@ impl std::error::Error for TemplateRequestError {}
 /// The model's chat template. Python's `ChatTemplate`.
 pub struct ChatTemplate {
     env: Environment<'static>,
+    /// The template's Jinja source (Python's `ChatTemplate.source`): what the console's `/props`
+    /// reports as the model's `chat_template`.
+    source: String,
 }
 
 /// Python's `tojson` filter (serve/frontend.py:64):
@@ -378,7 +381,16 @@ impl ChatTemplate {
         });
         env.add_template_owned("chat".to_string(), re_express_generation(source))
             .map_err(request_error)?;
-        Ok(Self { env })
+        Ok(Self {
+            env,
+            source: source.to_string(),
+        })
+    }
+
+    /// The template's source text (Python's `ChatTemplate.source`), which the console's `/props`
+    /// reports as the model's `chat_template`.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Python's `ChatTemplate.render`: `(messages, tools, add_generation_prompt, **kwargs)`.

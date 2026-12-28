@@ -109,7 +109,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// Bind address used when neither the config nor `--host`/`--port` says otherwise.
 const DEFAULT_HOST: &str = "127.0.0.1";
@@ -600,11 +600,13 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/logs/stream", get(api_logs_stream).fallback(unrouted_fallback))
         .route("/api/state/stream", get(api_state_stream).fallback(unrouted_fallback))
         // The status surface handler.py's `do_GET` answers: the shown model's status and slot
-        // rows, the Prometheus/JSON metrics scrape, and the `/v1/status` fold. The gate checks
-        // their API key like the other non-public paths, as `_authorized` does in Python.
+        // rows, the Prometheus/JSON metrics scrape, the `/props` server properties, and the
+        // `/v1/status` fold. The gate checks their API key like the other non-public paths, as
+        // `_authorized` does in Python.
         .route("/status", get(status_page).fallback(unrouted_fallback))
         .route("/metrics", get(metrics_page).fallback(unrouted_fallback))
         .route("/slots", get(slots_page).fallback(unrouted_fallback))
+        .route("/props", get(props_page).fallback(unrouted_fallback))
         .route("/v1/status", get(v1_status_page).fallback(unrouted_fallback))
         // The control surface handler.py's `do_POST` answers: the load/unload, sleep/wake and
         // pause controls, the named-model `/v1/load` family, the VRAM reserve, and the engine's
@@ -1314,6 +1316,127 @@ async fn slots_page(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// handler.py's `/props` (566-568 → handler_pages.py's `_props`, 25-60): the llama.cpp
+/// server-properties body of the shown (or `?model=`-named) model — the generation defaults under
+/// llama.cpp's spellings, the slot total, the template and its caps, the modalities and the
+/// `basalt` block. The `?model=` 404 and the starting guard read as `/metrics`'s do; the wait for
+/// a load in progress and the "not running" 503 are Python's.
+async fn props_page(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    let name = handler_routes::first_query_param(req.uri().query(), "model");
+    // Python: `svc = router.shown() if name is None else router.service_for(name)`.
+    let shown = match &name {
+        None => state.router.shown(),
+        Some(name) => state.router.service_for(Some(name.as_str())).ok().flatten(),
+    };
+    let Some(svc) = shown else {
+        return match &name {
+            None => starting_refusal(&state),
+            Some(_) => model_not_found(),
+        };
+    };
+    // Python: `if not router.multi: svc.wait_load()` — a load in progress is waited for, not
+    // refused; `(GpuBusy, EngineStuck, EngineDied)` with their `EngineStartError`/`EngineSilent`
+    // subclasses answers the 503 `server_error` the mapper writes.
+    if !state.router.multi() {
+        if let Err(failure) = svc.wait_load() {
+            return handler_raw::model_failure_response(&failure);
+        }
+    }
+    // Python: `if not svc.loaded() and not getattr(svc.engine, "unloaded", False)` — an engine
+    // that ended without being unloaded is not running; this 503 carries no error type.
+    if !svc.loaded() && !svc.engine_unloaded() {
+        return json_status_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({ "error": { "message": "the engine is not running" } }),
+        );
+    }
+    // The sampling keys `/props` keeps, in Python's filter tuple's order, and the two it renames
+    // to llama.cpp's spellings (Python's `names` map).
+    const SAMPLING_KEYS: [&str; 9] = [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "seed",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "penalty_last_n",
+    ];
+    const RENAMED_SAMPLING: [(&str, &str); 2] = [
+        ("repetition_penalty", "repeat_penalty"),
+        ("penalty_last_n", "repeat_last_n"),
+    ];
+    let mut params = Map::new();
+    for (key, value) in svc.sampling_defaults() {
+        if !SAMPLING_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        // Python's `names.get(k, k)`: the two renames above, the key itself for the rest.
+        let renamed = RENAMED_SAMPLING
+            .iter()
+            .find(|pair| pair.0 == key.as_str())
+            .map_or(key.as_str(), |pair| pair.1);
+        params.insert(renamed.to_string(), value);
+    }
+    // Python: `params["n_predict"] = -1`.
+    params.insert("n_predict".to_string(), json!(-1));
+    // Python: `version = build["version"] if build else None`; `if version:` reads an absent or
+    // empty version as none, so `build_info` stays out and `basalt.version` is null.
+    let version = state
+        .router
+        .build()
+        .and_then(|build| build.get("version").cloned())
+        .and_then(|value| value.as_str().map(str::to_string))
+        .filter(|text| !text.is_empty());
+    let video_on = svc.video_on();
+    // Python's caps object, serialized under its own field names.
+    let caps = serde_json::to_value(svc.chat_template_caps()).expect("the caps are a flat object");
+    // Python's dict literal, key for key; the conditional `model_path` and `build_info` and the
+    // `basalt` block are inserted below, in their order.
+    let mut body = json!({
+        "default_generation_settings": {
+            "n_ctx": svc.engine_max_context(),
+            "params": params,
+        },
+        "total_slots": state
+            .router
+            .replicas_for(&svc)
+            .iter()
+            .map(|replica| replica.slot_stats().total)
+            .sum::<i64>(),
+        "model_alias": svc.model(),
+        "chat_template": svc.template_source(),
+        "modalities": { "vision": svc.has_vision(), "video": video_on },
+        "models_autoload": svc.supports_restart(),
+        "is_sleeping": !svc.loaded(),
+        "chat_template_caps": caps,
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    // Python: `if getattr(svc.engine, "model_path", None): props["model_path"] = ...` — a missing
+    // or empty path reads as none.
+    if let Some(path) = svc.engine_model_path().filter(|path| !path.is_empty()) {
+        body.insert("model_path".to_string(), json!(path));
+    }
+    // Python: `if version: props["build_info"] = "basalt " + str(version)`.
+    if let Some(text) = &version {
+        body.insert("build_info".to_string(), json!(format!("basalt {text}")));
+    }
+    // Python's comment: "video" only where a video can be read — image input on, a model that
+    // reads video, FFmpeg found.
+    let mut capabilities: Vec<&str> = handler_pages::CAPABILITIES.to_vec();
+    if video_on {
+        capabilities.push("video");
+    }
+    body.insert(
+        "basalt".to_string(),
+        json!({ "version": version, "capabilities": capabilities }),
+    );
+    json_status_response(StatusCode::OK, &Value::Object(body))
+}
+
 /// The 404 an unknown `?model=` answers (handler.py's `{"error": {"message": "model not found"}}`),
 /// on both the JSON and the text path.
 fn model_not_found() -> Response {
@@ -1717,6 +1840,238 @@ mod tests {
         let (status, body, _) = routed(state, "GET", "/v1/models/").await;
         assert_eq!(status, 200);
         assert_eq!(body["object"], "list");
+    }
+
+    /// A `VisionEngine` whose only job is to answer `video_state` — the encoder's video
+    /// capability, as `--vision dynamic` reads it from the engine's start lines (the mock
+    /// service_core.rs's `VideoOnEngine` is).
+    struct PropsVisionEngine {
+        state: &'static str,
+    }
+
+    impl vision::VisionEngine for PropsVisionEngine {
+        fn encode_images(
+            &mut self,
+            _jobs: &[(std::path::PathBuf, std::path::PathBuf)],
+            _register: bool,
+        ) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn encode_video(
+            &mut self,
+            _video: &std::path::Path,
+            _out: &std::path::Path,
+            _words: &str,
+        ) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn video_state(&self) -> Option<String> {
+            Some(self.state.to_string())
+        }
+    }
+
+    /// The router-backed state of one service unit — the shape production builds.
+    fn state_from_unit(unit: service_unit::ServiceUnit<text::ByteTokenizer>) -> Arc<AppState> {
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: Vec::new(),
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            config_text: None,
+            settings_view: None,
+        })
+    }
+
+    /// A state whose one service carries the real qwen chat template, the sampling defaults
+    /// `test_answer_now.py` sets on `svc`, and `engine` — the `/props` shape production builds.
+    fn state_with_props_service(
+        name: &str,
+        engine: Arc<dyn service_core::EngineFacts>,
+    ) -> Arc<AppState> {
+        let core = service_core::ServiceCore::new(
+            engine,
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            Some(
+                json!({ "temperature": 1.0, "repetition_penalty": 1.1 })
+                    .as_object()
+                    .expect("the defaults are an object")
+                    .clone(),
+            ),
+        )
+        .with_template(
+            chat_template::ChatTemplate::new(include_str!("../../serve/chat_template.jinja"))
+                .expect("the qwen template compiles"),
+            false,
+        );
+        state_from_unit(service_unit::ServiceUnit::new(core, None))
+    }
+
+    /// test_live_usage.py's `test_model_discovery_and_props` + test_answer_now.py's
+    /// `test_capabilities_in_props`: the `/props` server-properties body — the generation defaults
+    /// under llama.cpp's spellings with `n_predict`, the template source, the modalities, the slot
+    /// total, the caps and the `basalt` block — down to the facts these states carry. The engine
+    /// carries no model file and no build, so `model_path` and `build_info` stay out exactly as
+    /// Python's unconfigured service leaves them out.
+    #[tokio::test]
+    async fn the_props_endpoint_answers_the_server_properties() {
+        let state = state_with_props_service(
+            "basalt",
+            Arc::new(RowEngine {
+                max_context: 262144,
+                alive: Some(true),
+            }),
+        );
+        let (status, body, _) = routed(state.clone(), "GET", "/props").await;
+        assert_eq!(status, 200);
+        // Python's `set(props)` assertion: the nine keys — no `model_path`, no `build_info`.
+        let mut keys: Vec<&str> = body
+            .as_object()
+            .expect("a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "basalt",
+                "chat_template",
+                "chat_template_caps",
+                "default_generation_settings",
+                "is_sleeping",
+                "modalities",
+                "model_alias",
+                "models_autoload",
+                "total_slots"
+            ]
+        );
+        // Python's `svc.sampling_defaults` under the `names` renames, with `n_predict`.
+        assert_eq!(
+            body["default_generation_settings"]["params"],
+            json!({ "temperature": 1.0, "repeat_penalty": 1.1, "n_predict": -1 })
+        );
+        assert_eq!(body["default_generation_settings"]["n_ctx"], json!(262144));
+        assert_eq!(
+            body["chat_template"],
+            include_str!("../../serve/chat_template.jinja")
+        );
+        assert_eq!(body["total_slots"], json!(1));
+        assert_eq!(body["model_alias"], "basalt");
+        assert_eq!(body["is_sleeping"], json!(false));
+        // The mock engine has no `restart`, so the models do not autoload.
+        assert_eq!(body["models_autoload"], json!(false));
+        // The qwen dialect's caps, and no vision or video on a service started without image input.
+        assert_eq!(
+            body["chat_template_caps"],
+            json!({
+                "supports_tool_calls": true,
+                "supports_parallel_tool_calls": true,
+                "supports_reasoning_effort": true,
+                "supports_system_role": true,
+                "supports_preserve_reasoning": true
+            })
+        );
+        assert_eq!(
+            body["modalities"],
+            json!({ "vision": false, "video": false })
+        );
+        // Python's `props["basalt"]` with no build: the version null and the base capabilities.
+        assert_eq!(
+            body["basalt"],
+            json!({ "version": null, "capabilities": ["answer_now", "logprobs", "documents"] })
+        );
+        // The named model answers the same body; an unknown `?model=` is the 404.
+        let (status, _, _) = routed(state.clone(), "GET", "/props?model=basalt").await;
+        assert_eq!(status, 200);
+        let (status, body, _) = routed(state, "GET", "/props?model=not-loaded").await;
+        assert_eq!(status, 404);
+        assert_eq!(body["error"]["message"], "model not found");
+    }
+
+    /// test_answer_now.py's `test_capabilities_in_props` video loop: "video" rides the
+    /// capabilities and the `video` modality only while the encoder reads video — image input on,
+    /// a model that reads video (the qwen dialect's `video_pad`), and FFmpeg found.
+    #[tokio::test]
+    async fn the_props_video_capability_follows_the_encoder() {
+        let base = ["answer_now", "logprobs", "documents"];
+        for (encoder_state, expects_video) in [
+            ("on FFmpeg 8 (test)", true),
+            ("off no FFmpeg libraries found", false),
+        ] {
+            let mut core = service_core::ServiceCore::new(
+                Arc::new(RowEngine {
+                    max_context: 4096,
+                    alive: Some(true),
+                }),
+                text::ByteTokenizer,
+                Box::new(qwen::Qwen::new()),
+                "basalt",
+                None,
+            )
+            .with_template(
+                chat_template::ChatTemplate::new(include_str!("../../serve/chat_template.jinja"))
+                    .expect("the qwen template compiles"),
+                false,
+            );
+            // Python: `self.svc.vision = type("V", (), {"video_state": ...})()` — a service whose
+            // encoder answers the given video state.
+            let mut vision = vision::Vision::new(false);
+            vision.attach(Box::new(PropsVisionEngine { state: encoder_state }));
+            core.vision = Some(Arc::new(std::sync::Mutex::new(vision)));
+            let app = state_from_unit(service_unit::ServiceUnit::new(core, None));
+            let (status, body, _) = routed(app, "GET", "/props").await;
+            assert_eq!(status, 200, "{encoder_state}");
+            assert_eq!(
+                body["modalities"]["vision"],
+                json!(true),
+                "{encoder_state}"
+            );
+            assert_eq!(
+                body["modalities"]["video"],
+                json!(expects_video),
+                "{encoder_state}"
+            );
+            let capabilities: Vec<&str> = body["basalt"]["capabilities"]
+                .as_array()
+                .expect("the capabilities are an array")
+                .iter()
+                .map(|value| value.as_str().expect("a capability name"))
+                .collect();
+            // Python: `list(CAPABILITIES) + (["video"] if svc.video_on() else [])`.
+            let mut expected: Vec<&str> = base.to_vec();
+            if expects_video {
+                expected.push("video");
+            }
+            assert_eq!(capabilities, expected, "{encoder_state}");
+        }
+    }
+
+    /// test_live_usage.py's not-running 503: an engine that ended without being unloaded is not
+    /// running; the 503 carries the message and no error type.
+    #[tokio::test]
+    async fn the_props_endpoint_refuses_an_engine_that_is_not_running() {
+        let state = state_with_props_service(
+            "basalt",
+            Arc::new(RowEngine {
+                max_context: 4096,
+                alive: Some(false),
+            }),
+        );
+        let (status, body, _) = routed(state, "GET", "/props").await;
+        assert_eq!(status, 503);
+        assert_eq!(body["error"]["message"], "the engine is not running");
+        assert!(body["error"].get("type").is_none());
     }
 
     /// test_openai_surface.py's test_the_models_retrieve_answers_the_one_model: the row the list
@@ -3626,7 +3981,7 @@ mod tests {
     #[tokio::test]
     async fn the_status_routes_are_a_503_while_the_server_starts() {
         let state = state_with(vec![]);
-        for path in ["/status", "/slots", "/metrics"] {
+        for path in ["/status", "/slots", "/metrics", "/props"] {
             let (status, body, headers) = routed(state.clone(), "GET", path).await;
             assert_eq!(status, 503, "{path} should be a 503 while starting");
             assert_eq!(body["error"]["type"], json!("server_error"), "{path}");
@@ -3760,7 +4115,7 @@ mod tests {
     #[tokio::test]
     async fn the_status_routes_carry_the_api_key() {
         let state = state_with_access("secret", "https://chat.example.com");
-        for path in ["/status", "/metrics", "/slots", "/v1/status"] {
+        for path in ["/status", "/metrics", "/slots", "/props", "/v1/status"] {
             let (status, _, _) = routed_with(state.clone(), "GET", path, &[]).await;
             assert_eq!(status, 401, "{path} should need the key");
             let (status, _, _) = routed_with(

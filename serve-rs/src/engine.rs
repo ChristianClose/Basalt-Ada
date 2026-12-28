@@ -1260,6 +1260,12 @@ impl EngineFacts for Engine {
         self.max_context()
     }
 
+    /// Python's `hasattr(engine, "restart")` (`process.py:660`): the process engine restarts, so
+    /// the console's `/props` reports `models_autoload` true for it.
+    fn supports_restart(&self) -> bool {
+        true
+    }
+
     /// The engine's slot count (Python's `engine.batch`): the `batch_slots` INFO fact it reported at
     /// start-up, 0 when it reported none — the same fact [`Engine::batch`] parses.
     fn batch(&self) -> u64 {

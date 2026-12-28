@@ -592,6 +592,9 @@ mod tests {
         assert!(!serves("/v1/status", Some(Surface::Web)));
         assert!(serves("/slots", Some(Surface::Api)));
         assert!(!serves("/slots", Some(Surface::Web)));
+        // /props is a client API like the rest of the status surface, not the page's own.
+        assert!(serves("/props", Some(Surface::Api)));
+        assert!(!serves("/props", Some(Surface::Web)));
     }
 
     /// The request target is normalised: no query, no trailing slash, the doubled /v1 undone.

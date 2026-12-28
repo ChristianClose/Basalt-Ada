@@ -12,10 +12,11 @@
 //! `Arc<dyn EngineFacts>` (the trait is `Send + Sync`) and its `on_loaded` an
 //! `Arc<dyn Fn() + Send + Sync>`, so `Mutex<ServiceCore<T>>` satisfies `RouterUnit: Send + Sync`.
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::dialect::Caps;
 use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, ServerFailure, MODEL_BUSY_MESSAGE};
 use crate::monitor::{Monitor, MonitorHost};
@@ -460,6 +461,63 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
             .lock()
             .unwrap()
             .v1_status(crate::service_finish::now(), sampler.as_deref())
+    }
+
+    // The console's `/props` seams (handler_pages.py's `_props`, 25-60). Each degrades the way
+    // Python's `getattr` default does: an engine that does not report a fact reads as none, never
+    // as a failure.
+
+    /// Python's `svc.wait_load()` (`service_load.py`), mapped to the 503 `ServerFailure`s the
+    /// `/props` branch answers.
+    fn wait_load(&self) -> Result<(), ServerFailure> {
+        self.core.lock().unwrap().wait_load()
+    }
+
+    /// Python's `svc.engine.max_context`: the engine's context size.
+    fn engine_max_context(&self) -> u64 {
+        self.core.lock().unwrap().engine.max_context()
+    }
+
+    /// Python's `getattr(svc.engine, "unloaded", False)`: an engine that ended without being
+    /// unloaded. An engine that does not report it reads as loaded, the Python default.
+    fn engine_unloaded(&self) -> bool {
+        self.core.lock().unwrap().engine.unloaded()
+    }
+
+    /// Python's `svc.sampling_defaults` (`service_core.py`): the model's generation defaults.
+    fn sampling_defaults(&self) -> Map<String, Value> {
+        self.core.lock().unwrap().sampling_defaults.clone()
+    }
+
+    /// Python's `svc.template.source`: the chat template's Jinja source. None when the service
+    /// carries no template.
+    fn template_source(&self) -> Option<String> {
+        self.core
+            .lock()
+            .unwrap()
+            .template
+            .as_ref()
+            .map(|template| template.source().to_string())
+    }
+
+    /// Python's `video_on`: whether a video is readable right now.
+    fn video_on(&self) -> bool {
+        self.core.lock().unwrap().video_on()
+    }
+
+    /// Whether the service reads images at all (Python's `svc.vision is not None`).
+    fn has_vision(&self) -> bool {
+        self.core.lock().unwrap().vision.is_some()
+    }
+
+    /// Python's `hasattr(svc.engine, "restart")`: the console's `/props` reports `models_autoload`.
+    fn supports_restart(&self) -> bool {
+        self.core.lock().unwrap().engine.supports_restart()
+    }
+
+    /// The model's template caps, as llama.cpp's `/props` names them (Python's `caps`).
+    fn chat_template_caps(&self) -> Caps {
+        self.core.lock().unwrap().dialect.caps()
     }
 
     fn apply_template(&self, req: &Value) -> Result<String, String> {

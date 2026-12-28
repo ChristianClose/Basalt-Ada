@@ -223,7 +223,9 @@ pub fn literal_tags(controls: &[String]) -> Vec<(String, String)> {
 // ------------------------------------------------------------- the Dialect base class
 
 /// What the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The console's `/props` reports these as that object, so the field names are the `/props` keys,
+/// in the order Python's dict literal states — `serde::Serialize` is what makes them the wire names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
 pub struct Caps {
     pub supports_tool_calls: bool,
     pub supports_parallel_tool_calls: bool,

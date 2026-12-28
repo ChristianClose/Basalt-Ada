@@ -1009,6 +1009,12 @@ pub trait EngineFacts: Send + Sync {
     fn supports_unload(&self) -> bool {
         false
     }
+    /// Python's `hasattr(engine, "restart")` (`process.py:660`): an engine that can be restarted
+    /// reloads the model by itself, so the console's `/props` reports `models_autoload`. The
+    /// default is false — an engine that does not report a `restart` does not autoload.
+    fn supports_restart(&self) -> bool {
+        false
+    }
     /// Python's `engine.unload()`: release a loaded engine's resources without restarting it. The
     /// `Err` is the engine's own answer (`EngineStuck` stands in for Python's `close` failing).
     fn unload(&self) -> Result<(), ServerFailure> {
@@ -2115,6 +2121,26 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             return refuse_images(crate::image_source::IMAGE.usage);
         }
         Ok(())
+    }
+
+    /// Python's `video_on`: a video is readable while image input is on, the model reads video,
+    /// and the encoder found FFmpeg. The console's `/props` reports it as the `video` modality
+    /// and the `basalt` capability.
+    pub fn video_on(&self) -> bool {
+        // Python: `return self.video_state() is not None` — no vision engine, no video.
+        let Some(vision) = self.vision.as_ref() else {
+            return false;
+        };
+        // A model whose dialect states no video pad reads no video.
+        if self.dialect.video_pad().is_empty() {
+            return false;
+        }
+        let vision = vision.lock().unwrap_or_else(|e| e.into_inner());
+        // Python: `state.startswith("on")` — the encoder answers `"off ..."` when it found no
+        // FFmpeg, which reads as not on.
+        vision
+            .video_state()
+            .is_some_and(|state| state.starts_with("on"))
     }
 
     /// Python's `ServicePrompt._check_videos`: refuse, before anything is read, a request whose videos

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Map, Value};
 
 use crate::console::tagged;
+use crate::dialect::Caps;
 use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, RequestError, ServerFailure};
 use crate::live::{LiveRequest, LiveRequests};
@@ -482,6 +483,63 @@ pub trait RouterUnit: Send + Sync {
     /// its reports read the machine block off the real sampler.
     fn set_telemetry(&self, _sampler: Option<Arc<Telemetry>>) {
         let _ = _sampler;
+    }
+
+    // The console's `/props` seams (handler_pages.py's `_props`, 25-60). A unit that does not
+    // implement one reports the graceful default — Python's `getattr` reading — never a failure:
+    // an engine that does not report a fact reads as none.
+
+    /// Python's `svc.wait_load()` (`service_load.py`), mapped to the 503 `ServerFailure`s the
+    /// `/props` branch answers. The default is Python's `wait_load` on a service that is already
+    /// loaded: it returns at once.
+    fn wait_load(&self) -> Result<(), ServerFailure> {
+        Ok(())
+    }
+
+    /// Python's `svc.engine.max_context`: the engine's context size. Zero reads as "the engine
+    /// never reported one", which Python's `getattr` default is.
+    fn engine_max_context(&self) -> u64 {
+        0
+    }
+
+    /// Python's `getattr(svc.engine, "unloaded", False)`: an engine that ended without being
+    /// unloaded. An engine that does not report it reads as loaded, the Python default.
+    fn engine_unloaded(&self) -> bool {
+        false
+    }
+
+    /// Python's `svc.sampling_defaults` (`service_core.py`): the model's generation defaults.
+    fn sampling_defaults(&self) -> Map<String, Value> {
+        Map::new()
+    }
+
+    /// Python's `svc.template.source`: the chat template's Jinja source. None when the service
+    /// carries no template, which is what Python's `svc.template` reads as when none was set.
+    fn template_source(&self) -> Option<String> {
+        None
+    }
+
+    /// Python's `video_on`: whether a video is readable right now. The default reads as no.
+    fn video_on(&self) -> bool {
+        false
+    }
+
+    /// Whether the unit reads images at all (Python's `svc.vision is not None`). The default reads
+    /// as no.
+    fn has_vision(&self) -> bool {
+        false
+    }
+
+    /// Python's `hasattr(svc.engine, "restart")`: the console's `/props` reports `models_autoload`.
+    /// The default reads as no restart, so no autoload.
+    fn supports_restart(&self) -> bool {
+        false
+    }
+
+    /// The model's template caps, as llama.cpp's `/props` names them (Python's `caps`). The
+    /// default is the base class's all-false dict.
+    fn chat_template_caps(&self) -> Caps {
+        Caps::default()
     }
 
     // The console's costing controls: Python's `/api/pricing` (handler.py:707) sets the shown
@@ -2078,6 +2136,12 @@ impl Router {
     pub fn build(&self) -> Option<Value> {
         let front = self.state.lock().unwrap().front.clone();
         front.and_then(|svc| svc.build_info())
+    }
+
+    /// The model's pool replicas, or the model itself (Python's `replicas_for`, router.py): the
+    /// console's `/props` sums their slot totals.
+    pub fn replicas_for(&self, svc: &Arc<dyn RouterUnit>) -> Vec<Arc<dyn RouterUnit>> {
+        self.state.lock().unwrap().replicas_for(svc)
     }
 
     /// The swap under way, for `/metrics` and `/health` (Python's `swap_status`). The elapsed
