@@ -16,16 +16,18 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
+use crate::config_edit::EditError;
 use crate::handler_control;
 use crate::handler_routes;
 use crate::monitor::{self, Monitor};
 use crate::router;
+use crate::security;
 use crate::AppState;
 
 /// The monitors of every configured model, in the router's order (Python's `router.services`).
@@ -177,6 +179,140 @@ pub async fn totals_reset(
         // and the ported convention answers it a 500 naming the failure.
         Err(router::TotalsResetError::Io(message)) => {
             handler_control::server_error(StatusCode::INTERNAL_SERVER_ERROR, &message)
+        }
+    }
+}
+
+/// One of the config editor's answers: its `Ok` is the 200 body, and its errors are Python's —
+/// a `ValueError` the dispatch's outer clause answers 400, a `Conflict` the route's own 409, and
+/// the write's `OSError` the route's own 500 naming the failure.
+fn editor_answer(result: Result<Value, EditError>) -> Response {
+    match result {
+        Ok(value) => (StatusCode::OK, Json(value)).into_response(),
+        Err(EditError::Value(message)) => handler_control::invalid_request(&message),
+        Err(EditError::Conflict(message)) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "message": message } })),
+        )
+            .into_response(),
+        Err(EditError::Io(message)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": { "message": format!("the config file can't be written: {message}") } })),
+        )
+            .into_response(),
+    }
+}
+
+/// POST /api/config/<what> (handler.py:640-641 dispatching to handler_pages.py's `_config_text`,
+/// 219-260): the console's config editor, all POSTs of the server's own page. `read` gives the
+/// file as text, `check` its problems by line — or, with a `target`, the text a change of Salty's
+/// would make — `merge` puts an edit on the file as it is now, and anything else the dispatch
+/// names saves it, 409 when the file is another one by now. The dispatch gates it as an own-page
+/// route read through the control body cap; the peer address the save's `local`/`here` decisions
+/// read comes off ConnectInfo, as Python's `self.client_address` does.
+pub async fn config_editor(
+    State(state): State<Arc<AppState>>,
+    peer: ConnectInfo<std::net::SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = handler_control::own_page_refusal(&headers, uri.path()) {
+        return response;
+    }
+    if let Some(response) = handler_control::body_limit_refusal(&body) {
+        return response;
+    }
+    let request = match handler_control::parse_control_object(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // Python's `editor = getattr(shared, "config_text", None)`: a server without the editor
+    // answers the 409 before anything else.
+    let Some(editor) = state.config_text.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "message": "this server's settings are not known" } })),
+        )
+            .into_response();
+    };
+    // Python's `here = on_this_machine(self.client_address, self.headers)` and
+    // `local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)`.
+    let peer_text = peer.0.ip().to_string();
+    let view = security::AxumHeaders(&headers);
+    let here = security::on_this_machine(Some(&peer_text), Some(&view));
+    let local =
+        security::may_save(Some(&peer_text), Some(&view), &state.api_key, &state.host_names);
+    // Python's `path.rpartition("/")[2]`: the action names the route.
+    let what = uri.path().rsplit_once('/').map_or("", |(_, last)| last);
+    match what {
+        "read" => editor_answer(editor.read(
+            request.get("revision").and_then(Value::as_str),
+            local,
+        )),
+        "check" => {
+            if let Some(target) = request.get("target") {
+                editor_answer(editor.preview(
+                    target,
+                    request.get("changes").unwrap_or(&Value::Null),
+                    request.get("remove").and_then(Value::as_bool) == Some(true),
+                    local,
+                ))
+            } else {
+                editor_answer(editor.check(
+                    request.get("text").unwrap_or(&Value::Null),
+                    local,
+                    here,
+                ))
+            }
+        }
+        "merge" => {
+            // Python's `change = (req["target"], req.get("changes"), req.get("remove") is True)
+            // if "target" in req else None`.
+            let base = request.get("base").cloned().unwrap_or(Value::Null);
+            let text = request.get("text").cloned().unwrap_or(Value::Null);
+            let picks = request.get("picks").cloned().unwrap_or(Value::Null);
+            let change = request.get("target").map(|target| {
+                (
+                    target.clone(),
+                    request.get("changes").cloned().unwrap_or(Value::Null),
+                    request.get("remove").and_then(Value::as_bool) == Some(true),
+                )
+            });
+            editor_answer(editor.merge(&base, &text, &picks, local, change))
+        }
+        // Python: anything else the dispatch names under /api/config/ falls through to the save.
+        _ => {
+            if !local {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": { "message": "without an API key the config can be changed only from a browser on the server's own machine or its private network" } })),
+                )
+                    .into_response();
+            }
+            // Python's `if router.registering`: the start still reads the file for its models.
+            if state.router.registering() {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": { "message": "the server is still starting: save again in a moment" } })),
+                )
+                    .into_response();
+            }
+            // Python passes `req.get("revision")` through; a missing or non-string one never
+            // matches the file's revision, so the empty string — which never matches either —
+            // stands in for it.
+            let revision = request.get("revision").and_then(Value::as_str).unwrap_or("");
+            match editor.save(request.get("text").unwrap_or(&Value::Null), revision, here) {
+                Ok(done) => {
+                    println!(
+                        "[server] {}: edited in the console, the file before is {} (used at the next start)",
+                        done["file"].as_str().unwrap_or_default(),
+                        done["backup"].as_str().unwrap_or_default(),
+                    );
+                    (StatusCode::OK, Json(done)).into_response()
+                }
+                Err(error) => editor_answer(Err(error)),
+            }
         }
     }
 }

@@ -1591,6 +1591,7 @@ mod route_tests {
             host_names: Vec::new(),
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
+            config_text: None,
         })
     }
 

@@ -235,6 +235,11 @@ struct AppState {
     /// The shared UI-state publisher — the counterpart of server.py's `ui_state`. GET
     /// /api/state/stream answers its versioned frames; built on first use from `router`.
     ui_state: std::sync::OnceLock<Arc<ui_state::UIState>>,
+    /// The console's config editor over the server's config file — the counterpart of
+    /// `shared.config_text` (server.py:684). handler.py's `_config_text` answers 409 "this
+    /// server's settings are not known" while it is None; the config routes read and write the
+    /// file through it.
+    config_text: Option<Arc<config_text::ConfigText>>,
 }
 
 #[tokio::main]
@@ -449,6 +454,16 @@ async fn main() {
     // mirrored onto the engines — the services' reports read it through `set_telemetry`.
     router.start_telemetry();
 
+    // server.py's `shared.config_text = ConfigText(shared.config_editor)` (server.py:684): the
+    // console's config editor over the server's config file. The CLI arguments the editor reads
+    // are Python's `sys.argv[1:]`; the served-names and cards seams stay the editor's own
+    // defaults here, as they do for a server started without them.
+    let config_text = Arc::new(config_text::ConfigText::new(config_edit::ConfigEditor::new(
+        cli.config.as_deref(),
+        std::env::args().skip(1).collect(),
+        cli.engine_bin.as_deref(),
+    )));
+
     let state = Arc::new(AppState {
         logs: logs.clone(),
         ui_state: std::sync::OnceLock::new(),
@@ -464,6 +479,7 @@ async fn main() {
         api_key,
         cors_origins,
         host_names,
+        config_text: Some(config_text),
     });
     let app = build_router(state);
 
@@ -477,7 +493,14 @@ async fn main() {
     };
     tracing::info!("ready: http://{addr}/v1");
 
-    axum::serve(listener, app).await.expect("server error");
+    // The peer address rides with every request: the console's config editor reads it as
+    // handler.py reads `self.client_address` (its `on_this_machine`/`may_save` calls).
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("server error");
 }
 
 /// The server's route table. A request no route — or no method on a route — claimed is answered by
@@ -520,6 +543,26 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/totals-reset",
             post(handler_console::totals_reset).fallback(unrouted_fallback),
+        )
+        // The console's config editor: read/check/merge/save, all POSTs of the server's own page
+        // (handler.py:640-641 dispatches every /api/config/<what> to `_config_text`, and anything
+        // the dispatch names under that prefix that is not read/check/merge falls through to the
+        // save there too).
+        .route(
+            "/api/config/read",
+            post(handler_console::config_editor).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/config/check",
+            post(handler_console::config_editor).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/config/merge",
+            post(handler_console::config_editor).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/config/save",
+            post(handler_console::config_editor).fallback(unrouted_fallback),
         )
         // The console chat's read-only docs tools: a BM25 search and a page/section read over the
         // docs/ tree. handler.py's `_salty` answers them, authorised like the other /api/ routes —
@@ -1388,6 +1431,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -1509,6 +1553,7 @@ mod tests {
             api_key: api_key.to_string(),
             cors_origins: vec![cors_origin.to_string()],
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -1614,6 +1659,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -1700,15 +1746,29 @@ mod tests {
 
     /// A POST through the real router with a raw body and headers: the control routes' gates
     /// (content type, Origin, body size) are header-level, so the body is bytes rather than
-    /// serialised JSON, and the answer's headers are read alongside its body.
+    /// serialised JSON, and the answer's headers are read alongside its body. The peer is a
+    /// loopback one, as the console's own page reaches the server.
     async fn routed_post_raw(
         state: Arc<AppState>,
         uri: &str,
         body: Vec<u8>,
         headers: &[(&str, &str)],
     ) -> (u16, Value, axum::http::HeaderMap) {
+        routed_post_peer(state, uri, body, headers, std::net::SocketAddr::from(([127, 0, 0, 1], 4000))).await
+    }
+
+    /// The same from a given peer address: the console's config editor reads the peer off
+    /// ConnectInfo, as handler.py reads `self.client_address` for its `on_this_machine` and
+    /// `may_save` calls.
+    async fn routed_post_peer(
+        state: Arc<AppState>,
+        uri: &str,
+        body: Vec<u8>,
+        headers: &[(&str, &str)],
+        peer: std::net::SocketAddr,
+    ) -> (u16, Value, axum::http::HeaderMap) {
         use tower::ServiceExt; // for `oneshot`
-        let mut builder = Request::builder().method("POST").uri(uri);
+        let mut builder = Request::builder().method("POST").uri(uri).extension(axum::extract::ConnectInfo(peer));
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
@@ -2040,6 +2100,146 @@ mod tests {
         assert_eq!(body["error"]["message"], "no totals file configured");
     }
 
+    /// A config file for the editor routes' tests: `test_config_text.py`'s TEXT shape, minimal.
+    const CONFIG_TEXT: &str = r#"{
+  "version": 2,
+  "server": { "port": 8080 },
+  "engine": {
+    "kv": "fp8"
+  },
+  "models": [
+    { "model": "m.basalt", "alias": "a" }
+  ]
+}
+"#;
+
+    /// A state with one registered model and the console's config editor over `config_path` —
+    /// the shape handler.py's `_config_text` drives. The server's own page reaches it from a
+    /// loopback peer with no API key set.
+    fn state_with_config(name: &str, config_path: &std::path::Path) -> Arc<AppState> {
+        let core = service_core::ServiceCore::new(
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            name,
+            None,
+        );
+        let unit = service_unit::ServiceUnit::new(core, None);
+        let services: Vec<Arc<dyn router::RouterUnit>> = vec![Arc::new(unit)];
+        let built = router::Router::new(services, router::RouterConfig::default())
+            .expect("the router builds");
+        // The editor's argv carries `--mock-engine` and the config path, as the port's own
+        // fixture gives it: the mock engine is what keeps the file free of the start-up's
+        // "needs --model and the engine binary" problem, so a save passes.
+        let editor = config_edit::ConfigEditor::new(
+            Some(&config_path.to_string_lossy()),
+            vec![
+                "--mock-engine".to_string(),
+                "--config".to_string(),
+                config_path.to_string_lossy().into_owned(),
+            ],
+            None,
+        );
+        Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: Vec::new(),
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router: built,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            config_text: Some(Arc::new(config_text::ConfigText::new(editor))),
+        })
+    }
+
+    /// handler.py's `_config_text` (handler_pages.py:219-260) over the real router: read gives
+    /// the file as text, check its problems, merge puts an edit on the file as it is now, and
+    /// save writes it — 409 when the revision is another one by now, 403 from a peer that is
+    /// not this machine's, and 409 while the server has no editor at all.
+    #[tokio::test]
+    async fn the_config_editor_routes_edit_the_file() {
+        let dir = std::env::temp_dir().join(format!("basalt-config-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("basalt_config.json");
+        std::fs::write(&path, CONFIG_TEXT).unwrap();
+        let state = state_with_config("basalt", &path);
+        let own = [
+            ("Origin", "http://localhost:8080"),
+            ("Host", "localhost:8080"),
+            ("Content-Type", "application/json"),
+        ];
+        // A foreign Origin: the route's own description words the refusal.
+        let (status, body, headers) = routed_post_raw(
+            state.clone(),
+            "/api/config/read",
+            b"{}".to_vec(),
+            &[
+                ("Origin", "https://foreign.invalid"),
+                ("Host", "localhost:8080"),
+                ("Content-Type", "application/json"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 403, "body: {body} headers: {headers:?}");
+        assert_eq!(
+            body["error"]["message"],
+            "the config can be read only from the server's own page"
+        );
+        // read: the file as text with its revision.
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/config/read", b"{}".to_vec(), &own).await;
+        assert_eq!(status, 200);
+        let text = body["text"].as_str().expect("the read answers the file's text");
+        let revision = body["revision"].as_str().expect("the read answers a revision");
+        assert!(text.contains("\"port\": 8080"), "the read gives the file: {text}");
+        // check: the text's problems by line.
+        let payload = json!({ "text": text }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/config/check", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200);
+        assert!(body["problems"].is_array(), "the check answers its problems: {body}");
+        // merge: an edit put on the file as it is now.
+        let edited = text.replace("8080", "8081");
+        let payload = json!({ "base": text, "text": edited, "picks": ["mine"] }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/config/merge", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200);
+        assert_eq!(body["revision"], json!(revision));
+        // save: the edited text over the file the revision names.
+        let payload = json!({ "text": edited, "revision": revision }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/config/save", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200, "the save answers: {body}");
+        assert_eq!(body["status"], json!("saved"));
+        assert_eq!(body["file"], json!("basalt_config.json"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8081"));
+        // A stale revision: the file is another one by now — the 409.
+        let payload = json!({ "text": text, "revision": revision }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/config/save", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["message"], "the config file changed on disk");
+        // A peer that is not this machine's, with no API key: the save's 403.
+        let payload = json!({ "text": edited, "revision": "stale" }).to_string();
+        let (status, body, _) = routed_post_peer(
+            state.clone(),
+            "/api/config/save",
+            payload.as_bytes().to_vec(),
+            &own,
+            "203.0.113.7:4000".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "without an API key the config can be changed only from a browser on the server's own machine or its private network"
+        );
+        // A server without the editor: the 409 before anything else.
+        let bare = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let (status, body, _) = routed_post_raw(bare, "/api/config/read", b"{}".to_vec(), &own).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["message"], "this server's settings are not known");
+    }
+
     /// The control routes' body validation (test_sleep_control.py:175-179 and
     /// test_pause_control.py's shapes): a body that is not an object, not JSON, not shaped
     /// right, or oversized is refused before the dispatch runs.
@@ -2279,6 +2479,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -2462,6 +2663,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         });
         (state, prompts)
     }
@@ -2617,6 +2819,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -2742,6 +2945,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            config_text: None,
         })
     }
 
@@ -2870,7 +3074,14 @@ mod tests {
     /// function) and read its status, JSON body and headers back.
     async fn routed(state: Arc<AppState>, method: &str, uri: &str) -> (u16, Value, axum::http::HeaderMap) {
         use tower::ServiceExt; // for `oneshot`
-        let req = Request::builder().method(method).uri(uri).body(Body::empty()).unwrap();
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            // The peer address every request carries in production (the connect-info service);
+            // a loopback one, as the console's own page reaches the server.
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 4000))))
+            .body(Body::empty())
+            .unwrap();
         let resp = build_router(state).oneshot(req).await.unwrap();
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();

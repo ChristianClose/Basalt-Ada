@@ -407,6 +407,32 @@ pub trait HttpHeaders {
     fn has_payload(&self) -> bool;
 }
 
+/// An `HttpHeaders` view of axum's `HeaderMap` — the handler port's implementation over its own
+/// headers (this module's docs ask for exactly that). Both probes answer false: hyper rejects a
+/// malformed header line before a handler ever sees the request (Python's `defects` guards
+/// http.server's lenient parser, which drops whatever follows such a line), and the body rides
+/// separately from the headers here, never folded into them (Python's `get_payload` probe).
+pub struct AxumHeaders<'a>(pub &'a axum::http::HeaderMap);
+
+impl HttpHeaders for AxumHeaders<'_> {
+    fn keys(&self) -> Vec<String> {
+        self.0.keys().map(|name| name.as_str().to_string()).collect()
+    }
+    fn get_all(&self, name: &str) -> Vec<String> {
+        self.0
+            .get_all(name)
+            .into_iter()
+            .filter_map(|value| value.to_str().ok().map(str::to_string))
+            .collect()
+    }
+    fn has_defects(&self) -> bool {
+        false
+    }
+    fn has_payload(&self) -> bool {
+        false
+    }
+}
+
 /// The socket peer's address as text; "" when there is none (Python's `client_address[0]`).
 pub fn peer_of(client_address: Option<&str>) -> String {
     client_address.unwrap_or("").to_string()
