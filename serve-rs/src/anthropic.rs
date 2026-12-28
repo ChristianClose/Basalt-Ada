@@ -1592,6 +1592,7 @@ mod route_tests {
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 

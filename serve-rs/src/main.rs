@@ -240,6 +240,11 @@ struct AppState {
     /// server's settings are not known" while it is None; the config routes read and write the
     /// file through it.
     config_text: Option<Arc<config_text::ConfigText>>,
+    /// What the server was started with — the --config file as written and the command line as
+    /// typed, secrets dropped (server.py:616's `shared.settings_view = settings_view(a.config,
+    /// sys.argv[1:])`). handler.py's `_salty` answers 409 while it is None; GET /api/salty/config
+    /// reads it through the editor's `view`.
+    settings_view: Option<Value>,
 }
 
 #[tokio::main]
@@ -458,11 +463,16 @@ async fn main() {
     // console's config editor over the server's config file. The CLI arguments the editor reads
     // are Python's `sys.argv[1:]`; the served-names and cards seams stay the editor's own
     // defaults here, as they do for a server started without them.
+    let cli_words: Vec<String> = std::env::args().skip(1).collect();
     let config_text = Arc::new(config_text::ConfigText::new(config_edit::ConfigEditor::new(
         cli.config.as_deref(),
-        std::env::args().skip(1).collect(),
+        cli_words.clone(),
         cli.engine_bin.as_deref(),
     )));
+    // server.py's `shared.settings_view = settings_view(a.config, sys.argv[1:])` (server.py:616):
+    // what the server was started with, for GET /api/salty/config. Python lets a failing read
+    // crash the start; here the route answers its 409 while the view is None.
+    let settings_view = config::settings_view(cli.config.as_deref(), &cli_words).ok();
 
     let state = Arc::new(AppState {
         logs: logs.clone(),
@@ -480,6 +490,7 @@ async fn main() {
         cors_origins,
         host_names,
         config_text: Some(config_text),
+        settings_view,
     });
     let app = build_router(state);
 
@@ -564,10 +575,25 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/config/save",
             post(handler_console::config_editor).fallback(unrouted_fallback),
         )
+        // The console chat's config tool: GET gives what the server was started with (handler.py's
+        // `_salty`, 164-180 — authorised like the other /api/ routes, not own-page gated), and the
+        // two POSTs propose and save a change to the config file (handler.py:638-639 dispatching
+        // to `_salty_change`, handler_pages.py:182-217).
+        .route(
+            "/api/salty/config",
+            get(handler_console::salty_config).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/salty/propose",
+            post(handler_console::salty_change).fallback(unrouted_fallback),
+        )
+        .route(
+            "/api/salty/save",
+            post(handler_console::salty_change).fallback(unrouted_fallback),
+        )
         // The console chat's read-only docs tools: a BM25 search and a page/section read over the
         // docs/ tree. handler.py's `_salty` answers them, authorised like the other /api/ routes —
-        // the gate does that check, as these paths are not public. The settings view that shares
-        // `_salty` (/api/salty/config) lands with the server's start-up state.
+        // the gate does that check, as these paths are not public.
         .route("/api/docs/search", get(docs_search).fallback(unrouted_fallback))
         .route("/api/docs/read", get(docs_read).fallback(unrouted_fallback))
         .route("/api/logs", get(api_logs).fallback(unrouted_fallback))
@@ -1432,6 +1458,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 
@@ -1554,6 +1581,7 @@ mod tests {
             cors_origins: vec![cors_origin.to_string()],
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 
@@ -1660,6 +1688,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 
@@ -2152,6 +2181,13 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: Some(Arc::new(config_text::ConfigText::new(editor))),
+            // server.py:616's `shared.settings_view`: what the server was started with, for
+            // GET /api/salty/config. The command line here is the mock engine's.
+            settings_view: config::settings_view(
+                Some(&config_path.to_string_lossy()),
+                &["--mock-engine".to_string(), "--config".to_string(), config_path.to_string_lossy().into_owned()],
+            )
+            .ok(),
         })
     }
 
@@ -2236,6 +2272,92 @@ mod tests {
         // A server without the editor: the 409 before anything else.
         let bare = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
         let (status, body, _) = routed_post_raw(bare, "/api/config/read", b"{}".to_vec(), &own).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["message"], "this server's settings are not known");
+    }
+
+    /// handler.py's `_salty` and `_salty_change` (handler_pages.py:164-217) through the real
+    /// router: GET gives what the server was started with, a propose says what a change to the
+    /// config file would do with nothing written, and a save makes it — 409 when the revision is
+    /// another one by now, with the change proposed again against it, and 400 for a field the
+    /// route does not know.
+    #[tokio::test]
+    async fn the_salty_routes_change_the_config_file() {
+        let dir = std::env::temp_dir().join(format!("basalt-salty-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("basalt_config.json");
+        std::fs::write(&path, CONFIG_TEXT).unwrap();
+        let state = state_with_config("basalt", &path);
+        let own = [
+            ("Origin", "http://localhost:8080"),
+            ("Host", "localhost:8080"),
+            ("Content-Type", "application/json"),
+        ];
+        // GET /api/salty/config: what the server was started with, through the editor's view —
+        // the command line as typed and the config file as written, secrets dropped.
+        let (status, body, _) = routed(state.clone(), "GET", "/api/salty/config").await;
+        assert_eq!(status, 200, "the settings view answers: {body}");
+        let command_line = body["command_line"].as_array().expect("the view answers the command line");
+        assert!(command_line.contains(&json!("--mock-engine")), "the view answers the command line: {body}");
+        assert!(body["config"].is_object(), "the view answers the config: {body}");
+        // POST /api/salty/propose: what a change would do, with nothing written.
+        let payload = json!({ "target": "server", "changes": { "port": 8081 } }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/salty/propose", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200, "the proposal answers: {body}");
+        assert_eq!(body["target"], json!("server"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8080"), "the proposal writes nothing");
+        // A field the route does not know: Python's ValueError wording, 400.
+        let payload = json!({ "target": "server", "changes": { "port": 8081 }, "extra": 1 }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/salty/propose", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body["error"]["message"],
+            "send {\"target\": BLOCK, \"changes\": {KEY: VALUE}}, or {\"target\": BLOCK, \"remove\": true}"
+        );
+        // `remove` that is not true or false: the same.
+        let payload = json!({ "target": "server", "remove": "yes" }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/salty/propose", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 400);
+        assert_eq!(body["error"]["message"], "remove: true or false");
+        // POST /api/salty/save: the proposal's own revision makes it (the port's save_via).
+        let payload = json!({ "target": "server", "changes": { "port": 8081 } }).to_string();
+        let (status, proposal, _) = routed_post_raw(state.clone(), "/api/salty/propose", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200);
+        let revision = proposal["revision"].as_str().expect("the proposal carries a revision").to_string();
+        let payload = json!({ "target": "server", "changes": { "port": 8081 }, "revision": revision }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/salty/save", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 200, "the save answers: {body}");
+        assert_eq!(body["status"], json!("saved"));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("8081"));
+        // A stale revision: the 409 carries the change proposed again against the file.
+        let payload = json!({ "target": "server", "changes": { "port": 8082 }, "revision": revision }).to_string();
+        let (status, body, _) = routed_post_raw(state.clone(), "/api/salty/save", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["message"], "the config file changed since this was proposed");
+        assert!(body["proposal"].is_object(), "the 409 proposes the change again: {body}");
+        // A peer that is not this machine's, with no API key: the save's 403.
+        let payload = json!({ "target": "server", "changes": { "port": 8083 }, "revision": "stale" }).to_string();
+        let (status, body, _) = routed_post_peer(
+            state.clone(),
+            "/api/salty/save",
+            payload.as_bytes().to_vec(),
+            &own,
+            "203.0.113.7:4000".parse().unwrap(),
+        )
+        .await;
+        assert_eq!(status, 403);
+        assert_eq!(
+            body["error"]["message"],
+            "without an API key the config can be changed only from a browser on the server's own machine or its private network"
+        );
+        // A server that has not finished starting: the 409 before anything else, on both routes.
+        let bare = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let payload = json!({ "target": "server" }).to_string();
+        let (status, body, _) = routed_post_raw(bare.clone(), "/api/salty/propose", payload.as_bytes().to_vec(), &own).await;
+        assert_eq!(status, 409);
+        assert_eq!(body["error"]["message"], "this server's settings are not known");
+        let (status, body, _) = routed(bare, "GET", "/api/salty/config").await;
         assert_eq!(status, 409);
         assert_eq!(body["error"]["message"], "this server's settings are not known");
     }
@@ -2480,6 +2602,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 
@@ -2664,6 +2787,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         });
         (state, prompts)
     }
@@ -2820,6 +2944,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 
@@ -2946,6 +3071,7 @@ mod tests {
             cors_origins: Vec::new(),
             host_names: Vec::new(),
             config_text: None,
+            settings_view: None,
         })
     }
 

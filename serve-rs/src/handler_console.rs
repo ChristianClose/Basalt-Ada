@@ -316,6 +316,173 @@ pub async fn config_editor(
         }
     }
 }
+
+/// `_salty_change`'s field check (handler_pages.py:190-196): the keys a propose or a save may
+/// carry — `revision` only for a save — and the `remove` flag's type. Python raises a ValueError
+/// the dispatch's outer clause answers 400; the words are Python's. The returned flag is
+/// Python's `req.get("remove") or False`: any falsy value reads as false, a truthy one must be a
+/// bool.
+pub fn salty_fields(request: &Value, save: bool) -> Result<bool, String> {
+    const PROPOSE_KEYS: [&str; 3] = ["target", "changes", "remove"];
+    const SAVE_KEYS: [&str; 4] = ["target", "changes", "remove", "revision"];
+    let allowed: &[&str] = if save { &SAVE_KEYS } else { &PROPOSE_KEYS };
+    if let Some(map) = request.as_object() {
+        for key in map.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(
+                    "send {\"target\": BLOCK, \"changes\": {KEY: VALUE}}, or {\"target\": BLOCK, \"remove\": true}"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    // Python's `req.get("remove") or False`: a falsy value — null, false, 0, "", [] or {} —
+    // reads as false; a truthy one must be a bool, and anything else is the ValueError.
+    match request.get("remove") {
+        None => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(value) => {
+            let truthy = match value {
+                // The arm above took every bool; this one only completes the match.
+                Value::Bool(_) => false,
+                Value::Null => false,
+                Value::Number(number) => number.as_f64() != Some(0.0),
+                Value::String(text) => !text.is_empty(),
+                Value::Array(items) => !items.is_empty(),
+                Value::Object(map) => !map.is_empty(),
+            };
+            if truthy {
+                Err("remove: true or false".to_string())
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// POST /api/salty/propose and POST /api/salty/save (handler.py:638-639 dispatching to
+/// handler_pages.py's `_salty_change`, 182-217): the console chat's config tool. A propose says
+/// what a change to the config file would do, with nothing written; a save makes it, 409 when
+/// the file is another one by now — with the change proposed again against it, when it still
+/// fits. The dispatch gates both as own-page routes read through the control body cap; the
+/// peer address `may_save` reads comes off ConnectInfo, as Python's `self.client_address` does.
+pub async fn salty_change(
+    State(state): State<Arc<AppState>>,
+    peer: ConnectInfo<std::net::SocketAddr>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(response) = handler_control::own_page_refusal(&headers, uri.path()) {
+        return response;
+    }
+    if let Some(response) = handler_control::body_limit_refusal(&body) {
+        return response;
+    }
+    let request = match handler_control::parse_control_object(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    // Python's `editor = getattr(shared, "config_editor", None)`: a server that has not finished
+    // starting has none, and answers the 409 before anything else.
+    let Some(text) = state.config_text.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "message": "this server's settings are not known" } })),
+        )
+            .into_response();
+    };
+    let editor = &text.editor;
+    let save = uri.path().ends_with("/save");
+    // Python's field check raises a ValueError: the dispatch's outer clause answers it 400.
+    let remove = match salty_fields(&request, save) {
+        Ok(remove) => remove,
+        Err(message) => return handler_control::invalid_request(&message),
+    };
+    // Python's `target, changes, remove = req.get("target"), req.get("changes"), ...`: a missing
+    // target reaches the editor as null, which it refuses in its own words.
+    let target = request.get("target").cloned().unwrap_or(Value::Null);
+    let changes = request.get("changes").cloned();
+    // Python's `local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)`.
+    let peer_text = peer.0.ip().to_string();
+    let view = security::AxumHeaders(&headers);
+    let local =
+        security::may_save(Some(&peer_text), Some(&view), &state.api_key, &state.host_names);
+    if !save {
+        return editor_answer(editor.propose(&target, changes.as_ref(), local, remove));
+    }
+    if !local {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": { "message": "without an API key the config can be changed only from a browser on the server's own machine or its private network" } })),
+        )
+            .into_response();
+    }
+    // Python's `if router.registering`: the start still reads the file for its models.
+    if state.router.registering() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "the server is still starting: save again in a moment" } })),
+        )
+            .into_response();
+    }
+    // Python passes `req.get("revision")` through; a missing or non-string one never matches the
+    // file's revision, so the empty string — which never matches either — stands in for it.
+    let revision = request.get("revision").and_then(Value::as_str).unwrap_or("");
+    match editor.save(&target, changes.as_ref(), revision, remove) {
+        Ok(done) => {
+            // Python's log line: the changed keys, then the backup the file had.
+            let keys = done["changes"]
+                .as_array()
+                .map(|changes| {
+                    changes
+                        .iter()
+                        .filter_map(|change| change["key"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            println!(
+                "[server] {}: {keys} changed from the console, the file before is {} (used at the next start)",
+                done["file"].as_str().unwrap_or_default(),
+                done["backup"].as_str().unwrap_or_default(),
+            );
+            (StatusCode::OK, Json(done)).into_response()
+        }
+        Err(EditError::Conflict(message)) => {
+            // Python: the 409 carries the change proposed again against the file as it is now —
+            // when it still fits; a change the file no longer takes answers the 409 alone.
+            let mut body = json!({ "error": { "message": message } });
+            if let Ok(proposal) = editor.propose(&target, changes.as_ref(), local, remove) {
+                body["proposal"] = proposal;
+            }
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
+        Err(other) => editor_answer(Err(other)),
+    }
+}
+
+/// GET /api/salty/config (handler.py:493-495 dispatching to handler_pages.py's `_salty`,
+/// 164-180): what the server was started with — the --config file as written and the command
+/// line as typed, secrets dropped — through the editor's `view`, which adds the cards and the
+/// file on disk where it is no longer the one the server started with. The API-key gate is the
+/// router's; the route is not own-page gated, as Python's `do_GET` does not gate it.
+pub async fn salty_config(State(state): State<Arc<AppState>>) -> Response {
+    // Python's `view = getattr(shared, "settings_view", None)`: a server that has not finished
+    // starting has none yet.
+    let Some(view) = state.settings_view.as_ref() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": { "message": "this server's settings are not known" } })),
+        )
+            .into_response();
+    };
+    // Python's `editor.view(view) if editor else view`.
+    match state.config_text.as_ref() {
+        Some(text) => (StatusCode::OK, Json(text.editor.view(view))).into_response(),
+        None => (StatusCode::OK, Json(view.clone())).into_response(),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,5 +527,43 @@ mod tests {
             pricing_updates(&json!({ "cost_output_per_million": -1.5 })).unwrap_err(),
             "cost_output_per_million: a non-negative number or null"
         );
+    }
+
+    /// `_salty_change`'s field check (handler_pages.py:190-196): the keys a propose or a save may
+    /// carry — `revision` only for a save — and Python's truthiness for `remove`
+    /// (`req.get("remove") or False`, then `isinstance(remove, bool)`).
+    #[test]
+    fn the_salty_fields_follow_the_validation() {
+        const SHAPE: &str =
+            "send {\"target\": BLOCK, \"changes\": {KEY: VALUE}}, or {\"target\": BLOCK, \"remove\": true}";
+        // The known keys pass; a save alone carries `revision`.
+        assert_eq!(salty_fields(&json!({ "target": "server" }), false), Ok(false));
+        assert_eq!(salty_fields(&json!({ "target": "server", "revision": "r" }), true), Ok(false));
+        // A propose with `revision`, or either with a key the route does not know: Python's words.
+        assert_eq!(
+            salty_fields(&json!({ "target": "server", "revision": "r" }), false),
+            Err(SHAPE.to_string())
+        );
+        assert_eq!(
+            salty_fields(&json!({ "target": "server", "extra": 1 }), true),
+            Err(SHAPE.to_string())
+        );
+        // Python's `or False`: the falsy values read as false ...
+        for falsy in [json!(null), json!(false), json!(0), json!(0.0), json!(""), json!([]), json!({})] {
+            assert_eq!(
+                salty_fields(&json!({ "remove": falsy }), false),
+                Ok(false),
+                "{falsy} reads as false"
+            );
+        }
+        // ... and a truthy one must be a bool.
+        assert_eq!(salty_fields(&json!({ "remove": true }), false), Ok(true));
+        for truthy in [json!(5), json!("yes"), json!([1]), json!({ "a": 1 })] {
+            assert_eq!(
+                salty_fields(&json!({ "remove": truthy }), false),
+                Err("remove: true or false".to_string()),
+                "{truthy} is not a bool"
+            );
+        }
     }
 }
