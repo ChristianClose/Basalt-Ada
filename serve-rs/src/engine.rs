@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -44,8 +44,9 @@ use crate::engine_slots::SlotState;
 use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
 };
+use crate::engine_batch::{generate_batched, BatchCtx, BatchRequest, Ctl};
 use crate::engine_console::ConsoleLines;
-use crate::engine_stats::{ProgressState, PromptProgress, RunState};
+use crate::engine_stats::{ProgressState, PromptProgress, RunState, SlotDrafts};
 use crate::errors::{ControlFailure, ServerFailure};
 use crate::grammar::{GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY};
 use crate::logit_bias::REQUEST_KEY as BIAS_KEY;
@@ -705,6 +706,21 @@ pub struct Engine {
     /// [`SlotState`] is the ported pure half: [`EngineFacts::queue_depth`] answers from it, and
     /// the batched path (a later slice) drives it against the engine's pipe.
     slots: Arc<std::sync::Mutex<SlotState>>,
+    /// Python's `self.slot_cv` (`process_slots.py`): the condition variable the slot bookkeeping
+    /// waits on — the batched path's control waits and slot releases block on it and notify it.
+    slots_cv: Arc<Condvar>,
+    /// Python's `self.ctl` (`process_slots.py`): the control-line semaphore — one request holds the
+    /// engine's control lines at a time (`_take_control`/`_release_control`).
+    ctl: Arc<Ctl>,
+    /// Python's `self.prompt_lock` (`process_batch.py`): serialises holding a prompt on the engine.
+    prompt_lock: Arc<std::sync::Mutex<()>>,
+    /// Python's `self.slot_drafts` (`process_batch.py`): the per-slot draft counts, keyed by slot.
+    slot_drafts: Arc<std::sync::Mutex<HashMap<usize, SlotDrafts>>>,
+    /// The engine's shared batch run (Python's `self._run` on a batched engine): one persistent run
+    /// with `batch` slot queues, created on the first batched request ([`Engine::batch_run`]) and
+    /// fed by a lifetime reader for the engine's whole life. `None` on a solo engine, whose
+    /// requests build a fresh run each.
+    shared_run: Arc<std::sync::Mutex<Option<Arc<EngineRun>>>>,
 }
 
 impl Engine {
@@ -935,6 +951,88 @@ async fn feed_run_stdout(
                 // Python's reader feeds the engine's console every console line
                 // (`process_run.py:107-108`: `self.console.feed(line)`); the console accumulates on
                 // the engine, so the per-request reader feeds the engine's console here.
+                console.feed(&normalized, monotonic_secs());
+                false
+            }
+            Route::Fatal(_) => {
+                // The engine may stay alive but takes no more requests: end it, as `run_reader` does.
+                if let Some(proc) = run.proc() {
+                    proc.terminate();
+                }
+                true
+            }
+            // Auto/Info/Conversation/Wait update state only; they are not replies.
+            _ => false,
+        };
+        last_line = Some(normalized);
+        if terminal {
+            break;
+        }
+    }
+    // Python's `finally`: the run has ended; publish EOF to every queue so a waiting request wakes.
+    run.state().lock().unwrap().finish(last_line.as_deref());
+    let queues = run.queues();
+    queues.lines.put_eof();
+    queues.prompt_q.put_eof();
+    queues.trace_q.put_eof();
+    queues.cache_q.put_eof();
+    for queue in &queues.slot_q {
+        queue.put_eof();
+    }
+}
+
+/// The batched engine's lifetime reader: drain the lifetime reader's stdout channel into the SHARED
+/// run's queues for the engine's whole life, routing each line exactly as [`feed_run_stdout`] does.
+/// It differs in one way, forced by the shared run: it does not stop at a request's `DONE`/`ERR`
+/// reply, because one shared run serves many concurrent requests and one request's terminal line is
+/// not the engine's — the control lines go to the shared control queue and every request's reader
+/// picks its own terminal out of them. It ends only at a fatal verifier line or the engine's EOF,
+/// then publishes the EOF sentinel to every queue. Python's reader thread (`process.py`'s
+/// `start_reader`) plays this role on a batched engine, for the life of the process.
+async fn feed_run_batched(
+    stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
+    run: Arc<EngineRun>,
+    console: Arc<ConsoleLines>,
+) {
+    let mut receiver = stdout_rx.lock().await;
+    let batch = run.queues().slot_q.len();
+    let mut last_line: Option<String> = None;
+    loop {
+        let line = match receiver.recv().await {
+            Some(EngineLine::Other(text)) => text,
+            Some(EngineLine::Eof) | None => break,
+            // INFO/READY/VIDEO do not appear mid-request; ignore anything stray rather than fail.
+            Some(_) => continue,
+        };
+        let normalized = engine_line(&line);
+        let routed = route(&normalized, batch);
+        run.state().lock().unwrap().apply(&routed, &normalized, batch, monotonic_secs());
+        let terminal = match &routed {
+            Route::Control => {
+                // The control lines are shared: a request's DONE/ERR ends THAT request, not the
+                // shared run, so the feeder keeps draining for the engine's whole life.
+                run.queues().lines.put_line(normalized.clone());
+                false
+            }
+            Route::Prompt => {
+                run.queues().prompt_q.put_line(normalized.clone());
+                false
+            }
+            Route::Trace => {
+                run.queues().trace_q.put_line(normalized.clone());
+                false
+            }
+            Route::Cache => {
+                run.queues().cache_q.put_line(normalized.clone());
+                false
+            }
+            Route::Slot { slot, .. } => {
+                run.queues().slot_q[*slot].put_line(normalized.clone());
+                false
+            }
+            Route::Console => {
+                // Python's reader feeds the engine's console every console line; the console
+                // accumulates on the engine, so the lifetime reader feeds it here.
                 console.feed(&normalized, monotonic_secs());
                 false
             }
@@ -2061,6 +2159,14 @@ impl Engine {
         pass: &mut EnginePass<'_>,
         emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
     ) -> Result<(), SoloFailure> {
+        // A batched engine multiplexes its requests over one shared run (Python's
+        // `yield from self.generate_batched(...)` at process_solo.py:91-94): the control-line
+        // semaphore and the slot admission serialise them, so this path does not take the request
+        // lock. A solo engine (batch 0) keeps the per-request path below unchanged.
+        if self.batch() > 0 {
+            return self.generate_batched_blocking(pass, emit);
+        }
+
         // Serialise against the async request path (the OpenAI/Responses handlers) that shares this
         // engine: the engine produces one completion at a time, exactly as `run_request` does.
         let _request_guard = tokio::runtime::Handle::current().block_on(self.request_lock.lock());
@@ -2156,6 +2262,150 @@ impl Engine {
         figs.prompt_state = progress.prompt_progress();
         outcome
     }
+
+    /// The engine's shared batch run (Python's `self._run` on a batched engine): one persistent run
+    /// with `batch` slot queues, created on the first batched request and fed by a lifetime reader
+    /// for the engine's whole life. [`Engine::generate_batched_blocking`] calls this; a solo engine
+    /// never does. The run is created behind `shared_run` so concurrent first requests share it.
+    fn batch_run(&self) -> Arc<EngineRun> {
+        let mut guard = self.shared_run.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = guard.as_ref() {
+            return Arc::clone(run);
+        }
+        let batch = self.batch();
+        let mut run = EngineRun::new(false, batch);
+        run.attach(
+            Box::new(EngineStdin {
+                stdin: Arc::clone(&self.stdin),
+            }),
+            Box::new(EngineChildProc {
+                child: Arc::clone(&self.child),
+            }),
+        );
+        let run = Arc::new(run);
+        // The lifetime reader task (spawned at start) keeps feeding stdout_rx for the engine's whole
+        // life; this persistent feeder drains it into the shared run's queues and does not stop at
+        // any one request's terminal line, because one shared run serves many concurrent requests.
+        tokio::runtime::Handle::current().spawn(feed_run_batched(
+            Arc::clone(&self.stdout_rx),
+            Arc::clone(&run),
+            Arc::clone(&self.console),
+        ));
+        *guard = Some(Arc::clone(&run));
+        run
+    }
+
+    /// The ids the engine ends a reply on (Python's `EngineControl.eos_ids`,
+    /// `process_control.py:314`): the `eos_ids` INFO fact, a comma-separated list of integers.
+    fn eos_ids(&self) -> Vec<i64> {
+        self.info
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("eos_ids")
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter(|part| !part.is_empty())
+                    .filter_map(|part| part.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The batched request path of [`Engine::generate_blocking`] (Python's
+    /// `yield from self.generate_batched(...)` at `process_solo.py:91-94`): hand one pass to
+    /// [`generate_batched`] over the engine's shared run and slot bookkeeping. The control-line
+    /// semaphore and the slot admission serialise the engine's requests, so — unlike the solo path —
+    /// this does not take `request_lock`; N concurrent requests each run this and are admitted to a
+    /// slot by the batched path's admission loop.
+    fn generate_batched_blocking(
+        &self,
+        pass: &mut EnginePass<'_>,
+        emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+    ) -> Result<(), SoloFailure> {
+        let run = self.batch_run();
+
+        // Python's `keys = self.sampling_keys(sampling or {})`.
+        let no_keys = Sampling::default();
+        let sampling = pass.sampling.map(sampling_from_map).unwrap_or(no_keys);
+        let keys = sampling_keys(&sampling).unwrap_or_default();
+        let eos_ids = self.eos_ids();
+
+        // The per-request figures (Python's `self.progress`/`self.last`), reset like the solo path:
+        // the engine-level progress figures are this run's from now on.
+        let mut progress = PromptProgress::default();
+        let mut last = RunState::default();
+        {
+            let mut figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+            figs.progress = None;
+            figs.prefill_tok_s_mean = None;
+        }
+
+        let (ids, text) = match &mut pass.prompt {
+            PassPrompt::Text(text) => (Vec::new(), Some(&mut **text)),
+            PassPrompt::Ids(ids) => (ids.iter().map(|&id| i64::from(id)).collect(), None),
+        };
+
+        let mut request = BatchRequest {
+            ids,
+            text,
+            keys,
+            max_new: pass.cap,
+            embeddings: pass.embeddings,
+            session: pass.session,
+            pin_session: pass.pin_session,
+            eos_ids,
+            progress: &mut progress,
+            last: &mut last,
+            // The slot stamps (`slot_hint`/`stamp_slot`) are a later slice; the batched path
+            // tolerates their absence.
+            stamps: None,
+        };
+
+        // The engine's answers to the batched path's liveness questions (Python's `self.gen`,
+        // `self.alive()`, `self.death_note()`, `self.batch_progress`). A restart swaps the run under
+        // the generation check (the EngineControl port), so `is_current` reads true until then.
+        let is_current = || true;
+        let alive = || run.alive();
+        let death_note = || self.death_note();
+        let batch_progress = || run.state().lock().unwrap_or_else(|e| e.into_inner()).batch_progress;
+        let ctx = BatchCtx {
+            run: &run,
+            slots: &self.slots,
+            slots_cv: &self.slots_cv,
+            ctl: &self.ctl,
+            prompt_lock: &self.prompt_lock,
+            slot_drafts: &self.slot_drafts,
+            gen: &self.gen,
+            is_current: &is_current,
+            alive: &alive,
+            death_note: &death_note,
+            batch_progress: &batch_progress,
+            silence_s: ENGINE_SILENCE_S,
+            info: &self.info,
+            max_context: self.max_context() as i64,
+            run_figs: &self.run_figs,
+        };
+
+        let outcome = generate_batched(&ctx, &mut request, pass.cancel, pass.stop_soon, emit);
+        // The request borrows `last`/`progress`/the prompt; release them before the figures below
+        // rebind `last` (the solo path moves its request into `generate_once`, which drops them).
+        drop(request);
+
+        // Persist the run's figures exactly as the solo path does (Python's `_parse_done` rebinds
+        // `self.last`, and the engine-level progress figures are the run's).
+        let mut figs = self.run_figs.lock().unwrap_or_else(|e| e.into_inner());
+        if last.last_gen > 0 {
+            figs.last_gen += 1;
+            let mut state = last;
+            state.last_gen = figs.last_gen;
+            figs.last = Some(state);
+        }
+        figs.progress = progress.progress;
+        figs.prefill_tok_s_mean = progress.prefill_tok_s_mean;
+        figs.prompt_state = progress.prompt_progress();
+        outcome
+    }
 }
 
 /// The `batch_slots` INFO fact as a slot count — 0 when the engine stated none or it does not
@@ -2233,6 +2483,11 @@ pub async fn start(
         gen: Arc::new(AtomicU64::new(1)),
         console: Arc::new(ConsoleLines::new()),
         slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
+        slots_cv: Arc::new(Condvar::new()),
+        ctl: Arc::new(Ctl::new()),
+        prompt_lock: Arc::new(std::sync::Mutex::new(())),
+        slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        shared_run: Arc::new(std::sync::Mutex::new(None)),
     })
 }
 
@@ -2739,6 +2994,11 @@ mod tests {
             gen: Arc::new(AtomicU64::new(1)),
             console: Arc::new(ConsoleLines::new()),
             slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
+            slots_cv: Arc::new(Condvar::new()),
+            ctl: Arc::new(Ctl::new()),
+            prompt_lock: Arc::new(std::sync::Mutex::new(())),
+            slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            shared_run: Arc::new(std::sync::Mutex::new(None)),
         };
         (engine, sender)
     }
@@ -2812,6 +3072,11 @@ mod tests {
                 gen: Arc::new(AtomicU64::new(1)),
                 console: Arc::new(ConsoleLines::new()),
                 slots: Arc::new(std::sync::Mutex::new(SlotState::new(batch, 1))),
+                slots_cv: Arc::new(Condvar::new()),
+                ctl: Arc::new(Ctl::new()),
+                prompt_lock: Arc::new(std::sync::Mutex::new(())),
+                slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+                shared_run: Arc::new(std::sync::Mutex::new(None)),
             }
         };
 
