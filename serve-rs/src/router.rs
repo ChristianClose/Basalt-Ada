@@ -37,7 +37,7 @@ use crate::pool_load::{parallel_loads_admitted, PoolReplica};
 use crate::prometheus::Peaks;
 use crate::service_core::{py_round, Outcome, REQUESTS_SHOWN};
 use crate::service_raw::{RawItem, RawRunArgs};
-use crate::service_run::{ChatRunArgs, ServiceFlow};
+use crate::service_run::{ChatPrepared, ChatPrepareArgs, ChatRunArgs, PrepareFailure, ServiceFlow};
 use crate::service_status::{pool_kv, KvCell, SlotStats};
 use crate::telemetry::Telemetry;
 use crate::startup::{Registry, FAILED, READY, REGISTER_WAIT_S, STARTING, Served};
@@ -595,6 +595,20 @@ pub trait RouterUnit: Send + Sync {
     }
 
     // The chat request operation: the chat routes run a prepared prompt through a model's service.
+
+    /// Python's chat routes' `svc.prepare(...)` (`handler_chat.py:57`): render and settle a chat
+    /// request's prompt on the model's service. Python prepares after `_take_turn` and `load`, on
+    /// the granted replica, and the handler feeds the settled [`ChatPrepared`] back as
+    /// [`RouterUnit::run`]'s args — this seam is that pair, shared by all three chat routes
+    /// (OpenAI, Anthropic and Responses convert their own messages, then prepare the same way).
+    /// The default refuses, worded as the other refusals are; a unit carrying a service runs it
+    /// over its core.
+    fn prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
+        let _ = args;
+        Err(PrepareFailure::Request(RequestError::Client(
+            "this model cannot prepare a chat request".to_string(),
+        )))
+    }
 
     /// Python's chat routes' `svc.run(...)` (`handler_chat.py`): run one chat request through the
     /// model's service, emitting its items through `emit` until the run ends or `emit` returns

@@ -26,7 +26,9 @@ use crate::router::{RouterUnit, TotalsResetError};
 use crate::service_core::{CoreTokenizer, LoadKind, Outcome, PassPrompt, ServiceCore};
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
-use crate::service_run::{ChatPrompt, ChatRunArgs, ReqPrompt, RunRequest, ServiceFlow};
+use crate::service_run::{
+    ChatPrepared, ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ReqPrompt, RunRequest, ServiceFlow,
+};
 use crate::service_turn::TurnWait;
 use crate::service_status::{KvCell, SlotStats};
 use crate::telemetry::Telemetry;
@@ -641,6 +643,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         Ok(())
     }
 
+    /// Python's chat routes' `svc.prepare(...)`: prepare one chat request over the core — the
+    /// same lock [`RouterUnit::run`] takes, taken before it. The handler prepares on the granted
+    /// replica after the load, exactly as `handler_chat.py` does, and hands the settled
+    /// [`ChatPrepared`] back through [`RouterUnit::run`]; all three chat routes share this seam.
+    fn prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
+        let mut core = self.core.lock().unwrap();
+        core.prepare(args)
+    }
+
     /// Python's chat routes' `svc.run(...)`: run one chat request over the core — the owned
     /// [`ChatRunArgs`] bundle becomes a [`RunRequest`] over the prompt the core borrows. The text
     /// case builds the [`PromptText`] from the core's tokenizer, as [`RouterUnit::run_raw`] does
@@ -873,6 +884,127 @@ mod tests {
         let prompts = engine.prompts.lock().unwrap();
         assert_eq!(prompts.len(), 1, "the engine saw the prompt once");
         assert_eq!(prompts[0], prompt_ids, "the ids prompt reached the engine");
+    }
+
+    /// The prepare seam: a handler converts its request, prepares it on the unit, and runs the
+    /// settled prompt back through the same seam — Python's `handler_chat.py` order (prepare on the
+    /// granted replica after the load, then `svc.run`), over the replaying engine. All three chat
+    /// routes convert their own messages and then share this pair of seams.
+    #[test]
+    fn a_handler_prepares_a_request_and_runs_it_through_the_seam() {
+        let engine = Arc::new(ChatReplayEngine {
+            reply: scripted_reply("prepared and run"),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let template = crate::chat_template::ChatTemplate::new(include_str!("../../serve/chat_template.jinja"))
+            .expect("the qwen template compiles");
+        let unit = ServiceUnit::new(
+            ServiceCore::new(engine.clone(), ByteTokenizer, Box::new(Qwen::new()), "m", None)
+                .with_template(template, false),
+            None,
+        );
+        // The request as the client sent it; the converter is the route's own (the OpenAI route's here).
+        let req = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+        let (messages, _tools, _kw) = crate::frontend::openai_to_messages(&req, false).expect("converts");
+        // Thinking off: the settled request then needs no wrap-up continuation pass, so the engine
+        // reads the prepared prompt exactly once.
+        let mut kwargs = Map::new();
+        kwargs.insert("enable_thinking".to_string(), serde_json::json!(false));
+        let prepared = unit
+            .prepare(&ChatPrepareArgs {
+                messages: &messages,
+                tools: None,
+                kwargs: &kwargs,
+                max_new: 100,
+                force: None,
+            })
+            .expect("the seam prepares on the unit's core");
+        assert!(
+            matches!(prepared.prompt, ChatPrompt::Ids(_)),
+            "an ids engine encodes the prompt"
+        );
+        assert_eq!(prepared.max_new, 100, "the asked cap fits the context and stays");
+        assert!(!prepared.thinking, "the request's thinking switch settles off");
+        // The settled request runs through the same seam: its prompt, thinking and cap become the
+        // run's args, exactly as the handler feeds them back.
+        let mut texts = String::new();
+        let result = unit.run(
+            ChatRunArgs {
+                prompt: prepared.prompt,
+                thinking: prepared.thinking,
+                tools: None,
+                max_new: prepared.max_new,
+                sampling: Some(Map::new()),
+                cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+                force: None,
+                session: None,
+                live: None,
+                stream_tools: false,
+                pin_session: false,
+            },
+            &mut |item| match item {
+                ServiceItem::Event(ev) if ev.kind == EventKind::Content => {
+                    texts.push_str(&ev.text);
+                    ServiceFlow::Continue
+                }
+                _ => ServiceFlow::Continue,
+            },
+        );
+        assert!(result.is_ok(), "the run completed: {result:?}");
+        assert_eq!(texts, "prepared and run", "the prepared prompt's reply came back");
+        let prompts = engine.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "the engine read the prepared prompt once");
+    }
+
+    /// The default of the seam: a unit that carries no service refuses to prepare, worded as the
+    /// run seam's refusal is — the chat routes' shared 5xx for a model without a service.
+    #[test]
+    fn a_unit_without_a_service_refuses_to_prepare() {
+        struct Bare;
+        impl RouterUnit for Bare {
+            fn model(&self) -> String {
+                "bare".to_string()
+            }
+            fn gpu_indices(&self) -> Option<Vec<i64>> {
+                None
+            }
+            fn gpu_index(&self) -> Option<i64> {
+                None
+            }
+            fn vision_card(&self) -> Option<i64> {
+                None
+            }
+            fn reading(&self) -> usize {
+                0
+            }
+            fn expected_slots(&self) -> Option<usize> {
+                None
+            }
+            fn batch(&self) -> usize {
+                0
+            }
+            fn load(&self) -> Result<(), ServerFailure> {
+                Ok(())
+            }
+            fn stop(&self) {}
+        }
+        let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+        let kwargs = Map::new();
+        let failure = Bare
+            .prepare(&ChatPrepareArgs {
+                messages: &messages,
+                tools: None,
+                kwargs: &kwargs,
+                max_new: 100,
+                force: None,
+            })
+            .expect_err("the bare unit refuses");
+        match failure {
+            PrepareFailure::Request(crate::errors::RequestError::Client(text)) => {
+                assert!(text.contains("cannot prepare"), "the refusal says so: {text}");
+            }
+            other => panic!("not a client refusal: {other:?}"),
+        }
     }
 
     /// The text case of the seam: a rendered text prompt reaches the engine as a `PromptText` —
