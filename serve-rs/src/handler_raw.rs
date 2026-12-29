@@ -603,6 +603,62 @@ pub(crate) fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), Ser
     Ok(())
 }
 
+/// Runs synchronous, possibly long work (a queue wait, a model load, prompt preparation, a whole
+/// non-streaming generation) from an async handler without starving the runtime. Called bare, that
+/// work pins a worker thread for its whole duration, so a few queued requests stall health checks,
+/// auth and the console. On a multi-thread runtime this is `block_in_place`: the worker's other
+/// tasks move to a fresh thread while this one blocks. A current-thread runtime (the unit tests')
+/// cannot do that and panics on `block_in_place`, so the work just runs in place there.
+pub(crate) fn blocking<R>(work: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
+    }
+}
+
+#[cfg(test)]
+mod blocking_tests {
+    use super::blocking;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    /// On one worker thread, bare blocking work starves every other task; `blocking` must not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn blocking_work_does_not_starve_the_runtime() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let ticker = Arc::clone(&ticks);
+        tokio::spawn(async move {
+            loop {
+                ticker.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let seen = Arc::clone(&ticks);
+        let advanced = tokio::spawn(async move {
+            let before = seen.load(Ordering::SeqCst);
+            blocking(|| std::thread::sleep(Duration::from_millis(300)));
+            seen.load(Ordering::SeqCst) - before
+        })
+        .await
+        .unwrap();
+        assert!(advanced >= 5, "the ticker ran {advanced} times while the work blocked");
+    }
+
+    /// A current-thread runtime cannot `block_in_place`; the work must run in place, not panic.
+    #[tokio::test]
+    async fn blocking_runs_in_place_on_a_current_thread_runtime() {
+        assert_eq!(blocking(|| 7), 7);
+    }
+
+    #[test]
+    fn blocking_runs_with_no_runtime_at_all() {
+        assert_eq!(blocking(|| 7), 7);
+    }
+}
+
 /// The status, the error body's `error` and whether the answer carries Retry-After that a lifecycle
 /// failure earns (Python's `do_POST`'s except clauses, handler.py:846-879, and `_queue_refused`):
 /// a full queue is a 429 with a `rate_limit_error`, a queue that ran out a 503, a busy model a 409,
@@ -822,13 +878,13 @@ pub async fn completions(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
     // the service the model resolved to.
     let unit = turn.replica();
-    if let Err(failure) = unit.load() {
+    if let Err(failure) = blocking(|| unit.load()) {
         return server_failure_response(&failure, state.router.stopping());
     }
     let args = RawRunArgs {
@@ -856,7 +912,7 @@ pub async fn completions(
             }
         }
     };
-    let result = unit.run_raw(args, &mut emit);
+    let result = blocking(|| unit.run_raw(args, &mut emit));
     if let Err(failure) = result {
         return render_raw_failure(&failure);
     }
@@ -1139,12 +1195,12 @@ fn kobold_generate_core(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`).
     let unit = turn.replica();
-    if let Err(failure) = unit.load() {
+    if let Err(failure) = blocking(|| unit.load()) {
         return server_failure_response(&failure, state.router.stopping());
     }
     let args = RawRunArgs {
@@ -1162,7 +1218,7 @@ fn kobold_generate_core(
         items.push(item);
         ServiceFlow::Continue
     };
-    if let Err(failure) = unit.run_raw(args, &mut emit) {
+    if let Err(failure) = blocking(|| unit.run_raw(args, &mut emit)) {
         return render_raw_failure(&failure);
     }
     // The stop string the text keeps: koboldcpp leaves it in only with `trim_stop` false. Read off the

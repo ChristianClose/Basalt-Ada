@@ -2679,11 +2679,34 @@ mod engine_words_tests {
 // ===========================================================================
 
 /// The repository root — Python's `serve.ROOT`, which config.py resolves the
-/// `{root}/` flag-table defaults against. Here it is the parent of serve-rs.
+/// `{root}/` flag-table defaults against. Here it is the install root (bin/, serve/, data/ under one
+/// directory, as the Dockerfile lays it out), found from the running executable; the parent of serve-rs under
+/// `cargo test`. Never the build machine's source path: that does not exist on a deployed machine.
 pub fn root() -> PathBuf {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(locate_root).clone()
+}
+
+#[cfg(test)]
+fn locate_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// The nearest directory above the executable holding both `serve/` and `data/` (an install root, or the repo
+/// checkout when run from `serve-rs/target/...`); else the working directory.
+#[cfg(not(test))]
+fn locate_root() -> PathBuf {
+    let from_exe = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()?
+            .ancestors()
+            .find(|dir| dir.join("serve").is_dir() && dir.join("data").is_dir())
+            .map(Path::to_path_buf)
+    });
+    from_exe
+        .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 

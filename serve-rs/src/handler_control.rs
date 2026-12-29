@@ -337,8 +337,10 @@ pub async fn load(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     };
     let turn = state.router.join(&shown, &JoinOpts::default());
     // Python's `_take_turn` ends with `self.svc = self.turn.replica`, and the load runs on it.
-    let outcome = handler_raw::wait_for_turn(&state.router, &turn)
-        .and_then(|()| state.router.load(&turn.replica()));
+    let outcome = handler_raw::blocking(|| {
+        handler_raw::wait_for_turn(&state.router, &turn)
+            .and_then(|()| state.router.load(&turn.replica()))
+    });
     state.router.leave(&turn);
     match outcome {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "loaded" }))).into_response(),
@@ -545,8 +547,9 @@ async fn model_control(
     } else if state.router.is_pooled(&target) || target.loading() {
         // handler.py:687-690: a load in progress: wait for it like any request.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome =
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| state.router.load(&target));
+        let outcome = handler_raw::blocking(|| {
+            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| state.router.load(&target))
+        });
         state.router.leave(&turn);
         match outcome {
             Ok(()) => "loaded".to_string(),
@@ -556,8 +559,9 @@ async fn model_control(
         // handler.py:691-703: another model's turn: this load waits for it, then takes the
         // service's FIFO without waiting — held or busy reads as 409 model_busy.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome =
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| target.control_load());
+        let outcome = handler_raw::blocking(|| {
+            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| target.control_load())
+        });
         state.router.leave(&turn);
         match outcome {
             Ok(()) => "loaded".to_string(),

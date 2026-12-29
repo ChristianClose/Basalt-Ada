@@ -106,7 +106,9 @@ static KEY_SHAPE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:-[a-zA-Z]|[a-z0-9][a-z0-9-]*)$").unwrap());
 /// `{name}` inside a help text, as `problems`' help check reads it.
 static BRACE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{(\w+)\}").unwrap());
-/// `table.built_in_models`' read of cmake/models.cmake.
+/// `table.built_in_models`' read of cmake/models.cmake. Test-only: it reads the source checkout, which a
+/// deployed binary does not have.
+#[cfg(test)]
 static BUILTIN_MODELS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^set\(BASALT_BUILTIN_MODELS (.*)\)$").unwrap());
 
@@ -127,7 +129,9 @@ fn toml_repr(value: &Toml) -> String {
     }
 }
 
-/// The models a build can contain, from cmake/models.cmake. `built_in_models` in `table.py`.
+/// The models a build can contain, from cmake/models.cmake. `built_in_models` in `table.py`. Test-only (reads
+/// the source checkout via the compile-time manifest dir, which only means something where it was built).
+#[cfg(test)]
 pub fn built_in_models() -> Vec<String> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cmake/models.cmake");
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -349,14 +353,13 @@ pub fn load_from(text: &str) -> Result<Table, String> {
     Ok(out)
 }
 
-/// The table, read once from `data/flags.toml` beside the crate. `load` in `flag_table.py`.
+/// `data/flags.toml`, embedded at build time so the binary does not need the source checkout at run time.
+const FLAGS_TOML: &str = include_str!("../../data/flags.toml");
+
+/// The table, parsed once from the embedded `data/flags.toml`. `load` in `flag_table.py`.
 pub fn load() -> &'static Table {
     TABLE.get_or_init(|| {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../data/flags.toml");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-        load_from(&text)
-            .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+        load_from(FLAGS_TOML).unwrap_or_else(|e| panic!("cannot read the embedded data/flags.toml: {e}"))
     })
 }
 

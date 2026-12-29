@@ -1738,7 +1738,15 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
                             cont_prompt = Some(new_ids);
                             reply_at = Some(base_len_retry as i64);
                             parser = self.dialect.parser(false, tools_ref, stream_tools);
-                            let marks = self.marks().map_err(setup_failure)?;
+                            // A `?` here would skip the `finally` below (`settle_request`) and leave the
+                            // slot busy; end the passes through `body_err` instead, as the budget does.
+                            let marks = match self.marks() {
+                                Ok(marks) => marks,
+                                Err(e) => {
+                                    body_err = Some(setup_failure(e));
+                                    break 'passes;
+                                }
+                            };
                             detok = Detokenizer::new(self.tok.clone(), marks);
                             tail = String::new();
                             closed_early = true;

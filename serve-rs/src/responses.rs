@@ -35,7 +35,7 @@ use crate::errors::{RequestError, ServerFailure};
 use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, sampling_from_raw, session_id_from,
-    TurnGuard, unknown_model_response, wait_for_turn,
+    TurnGuard, blocking, unknown_model_response, wait_for_turn,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, MAX_TOP, REQUEST_KEY as LOGPROBS_KEY};
@@ -2757,13 +2757,13 @@ pub async fn responses(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
         return responses_server_failure(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
     // the service the model resolved to.
     let unit = turn.replica();
-    if let Err(failure) = unit.load() {
+    if let Err(failure) = blocking(|| unit.load()) {
         return responses_server_failure(&failure, state.router.stopping());
     }
     // The grammar rides the sampling map, where the run reads it (Python's `req[GRAMMAR_KEY]`).
@@ -2778,12 +2778,14 @@ pub async fn responses(
     let prepare_tools = forced_tools
         .as_ref()
         .map(|tools| Value::Array(tools.clone()));
-    let prepared = match unit.prepare(&ChatPrepareArgs {
-        messages: &messages,
-        tools: prepare_tools.as_ref(),
-        kwargs: &kw,
-        max_new: requested,
-        force: force.as_deref(),
+    let prepared = match blocking(|| {
+        unit.prepare(&ChatPrepareArgs {
+            messages: &messages,
+            tools: prepare_tools.as_ref(),
+            kwargs: &kw,
+            max_new: requested,
+            force: force.as_deref(),
+        })
     }) {
         Ok(prepared) => prepared,
         Err(PrepareFailure::Starting(message)) => {
@@ -2850,9 +2852,11 @@ pub async fn responses(
         // The blocking path (handler_chat.py lines 125-148): the whole generation through the
         // assembler, collected into the single response object a non-streaming client gets.
         let mut collected: Vec<Value> = asm.start();
-        let result = unit.run(args, &mut |item| {
-            collected.extend(feed_item(&mut asm, &item));
-            ServiceFlow::Continue
+        let result = blocking(|| {
+            unit.run(args, &mut |item| {
+                collected.extend(feed_item(&mut asm, &item));
+                ServiceFlow::Continue
+            })
         });
         if let Err(failure) = result {
             return run_failure_response(&failure, state.router.stopping());
