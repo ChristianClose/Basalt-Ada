@@ -316,7 +316,7 @@ impl ToolMarkupHold {
         }
     }
 
-    fn send(&mut self, mut ev: Event) -> Event {
+    fn send(&mut self, ev: Event) -> Event {
         if !ev.text.is_empty() {
             self.sent.push(ev.text.clone());
             let joined = format!("{}{}", self.prev, ev.text);

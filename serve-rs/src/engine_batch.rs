@@ -28,7 +28,7 @@ use crate::engine_control::{
     QueueEmpty, WakeEvent,
 };
 use crate::engine_lines::{int_fact, request_err};
-use crate::engine_run::{EngineProc, EngineRun, Queue, QueueItem};
+use crate::engine_run::{EngineRun, Queue, QueueItem};
 use crate::engine_solo::{SoloFailure, SoloFlow, SoloYield, HEARTBEAT_S, KILL_WAIT_S, SILENT_NOTE};
 use crate::engine_slots::{
     check_bdone, fact_set, is_digit_word, RequestStamps, SlotState, WaitEntry, BDONE_WAIT_S,
@@ -440,7 +440,9 @@ pub fn take_control(
     }
     let mut beat_at = monotonic_secs();
     let mut acquired = false;
-    let mut outcome = Ok(ControlTurn::Cancelled);
+    // Every `break` below assigns `outcome` exactly once and then leaves the loop, so the
+    // binding is initialised once per path: no pre-seeded value and no `mut` are warranted.
+    let outcome;
     loop {
         // Python: `if not self.alive() and not self.starting: raise EngineDied(...)` — `starting`
         // is false throughout this port (a restart swaps the run under the generation check).
@@ -2037,7 +2039,9 @@ fn admission_phase(
 ) -> AdmissionEnd {
     // Python 230: this request's place in the slot line.
     let mut ticket: Option<usize> = None;
-    let mut end = AdmissionEnd::Returned;
+    // Every `break 'adm` below assigns `end` exactly once and then leaves the loop, so the
+    // binding is initialised once per path: no dead initializer and no `mut` are warranted.
+    let end;
     'adm: loop {
         // Python 233-283: with no slot, prefer the one holding this prompt's start, else the longest unused.
         if state.slot.is_none() {

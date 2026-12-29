@@ -21,7 +21,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::service_core::{
     py_round, slot_tag, CoreTokenizer, ServiceCore, LIVE_EVERY_S, LIVE_MIN_S, RATE_SAMPLES,
@@ -405,6 +405,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn user() -> Value {
         json!({"role": "user", "content": "hi"})

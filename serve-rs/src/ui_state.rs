@@ -86,6 +86,7 @@ impl UIState {
     }
 
     /// Python's `close`: stop the worker and wake the clients parked on a frame.
+    #[allow(dead_code)] // staged: the UI's close path calls this once the handler lifecycle is wired.
     pub fn close(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         // Wake any client parked in `changed()` so it observes the stop at once. The current value

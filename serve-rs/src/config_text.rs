@@ -347,6 +347,7 @@ impl Part {
     }
 
     /// The lines of a settled part (and the disk's of an open place).
+    #[allow(dead_code)] // staged: the config editor's diff view reads a part's lines once it is wired.
     pub fn lines(&self) -> &[String] {
         match self {
             Part::Same(lines) => lines,
@@ -922,6 +923,7 @@ fn boot() -> &'static str {
 /// (mtime ns, size, inode) of a file, as `os.stat` reports it; None when it cannot be stat'ed.
 type StatKey = (i64, u64, u64);
 
+#[allow(dead_code)] // staged: the config editor's file-change detection calls this.
 fn stat_key(path: &Path) -> Option<StatKey> {
     let md = std::fs::metadata(path).ok()?;
     let nanos = md
@@ -940,6 +942,7 @@ pub struct ConfigText {
     /// What the file on disk sets, comments aside; None when it can't be read.
     started: Option<Value>,
     /// What [`pending`] last read: (the file's stat, its answer).
+    #[allow(dead_code)] // staged: `pending`'s stat cache rides the config editor's wiring.
     seen: Option<(Option<StatKey>, bool)>,
     /// The `_settings` seam: what the file on disk sets now. The test replaces it the way it
     /// replaces the bound method.
@@ -967,6 +970,7 @@ impl ConfigText {
     /// `pending` in `serve/config_text.py`: whether the file sets other things than the server
     /// started with, so a restart would change them. Asked with every state frame: the file is
     /// read only when its stat is another one.
+    #[allow(dead_code)] // staged: the state frame that asks this rides the config editor's wiring.
     pub fn pending(&mut self) -> bool {
         if self.started.is_none() {
             return false;
@@ -1398,6 +1402,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 mod text_tests {
     //! The `ConfigText` tests: `test_config_text.py`'s `Text` class, case for case.
 

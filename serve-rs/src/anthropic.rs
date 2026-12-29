@@ -92,6 +92,7 @@ pub struct DoneFacts {
     /// The server closed the thinking: the budget or a loop.
     pub reasoning_wrap_up: Option<Value>,
     /// The tool-markup retry's report — `{reason, chars, names}` — when a held tool markup forced a retry.
+    #[allow(dead_code)] // staged: the tool-markup retry's report rides the service wiring, like `reasoning_tokens`.
     pub tool_markup_retry: Option<Value>,
     /// The reply the client got ends in markup that is no call — `{reason, chars, names}`.
     pub unread_tool_markup: Option<Value>,

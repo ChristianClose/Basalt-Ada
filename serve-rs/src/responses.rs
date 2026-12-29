@@ -1961,6 +1961,7 @@ impl Assembler {
     }
 
     /// A keep-alive event; SSE comments would not reset a client's idle timer. Mirrors `Assembler.in_progress`.
+    #[allow(dead_code)] // staged: the responses assembler's keep-alive event rides the streaming wiring.
     pub fn in_progress(&mut self) -> Value {
         let response = self.snapshot();
         self.event("response.in_progress", json!({"response": response}))
@@ -2171,6 +2172,7 @@ impl Assembler {
     }
 
     /// A generated token's logprobs. Mirrors `Assembler.logprob`.
+    #[allow(dead_code)] // staged: the assembler's logprob capture rides the streaming wiring.
     pub fn logprob(&mut self, channel: &str, entry: Value, index: Option<usize>) {
         match channel {
             "content" => self.lps.push(entry),
