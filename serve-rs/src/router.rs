@@ -625,6 +625,23 @@ pub trait RouterUnit: Send + Sync {
             "this model cannot run a chat request".to_string(),
         )))
     }
+
+    /// The model's dialect's format kwargs for the request's response format (Python's handler's
+    /// `kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))`,
+    /// `handler_chat.py:37`): the kwargs the model's dialect adds to the request's template kwargs
+    /// before the service prepares. The default adds none, as a dialect that overrides nothing does.
+    fn format_kwargs(&self, response_format: Option<&Value>) -> Map<String, Value> {
+        let _ = response_format;
+        Map::new()
+    }
+
+    /// The model's dialect's opening of a forced call (Python's
+    /// `forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)`,
+    /// `handler_chat.py:34`); empty where Python's `forced_opening` is None.
+    fn forced_opening(&self, name: Option<&str>) -> String {
+        let _ = name;
+        String::new()
+    }
 }
 
 /// A unit's identity: Python compares Services with `is` and keys `id()`-based dicts, so the

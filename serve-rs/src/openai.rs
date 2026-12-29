@@ -1,20 +1,18 @@
 //! The OpenAI-compatible `/v1/chat/completions` endpoint.
 //!
-//! This is the Rust counterpart of `serve/handler_chat.py` + `serve/api/openai.py` + the reply parse of
-//! `serve/output_parser.py`. The M2 milestone adds tool calls; grammar and logprobs remain. The path a
-//! request takes:
+//! This is the Rust counterpart of `serve/handler_chat.py`'s `_openai` + `serve/api/openai.py`. The
+//! path a request takes (Python's order, handler_chat.py:33-77):
 //!
-//! 1. parse and validate the request (`ChatRequest`, `checked_max_tokens`, `n == 1`);
-//! 2. resolve the thinking controls and render the Qwen4 prompt (`qwen4::render_spans`);
-//! 3. build the engine's GENT line (`engine::build_gent_payload`);
-//! 4. drive the engine (`engine::Engine::generate`) and decode the tokens (`tokenizer`);
-//! 5. parse the reply with the [`OutputParser`] into reasoning/content/tool-call events;
-//! 6. answer with an OpenAI `chat.completion` (blocking) or a stream of `chat.completion.chunk`s (SSE).
-//!
-//! The thinking/content split mirrors the Python `OutputParser`: the prompt is pre-filled with the opening
-//! `` so the model writes its reasoning first and closes it with ``; everything before that close is
-//! `reasoning_content`, everything after is `content`, and the newlines immediately after the close are not
-//! part of the answer.
+//! 1. parse and validate the request (`ChatRequest`, `checked_max_tokens`, `n == 1`, the stream
+//!    options);
+//! 2. convert it (`frontend::openai_to_messages`), resolve `tool_choice` (`forced_call`), and
+//!    settle the grammar, the stops and the logprobs ask;
+//! 3. take the model's turn and load it (the raw routes' pattern: `router.service_for` →
+//!    `router.join` → `unit.load`);
+//! 4. prepare the prompt on the granted replica (`RouterUnit::prepare` — the service renders the
+//!    model's own chat template and settles the cap) and run it (`RouterUnit::run`);
+//! 5. emit the run's [`ServiceItem`]s as OpenAI chunks (`Emitter`) — a stream of
+//!    `chat.completion.chunk`s (SSE) or one collected `chat.completion` (`collect_completion`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
@@ -23,27 +21,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::anthropic::ServiceItem;
-use crate::engine::{build_gent_payload, finish_reason, DoneInfo, GenEvent, Sampling};
+use crate::engine::finish_reason;
+use crate::engine_control::WakeEvent;
 use crate::grammar;
-use crate::handler_raw::resolve_model;
+use crate::handler_raw::{
+    client_request_id_from, pin_session_from, render_raw_failure, resolve_model,
+    server_failure_response, session_id_from, unknown_model_response, TurnGuard, wait_for_turn,
+};
+use crate::live::LiveRequest;
 use crate::logit_bias;
 use crate::logprobs;
-use crate::output_parser::OutputParser;
-use crate::qwen4::{self, Message, ReasoningEffort};
+use crate::qwen4;
 #[cfg(test)]
 use crate::qwen4::THINK_CLOSE;
+use crate::router::{JoinOpts, Router, RouterUnit};
+use crate::service_run::{ChatPrepareArgs, ChatRunArgs, PrepareFailure, ServiceFlow};
 use crate::structured;
-use crate::tokenizer::{Tokenizer, Utf8Tail};
 use crate::tool_calls::{forced_call, Event as OutEvent, EventKind, ToolCall};
 use crate::{AppState, ModelInfo};
 
@@ -63,6 +66,11 @@ const STREAM_DONE: &str = "[DONE]";
 /// A `/v1/chat/completions` request. Unknown fields are ignored, as OpenAI clients send vendor extensions;
 /// `messages` and `tools` are kept raw because Python's `openai_to_messages` accepts double-encoded JSON
 /// strings for them (`_object_list` decodes them) and validates each entry.
+///
+/// The sampler fields (temperature, top_p, …) are read off the raw request by
+/// [`crate::handler_raw::sampling_from_raw`], as Python's `checked_sampling(req)` reads them off
+/// `req`; the typed fields exist to validate the request's shape and to document the wire format.
+#[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[serde(default)]
@@ -145,6 +153,15 @@ pub struct ChatRequest {
     /// spec then says `"parallel": false`.
     #[serde(default)]
     pub parallel_tool_calls: Option<Value>,
+    /// OpenAI `stop`: a string or a list of strings that end the reply. [`crate::text::stop_strings`]
+    /// validates it; the valid ones ride the sampling, and the run's `StopMatcher` cuts the answer
+    /// at them (Python's `stop_strings(req)` in handler_chat.py, serve/service.py:98).
+    #[serde(default)]
+    pub stop: Option<Value>,
+    /// Anthropic's `stop_sequences`: the same stops under the other route's name; Python's
+    /// `stop_strings` reads it when `stop` is absent (serve/util/text.py:113).
+    #[serde(default)]
+    pub stop_sequences: Option<Value>,
     /// The request's own `grammar` (GBNF text) or `grammar_schema` (a JSON schema), held in place of
     /// what its response format asks for; only with the server's `--gbnf-grammar on`.
     #[serde(default)]
@@ -351,6 +368,10 @@ impl ThinkingSplitter {
 /// with the request-side validation of `_tool_list` in `serve/frontend.py` (OpenAI "function" wrapper):
 /// a list of tool objects, each with a non-empty name, an MCP `inputSchema` renamed to `parameters`, and a
 /// `parameters` (or `parameters.properties`) object when present. Absent, null or a falsy value is no tools.
+///
+/// The chat route's conversion (`frontend::openai_to_messages`) carries its own copy of this; the
+/// handler no longer calls it directly, so it is exercised by this module's tests only.
+#[allow(dead_code)]
 pub fn bare_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
     /// The shape string Python's error messages name, for the OpenAI wrapper.
     const SHAPE: &str = "{\"type\": \"function\", \"function\": {\"name\": ..., \"parameters\": {...}}}";
@@ -394,6 +415,7 @@ pub fn bare_tools(tools: Option<&Value>) -> Result<Vec<Value>, String> {
 
 /// A tool's `parameters` must be an object when present, and its `properties` too — mirroring the schema
 /// checks of `_tool_list` in `serve/frontend.py`.
+#[allow(dead_code)] // reached only through `bare_tools`, which the handler no longer calls.
 fn validate_tool_schema(index: usize, name: &str, schema: Option<&Value>) -> Result<(), String> {
     const KEY: &str = "parameters";
     if let Some(schema) = schema.filter(|s| !s.is_null()) {
@@ -416,6 +438,7 @@ fn validate_tool_schema(index: usize, name: &str, schema: Option<&Value>) -> Res
 }
 
 /// A JSON value's Python `type(...).__name__`, for the error texts of `_tool_list`.
+#[allow(dead_code)] // reached only through `validate_tool_schema`.
 fn py_type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "NoneType",
@@ -525,7 +548,11 @@ pub fn stable_tool_order(cache: &mut ToolOrderCache, tools: &[Value]) -> Vec<Val
 /// complete, unambiguous, duplicate-free bijection: a length mismatch, a missing/empty/non-string id, a
 /// duplicate id, or two different id sets leave the run exactly as received. Mirrors
 /// `_order_chat_tool_results` in `serve/frontend.py`; its `_call_id` bookkeeping is unnecessary here
-/// because the raw request already carries `tool_call_id`/`id`, which [`Message::from_value`] reads.
+/// because the raw request already carries `tool_call_id`/`id`, which the converter reads.
+///
+/// The chat route's conversion (`frontend::openai_to_messages`) carries its own copy; the handler no
+/// longer calls it directly, so it is exercised by this module's tests only.
+#[allow(dead_code)]
 pub fn order_chat_tool_results(messages: &[Value]) -> Vec<Value> {
     /// Sort key for a result whose id is not in the bijection; unreachable once the bijection check
     /// passes, but it keeps the sort key total.
@@ -603,6 +630,10 @@ fn call_arguments(call: &ToolCall) -> String {
 }
 
 /// The pieces of a blocking (non-streaming) reply, as `openai_collect` produces them.
+///
+/// The non-streaming chat route now collects through [`collect_completion`] over the emitter's
+/// chunks; this is exercised by this module's tests only.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub struct ReplyParts {
     /// The concatenated `reasoning_content`.
@@ -619,6 +650,7 @@ pub struct ReplyParts {
 /// emits whole `ToolCall` events; each becomes one complete `tool_calls` entry. The finish reason is
 /// `tool_calls` exactly when at least one call came and the engine stopped cleanly; a call whose arguments
 /// are not complete JSON is dropped unless the finish says `tool_calls` (mirrors `openai_collect`).
+#[allow(dead_code)] // exercised by this module's tests; the handler collects through `collect_completion`.
 pub fn collect_reply(events: &[OutEvent], engine_finish: &str) -> ReplyParts {
     let mut reasoning = String::new();
     let mut content = String::new();
@@ -761,33 +793,34 @@ impl ToolStreamer {
 // ---------------------------------------------------------------------------
 
 /// `POST /v1/chat/completions`.
-pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
-    let request: ChatRequest = match serde_json::from_slice(&body) {
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // The request as the client sent it — the converter and the sampling checks read it the way
+    // Python's `req` does — and as the typed request the checks name their fields from.
+    let request_value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid request body: {error}"),
+            )
+        }
+    };
+    let request: ChatRequest = match serde_json::from_value(request_value.clone()) {
         Ok(request) => request,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, &format!("invalid request body: {error}")),
+        Err(error) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid request body: {error}"),
+            )
+        }
     };
 
-    if let Err(message) = checked_n(request.n) {
-        return error_response(StatusCode::BAD_REQUEST, &message);
-    }
-
-    // The stream_options / return_progress 400 group, mirroring handler_chat.py:41-43 — both are raised
-    // before any engine call. `include_usage` decides the stream's usage shape (a chunk of its own
-    // versus usage riding the finish chunk); `return_progress` is validated here and answered as
-    // absent until the service layer's progress chunks land (p4-handler).
-    let include_usage = match checked_stream_options(request.stream_options.as_ref(), request.stream) {
-        Ok(include_usage) => include_usage,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    };
-    if let Err(message) = checked_return_progress(request.return_progress.as_ref(), request.stream) {
-        return error_response(StatusCode::BAD_REQUEST, &message);
-    }
-
-    // The model resolves through the router exactly as handler.py:793-807's shared dispatch does. The
-    // typed request's model is wrapped back into a Value so the resolution reads an absent model the way
-    // Python's `req.get("model")` does (a non-string name serde has already refused above); an unknown
-    // name is a 404 in the responses shape, and with one model loaded an unknown non-blank name is still
-    // served by the only one (#456).
+    // The model resolves through the router exactly as the raw routes do (handler_raw.rs's
+    // `completions`): the index for the state's facts, then the unit the router serves it under.
     let model_value = request
         .model
         .as_deref()
@@ -796,116 +829,32 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
         Ok(index) => index,
         Err(response) => return response,
     };
-    let model = &state.models[index];
-    let engine = state.engines[index].clone();
-    let tokenizer = Arc::clone(&state.tokenizers[index]);
+    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+        Ok(Some(unit)) => unit,
+        Ok(None) | Err(_) => return unknown_model_response("/v1/chat/completions", model_value.as_ref()),
+    };
 
-    // Decode `messages` — a double-encoded JSON string is accepted, as in `_object_list` — then restore
-    // out-of-order tool results to their assistant's call order, mirroring `openai_to_messages` in
-    // `serve/frontend.py`, which reorders first and converts second.
-    let raw_messages = match qwen4::object_list(request.messages.as_ref(), "messages") {
-        Ok(messages) => messages,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    };
-    let ordered = order_chat_tool_results(&raw_messages);
-    let mut messages = Vec::with_capacity(ordered.len());
-    for value in &ordered {
-        match Message::from_value(value) {
-            Ok(message) => messages.push(message),
-            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-        }
-    }
-    if messages.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "messages: at least one message is required");
-    }
-    // System messages after the first are sent as the user's in their place — Qwen4's template takes
-    // a system turn only first (mirroring `place_late_system` in `openai_to_messages`).
-    let mut messages = qwen4::place_late_system(messages, qwen4::LATE_SYSTEM);
-
-    // The request's tools as bare functions, with the request-side validation of `_tool_list`; then
-    // resolve `tool_choice` into the tools to offer and the opening of the call the reply must make —
-    // mirroring handler_chat.py. `"none"` offers no tools; an invalid choice or tool list is a 400
-    // raised before any engine call.
-    let bare = match bare_tools(request.tools.as_ref()) {
-        Ok(bare) => bare,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    };
-    // Keep the prompt prefix stable across requests that list the same tools in another order,
-    // mirroring `stable_tool_order` in `openai_to_messages`.
-    let bare = {
-        let mut orders = TOOL_ORDERS.lock().unwrap_or_else(|e| e.into_inner());
-        stable_tool_order(&mut orders, &bare)
-    };
-    let (forced_tools, force) =
-        match forced_call(request.tool_choice.as_ref().unwrap_or(&Value::Null), Some(&bare), None) {
-            Ok(result) => result,
+    // Python's `_openai` (handler_chat.py:33-77), in its order. The conversion is the port of
+    // `openai_to_messages`: the tool results restored to their assistant's call order, the tools in
+    // their stable order, the thinking controls resolved into the template kwargs.
+    let (messages, tools, kwargs) =
+        match crate::frontend::openai_to_messages(&request_value, qwen4::LATE_SYSTEM) {
+            Ok(converted) => converted,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };
-
-    // Resolve the thinking controls, mirroring the kwargs chain of `openai_to_messages` in
-    // `serve/frontend.py` (reasoning_budget, the effort fields, the off switches and their
-    // precedence) plus the Qwen4 encoder's own level mapping. The resolved effort is passed back to
-    // the encoder, which resolves it to the same value, and this gives the reply split its
-    // `thinking_enabled`.
-    let thinking = qwen4::ThinkingRequest {
-        reasoning_budget: request.reasoning_budget.as_ref(),
-        reasoning_effort: request.reasoning_effort.as_ref(),
-        reasoning: request.reasoning.as_ref(),
-        enable_thinking: request.enable_thinking.as_ref(),
-        chat_template_kwargs: request.chat_template_kwargs.as_ref(),
-    };
-    let kwargs = match qwen4::thinking_kwargs(&thinking) {
-        Ok(kwargs) => kwargs,
+    // `tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)`:
+    // a bad choice is a 400 before streaming.
+    let tool_list: Option<Vec<Value>> = tools.as_ref().and_then(Value::as_array).cloned();
+    let (forced_tools, force) = match forced_call(
+        request.tool_choice.as_ref().unwrap_or(&Value::Null),
+        tool_list.as_ref(),
+        Some(&|name: &str| unit.forced_opening(if name.is_empty() { None } else { Some(name) })),
+    ) {
+        Ok(result) => result,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
-    let effort = match qwen4::thinking_effort(&kwargs) {
-        Ok(effort) => effort,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    };
-    let thinking_enabled = effort != ReasoningEffort::Off;
-
-    // `preserve_reasoning: false` empties the thinking of the assistant turns before the last user
-    // turn, as the encoder's `normalize_messages` does: a tool or system message does not begin a
-    // new user task, and with no user turn all the reasoning is retained rather than guessing a
-    // history boundary.
-    if kwargs.preserve_reasoning == Some(false) {
-        qwen4::drop_history_reasoning(&mut messages);
-    }
-
-    let (mut prompt, plain, cuts) =
-        match qwen4::render_spans(&messages, forced_tools.as_deref(), true, None, Some(effort)) {
-            Ok(rendered) => rendered,
-            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-        };
-
-    // Without thinking the reply cannot open a thinking block, so the forced opening ends the prompt and
-    // the parser reads it as if the model had written it. With thinking on, the multi-pass continuation
-    // writes it where the thinking ended instead (p4); the choice is still validated above.
-    let forced_now = force.is_some() && !thinking_enabled;
-    if forced_now {
-        if let Some(opening) = force.as_deref() {
-            prompt.push_str(opening);
-        }
-    }
-
-    let requested = match checked_max_tokens(request.max_completion_tokens, request.max_tokens) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    };
-    let max_new = if requested > 0 {
-        requested as u32
-    } else {
-        engine.max_context().saturating_sub(CTX_SLACK) as u32
-    };
-    // When the client left the cap to the server, the text may clip to the room that remains.
-    let clip = requested == 0;
-
-    // The response format and the grammar, mirroring handler_chat.py: `check_format` validates the
-    // format's shape (line 36, before the engine loads), `require_grammar` refuses a JSON format the
-    // server would not enforce rather than silently serving it as free text, then the request's
-    // grammar is resolved — its own `grammar` / `grammar_schema` when it has one, else the grammar
-    // its tools and response format ask for (`grammar_for`, line 45). Every one of these is a 400
-    // raised before any engine call.
+    // `check_format(req.get("response_format"))` and `require_grammar(...)`: the format's shape and
+    // the server's willingness to enforce it.
     if let Err(message) = structured::check_format(request.response_format.as_ref()) {
         return error_response(StatusCode::BAD_REQUEST, &message);
     }
@@ -916,8 +865,44 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
              on this server; start it without --no-grammar, or send strict: true",
         );
     }
-    // Python's `req.get("parallel_tool_calls") is not False`: only the literal false turns
-    // parallelism off, and the spec then says `"parallel": false`.
+    // `kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))`: the format kwargs the
+    // model's dialect adds to the request's template kwargs.
+    let mut kw: Map<String, Value> = kwargs.as_object().cloned().unwrap_or_default();
+    kw.extend(unit.format_kwargs(request.response_format.as_ref()));
+
+    // The sampling map: the request's sampler keys, checked (`checked_sampling`) and refused for a
+    // sampler `--more-samplers` did not turn on — the raw routes' `sampling_from_raw`
+    // (handler_raw.rs:180), whose `MORE_SAMPLERS` constant is false today and this matches.
+    // Python's chat route reads `checked_sampling(req)` + `svc.require_more_samplers(req)`
+    // (handler_chat.py:39/44).
+    let mut sampling = match crate::handler_raw::sampling_from_raw(&request_value, false, false) {
+        Ok(sampling) => sampling,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+    };
+    // `checked_n(req)`: one choice per request.
+    if let Err(message) = checked_n(request.n) {
+        return error_response(StatusCode::BAD_REQUEST, &message);
+    }
+    // `include_usage = checked_stream_options(req)`: the stream's usage shape.
+    let include_usage =
+        match checked_stream_options(request.stream_options.as_ref(), request.stream) {
+            Ok(include_usage) => include_usage,
+            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+        };
+    // `checked_return_progress(req)`: validated here and answered as absent until the service
+    // layer's progress chunks land.
+    if let Err(message) = checked_return_progress(request.return_progress.as_ref(), request.stream) {
+        return error_response(StatusCode::BAD_REQUEST, &message);
+    }
+    // `max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")`: 0 or -1 is the
+    // rest of the context, which the service's prepare settles (its `_fit`).
+    let requested = match checked_max_tokens(request.max_completion_tokens, request.max_tokens) {
+        Ok(value) => value,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+    };
+    // The grammar: the request's own when it has one, else the grammar its tools and response
+    // format ask for (Python's `req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
+    // ...), tools)`, handler_chat.py:47-49).
     let parallel = request
         .parallel_tool_calls
         .as_ref()
@@ -947,355 +932,263 @@ pub async fn chat_completions(State(state): State<Arc<AppState>>, body: Bytes) -
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
     // An engine that does not understand the grammar key gets the request without one — Python's
-    // `grammar_engine` false path serves the request as free text rather than refusing it. The
-    // engine-flag probe that decides this lands with the start-up work (p6); the server always
-    // starts its engine with `--grammar on` today, so this holds.
+    // `grammar_engine` false path serves the request as free text rather than refusing it.
     let grammar = if state.grammar.engine { grammar } else { None };
-
-    // The request's logprobs ask: the alternatives count the engine sends a `P` line for, or none.
-    // `checked_logprobs` in handler_chat.py runs at line 51, before the engine loads and before the
-    // logit-bias check (line 54).
+    // `stop_strings(req)`: a bad stop is a 400 before the run starts; the valid ones ride the
+    // sampling, and the run's StopMatcher cuts the answer at them (serve/service.py:98).
+    if let Err(message) = crate::text::stop_strings(Some(&request_value)) {
+        return error_response(StatusCode::BAD_REQUEST, &message);
+    }
+    if let Some(stop) = request.stop.as_ref().filter(|value| !value.is_null()) {
+        sampling.insert("stop".to_string(), stop.clone());
+    } else if let Some(seq) = request.stop_sequences.as_ref().filter(|value| !value.is_null()) {
+        sampling.insert("stop_sequences".to_string(), seq.clone());
+    }
+    // The budget keys the service's run reads off its sampling map (service_run.rs:1015): Python's
+    // `req` carries them natively; the sampling map is this port's `req`.
+    for key in ["reasoning_budget_tokens", "thinking_budget_tokens", "reasoning_budget"] {
+        if let Some(value) = request_value.get(key).filter(|value| !value.is_null()) {
+            sampling.insert(key.to_string(), value.clone());
+        }
+    }
+    // `req[LOGPROBS_KEY] = checked_logprobs(req)`: the alternatives count the engine sends a `P`
+    // line for, or none.
     let logprobs = match logprobs::checked(request.logprobs.as_ref(), request.top_logprobs.as_ref()) {
         Ok(count) => count,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
+    if let Some(count) = logprobs {
+        sampling.insert(logprobs::REQUEST_KEY.to_string(), json!(count));
+    }
 
-    // The request's logit bias, refused when this engine cannot apply it — `checked_bias` in
-    // handler_chat.py runs after the engine loads (line 54), because the engine reports its
-    // vocabulary size and its slot-bias support in its INFO facts.
+    // Register the request under its response id (Python's `_open_live`), take the model's turn —
+    // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
+    // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
+    let id = completion_id();
+    let session = session_id_from(&headers, &request_value);
+    let live = state.router.live_open(
+        &id,
+        session.as_deref(),
+        client_request_id_from(&headers).as_deref(),
+    );
+    let mut guard = TurnGuard {
+        router: Arc::clone(&state.router),
+        turn: None,
+        live: Arc::clone(&live),
+    };
+    let turn = state.router.join(
+        &unit,
+        &JoinOpts {
+            // Python's `generation=live is not None`; the live entry is always open here.
+            generation: true,
+            session: live.session(),
+            prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
+            forced: force.is_some(),
+            request_id: Some(live.id()),
+        },
+    );
+    guard.turn = Some(Arc::clone(&turn));
+    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+        return server_failure_response(&failure, state.router.stopping());
+    }
+    // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
+    // the service the model resolved to.
+    let unit = turn.replica();
+    if let Err(failure) = unit.load() {
+        return server_failure_response(&failure, state.router.stopping());
+    }
+    // `req[BIAS_KEY] = checked_bias(req, self.svc.engine)`: after the load, as Python's order has
+    // it. The engine facts come from the state's engine for the resolved model, as the raw path's
+    // bias check does.
+    let engine = state.engines[index].clone();
     let info = engine.info();
-    let bias = match logit_bias::checked(
-        request.logit_bias.as_ref(),
-        Some(&info),
-        engine.batch(),
-    ) {
+    let bias = match logit_bias::checked(request.logit_bias.as_ref(), Some(&info), engine.batch()) {
         Ok(bias) => bias,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
+    sampling.insert(logit_bias::REQUEST_KEY.to_string(), json!(bias));
+    if let Some(spec) = grammar {
+        sampling.insert(grammar::REQUEST_KEY.to_string(), spec);
+    }
 
-    let sampling = Sampling {
-        temperature: request.temperature,
-        top_p: request.top_p,
-        top_k: request.top_k,
-        min_p: request.min_p,
-        repetition_penalty: request.repetition_penalty,
-        frequency_penalty: request.frequency_penalty,
-        presence_penalty: request.presence_penalty,
-        seed: request.seed,
-        // The grammar the request resolved to, and the logit bias its engine checked: both go into
-        // the GENT header as `gram=` / `gp=` / `logit_bias=` keys.
-        grammar,
-        // `gprompt` — the prompt's token count before a forced opening — needs the tokenizer's encode
-        // side, which is not ported yet (p3); the forced-opening + grammar case runs without it.
-        gprompt: None,
-        logit_bias: Some(bias),
-        logprobs,
-        ..Default::default()
+    // `ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force, ...)`:
+    // render and settle the prompt on the granted replica — the service renders the model's own
+    // chat template (the old handler's hardcoded `qwen4::render_spans` is gone). Python's
+    // `EngineStarting` is a 503 the client can retry; the request's own refusals are the 400s, and
+    // the engine's own failure the 500, as [`RequestError`] classifies them. Python's
+    // ContextOverflow (serve/prompt.py:17) is a ValueError — a client error, a 400.
+    let prepare_tools = forced_tools
+        .as_ref()
+        .map(|tools| Value::Array(tools.clone()));
+    let prepared = match unit.prepare(&ChatPrepareArgs {
+        messages: &messages,
+        tools: prepare_tools.as_ref(),
+        kwargs: &kw,
+        max_new: requested,
+        force: force.as_deref(),
+    }) {
+        Ok(prepared) => prepared,
+        Err(PrepareFailure::Starting(message)) => {
+            return error_response(StatusCode::SERVICE_UNAVAILABLE, &message)
+        }
+        Err(PrepareFailure::Request(request_error)) => {
+            let status = if request_error.is_engine() {
+                StatusCode::INTERNAL_SERVER_ERROR
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return error_response(status, request_error.message());
+        }
     };
 
-    let payload = match build_gent_payload(max_new, &sampling, &prompt, &plain, &cuts, clip) {
-        Ok(payload) => payload,
-        // The GENT header keys must stay on one line; a line break or a NUL would have cut the
-        // header short. Python raises the ValueError here.
-        Err(message) => return error_response(StatusCode::BAD_GATEWAY, &message),
+    // `cancel = self._client_cancel()`: the run's wake event. The client-disconnect wiring is
+    // deferred with the raw path's (handler_raw.rs's `wait_for_turn` note).
+    let cancel = Arc::new(WakeEvent::new());
+    let args = ChatRunArgs {
+        prompt: prepared.prompt,
+        thinking: prepared.thinking,
+        // Python passes the forced tools to the run; the parser reads them off it.
+        tools: forced_tools,
+        max_new: prepared.max_new,
+        sampling: Some(sampling),
+        cancel,
+        force,
+        session,
+        live: Some(Arc::clone(&live)),
+        // Python's `stream_tools=bool(req.get("stream"))` (serve/api/openai.py:106).
+        stream_tools: request.stream.unwrap_or(false),
+        pin_session: pin_session_from(&headers),
     };
-    let mut events = engine.generate(&payload);
-
-    let completion_id = completion_id();
-    let created = unix_now();
-    let model_name = model.name.clone();
-    let parser_tools = forced_tools.unwrap_or_default();
-    let parser_force = if forced_now { force } else { None };
 
     if request.stream.unwrap_or(false) {
-        stream_response(
-            events,
-            tokenizer,
-            thinking_enabled,
-            parser_tools,
-            parser_force,
-            completion_id,
-            created,
-            model_name,
+        stream_chat(
+            unit,
+            guard,
+            args,
+            id,
+            state.models[index].name.clone(),
             include_usage,
+            logprobs.is_some(),
         )
     } else {
-        let (token_ids, done, error) = collect(&mut events).await;
-        match error {
-            Some(message) => error_response(StatusCode::BAD_GATEWAY, &message),
-            None => blocking_response(
-                &tokenizer,
-                &token_ids,
-                &done.unwrap_or_default(),
-                thinking_enabled,
-                &parser_tools,
-                parser_force.as_deref(),
-                completion_id,
-                created,
-                model_name,
-            ),
+        // Python's `openai_collect(chunks)`: the same chunks, collected into one completion.
+        let mut emitter = Emitter::new(
+            &id,
+            &state.models[index].name,
+            include_usage,
+            logprobs.is_some(),
+        );
+        let mut wires = vec![emitter.start()];
+        let result = unit.run(args, &mut |item| {
+            wires.extend(emitter.feed(&item));
+            ServiceFlow::Continue
+        });
+        if let Err(failure) = result {
+            return render_raw_failure(&failure);
         }
+        Json(collect_completion(&wires)).into_response()
     }
 }
 
-/// Drive the engine to completion, returning the generated token ids, its DONE figures, or the error that
-/// ended it.
-async fn collect(
-    events: &mut mpsc::UnboundedReceiver<GenEvent>,
-) -> (Vec<u32>, Option<DoneInfo>, Option<String>) {
-    let mut token_ids = Vec::new();
-    while let Some(event) = events.recv().await {
-        match event {
-            GenEvent::Token(id) => token_ids.push(id),
-            GenEvent::Done(done) => return (token_ids, Some(done), None),
-            GenEvent::Err(message) => return (token_ids, None, Some(message)),
-        }
-    }
-    (
-        token_ids,
-        None,
-        Some("the engine closed the reply without finishing it".to_string()),
-    )
-}
-
-/// Assemble the non-streaming OpenAI `chat.completion`.
-fn blocking_response(
-    tokenizer: &Tokenizer,
-    token_ids: &[u32],
-    done: &DoneInfo,
-    thinking_enabled: bool,
-    tools: &[Value],
-    force: Option<&str>,
-    completion_id: String,
-    created: i64,
-    model: String,
-) -> Response {
-    let text = tokenizer.decode(token_ids);
-    let capped = done.finish == "length";
-    let mut parser = OutputParser::new(thinking_enabled, tools, false);
-    let mut events = Vec::new();
-    // The forced call's opening ends the prompt; the parser reads it as if the model had written it,
-    // so the reply's continuation parses as that one call.
-    if let Some(opening) = force {
-        events.extend(parser.feed(opening, false));
-    }
-    events.extend(parser.feed(&text, false));
-    events.extend(parser.finish(capped));
-    let parts = collect_reply(&events, &done.finish);
-
-    let mut message = json!({
-        "role": "assistant",
-        "content": if parts.content.is_empty() { Value::Null } else { Value::String(parts.content) },
-    });
-    if !parts.reasoning.is_empty() {
-        message["reasoning_content"] = Value::String(parts.reasoning);
-    }
-    if !parts.tool_calls.is_empty() {
-        message["tool_calls"] = Value::Array(parts.tool_calls);
-    }
-
-    let completion_tokens = if done.generated > 0 {
-        done.generated
-    } else {
-        token_ids.len() as u32
-    };
-    let usage = json!({
-        "prompt_tokens": done.prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": done.prompt_tokens.saturating_add(completion_tokens),
-    });
-
-    Json(json!({
-        "id": completion_id,
-        "object": "chat.completion",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "message": message,
-            "finish_reason": parts.finish,
-        }],
-        "usage": usage,
-    }))
-    .into_response()
-}
-
-/// Build the streaming SSE response: forward reasoning/content/tool-call deltas as they decode, then a
-/// final chunk carrying the finish reason and usage, then `[DONE]`.
-fn stream_response(
-    mut events: mpsc::UnboundedReceiver<GenEvent>,
-    tokenizer: Arc<Tokenizer>,
-    thinking_enabled: bool,
-    tools: Vec<Value>,
-    force: Option<String>,
-    completion_id: String,
-    created: i64,
+/// The streaming answer: the run goes to a worker thread — the unit is `Send + Sync` — forwarding
+/// the emitter's wires as they are made, Python's `openai_chunks` generator feeding the SSE loop
+/// (handler_chat.py:66-77). The turn guard rides the thread: the turn is left and the live entry
+/// closed when the run ends, as Python's `_end_request` runs when the SSE loop completes. A client
+/// that leaves winds the run down (`ServiceFlow::Stop`, Python's `GeneratorExit`); an engine that
+/// dies or an `ERR` that lands after the stream started rides an error chunk, and the `[DONE]`
+/// follows from the stream's tail either way.
+fn stream_chat(
+    unit: Arc<dyn RouterUnit>,
+    guard: TurnGuard,
+    args: ChatRunArgs,
+    id: String,
     model: String,
     include_usage: bool,
+    want_logprobs: bool,
 ) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
-    tokio::spawn(async move {
-        // OpenAI's first chunk introduces the assistant turn.
-        let _ = sender.send(Ok(stream_chunk(
-            &completion_id,
-            created,
-            &model,
-            json!({ "role": "assistant", "content": "" }),
-        )));
-
-        let mut tail = Utf8Tail::new();
-        let mut parser = OutputParser::new(thinking_enabled, &tools, true);
-        let mut streamer = ToolStreamer::new();
-        // The forced call's opening ends the prompt; the parser reads it as if the model had written it,
-        // so the reply's continuation parses as that one call.
-        if let Some(opening) = force.as_ref() {
-            let parsed = parser.feed(opening, false);
-            emit_parser_events(&sender, &mut streamer, &completion_id, created, &model, &parsed);
-        }
-        let mut done: Option<DoneInfo> = None;
-        let mut error: Option<String> = None;
-
-        while let Some(event) = events.recv().await {
-            match event {
-                GenEvent::Token(id) => {
-                    let text = tail.push(tokenizer.token_bytes(id));
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let parsed = parser.feed(&text, false);
-                    emit_parser_events(&sender, &mut streamer, &completion_id, created, &model, &parsed);
-                }
-                GenEvent::Done(info) => {
-                    done = Some(info);
-                    break;
-                }
-                GenEvent::Err(message) => {
-                    error = Some(message);
-                    break;
+    let tx = sender.clone();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let mut emitter = Emitter::new(&id, &model, include_usage, want_logprobs);
+        let _ = tx.send(Ok(wire_event(emitter.start())));
+        let result = unit.run(args, &mut |item| {
+            for wire in emitter.feed(&item) {
+                if tx.send(Ok(wire_event(wire))).is_err() {
+                    return ServiceFlow::Stop;
                 }
             }
-        }
-
-        // Decode any held-back partial multi-byte character, then flush the parser.
-        let trailing = tail.flush();
-        if !trailing.is_empty() {
-            let parsed = parser.feed(&trailing, false);
-            emit_parser_events(&sender, &mut streamer, &completion_id, created, &model, &parsed);
-        }
-        let capped = done.as_ref().map(|info| info.finish == "length").unwrap_or(false);
-        let parsed = parser.finish(capped);
-        emit_parser_events(&sender, &mut streamer, &completion_id, created, &model, &parsed);
-
-        if let Some(info) = done {
-            // Python's usage also carries `prompt_tokens_details.cached_tokens` (from the done's `reused`)
-            // and `completion_tokens_details.reasoning_tokens`; the async engine's DONE parse keeps only
-            // the headline figures (the trailing fields are monitoring-only in `engine.rs`), so the
-            // details ride with the extended DONE parse / service layer (p4-handler).
-            let usage = json!({
-                "prompt_tokens": info.prompt_tokens,
-                "completion_tokens": info.generated,
-                "total_tokens": info.prompt_tokens.saturating_add(info.generated),
-            });
-            let finish = streamer.finish_reason(&info.finish);
-            if include_usage {
-                // OpenAI's shape with `stream_options.include_usage`: the finish chunk carries the
-                // reason with `usage: null`, and the counts ride a chunk of their own with no
-                // choices (mirrors `openai_chunks` in `serve/api/openai.py`).
-                let _ = sender.send(Ok(final_chunk(
-                    &completion_id,
-                    created,
-                    &model,
-                    &finish,
-                    Value::Null,
-                )));
-                let _ = sender.send(Ok(usage_chunk(&completion_id, created, &model, &usage)));
-            } else {
-                let _ = sender.send(Ok(final_chunk(
-                    &completion_id,
-                    created,
-                    &model,
-                    &finish,
-                    usage,
-                )));
-            }
-        } else {
-            let message = error.unwrap_or_else(|| "the engine closed the stream".to_string());
-            let _ = sender.send(Ok(Event::default().data(
-                json!({ "error": { "message": message, "type": "server_error" } }).to_string(),
+            ServiceFlow::Continue
+        });
+        if let Err(failure) = result {
+            let _ = tx.send(Ok(Event::default().data(
+                json!({ "error": { "message": failure.message(), "type": "server_error" } })
+                    .to_string(),
             )));
         }
-        let _ = sender.send(Ok(Event::default().data(STREAM_DONE)));
+        // Python's `openai_chunks` ends the stream with the `[DONE]` line (handler_chat.py:77).
+        let _ = tx.send(Ok(Event::default().data(STREAM_DONE)));
     });
-
     Sse::new(UnboundedReceiverStream::new(receiver)).into_response()
 }
 
-/// Send the parser's events through the streamer as chunk deltas.
-fn emit_parser_events(
-    sender: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-    streamer: &mut ToolStreamer,
-    completion_id: &str,
-    created: i64,
-    model: &str,
-    events: &[OutEvent],
-) {
-    for event in events {
-        match streamer.on_event(event) {
-            Some(StreamDelta::Reasoning(text)) => {
-                send_delta(sender, completion_id, created, model, "reasoning_content", &text);
-            }
-            Some(StreamDelta::Content(text)) => {
-                send_delta(sender, completion_id, created, model, "content", &text);
-            }
-            Some(StreamDelta::ToolCalls(calls)) => {
-                let _ =
-                    sender.send(Ok(stream_chunk(completion_id, created, model, json!({ "tool_calls": calls }))));
-            }
-            None => {}
+/// One wire as the SSE event that carries it: a data chunk, or the keep-alive comment. Python's
+/// handler writes `b": keep-alive\n\n"` when the chunk generator yields `None`
+/// (handler_chat.py:70); axum's `comment` writes the same bytes.
+fn wire_event(wire: Wire) -> Event {
+    match wire {
+        Wire::Data(value) => Event::default().data(value.to_string()),
+        Wire::KeepAlive => Event::default().comment("keep-alive"),
+    }
+}
+
+/// The prompt head a pooled model's chat turn carries (Python's `_take_turn`'s messages branch,
+/// handler.py:258-267): `"chat\n"` then each message's JSON — sorted keys, as Python's
+/// `json.dumps(message, sort_keys=True)` — up to `POOL_PREFIX_CHARS`, each message on its own line
+/// so adding turns preserves the earlier prefix. Only for a pooled model whose request names no
+/// session.
+fn chat_pool_prefix(
+    router: &Router,
+    unit: &Arc<dyn RouterUnit>,
+    live: &LiveRequest,
+    messages: &[Value],
+) -> String {
+    if live.session().is_some() || !router.is_pooled(unit) {
+        return String::new();
+    }
+    let mut chunks: Vec<String> = vec!["chat\n".to_string()];
+    let mut remaining =
+        crate::router::POOL_PREFIX_CHARS as isize - chunks[0].chars().count() as isize;
+    for message in messages {
+        let text = serde_json::to_string(&sort_keys(message)).unwrap_or_default();
+        let head: String = text.chars().take(remaining.max(0) as usize).collect();
+        let chunk = format!("{head}\n");
+        remaining -= chunk.chars().count() as isize;
+        chunks.push(chunk);
+        if remaining <= 0 {
+            break;
         }
     }
+    chunks.concat()
 }
 
-/// Send one delta chunk (reasoning_content or content) when the text is non-empty.
-fn send_delta(
-    sender: &mpsc::UnboundedSender<Result<Event, Infallible>>,
-    completion_id: &str,
-    created: i64,
-    model: &str,
-    field: &str,
-    text: &str,
-) {
-    if text.is_empty() {
-        return;
+/// A value with its object keys sorted, as Python's `json.dumps(..., sort_keys=True)` does (the
+/// crate's `Map` keeps insertion order).
+fn sort_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), sort_keys(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+        other => other.clone(),
     }
-    let _ = sender.send(Ok(stream_chunk(
-        completion_id,
-        created,
-        model,
-        json!({ field: text }),
-    )));
 }
 
-/// One `chat.completion.chunk` SSE event carrying a delta. The finish reason rides the final chunk, built
-/// by [`final_chunk`], so this never carries one.
-fn stream_chunk(id: &str, created: i64, model: &str, delta: Value) -> Event {
-    let chunk = json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": delta,
-            "finish_reason": Value::Null,
-        }],
-    });
-    Event::default().data(chunk.to_string())
-}
-
-/// The final SSE chunk: an empty delta, the finish reason, and the `usage` key — the counts, or
-/// `Value::Null` when `stream_options.include_usage` moved them to [`usage_chunk`]. Python's
-/// `openai_chunks` sets `last["usage"]` in both modes, so the key is always present.
+/// The finish chunk: the empty delta, the finish reason, and the usage totals (or `null` when the
+/// counts ride a chunk of their own under `include_usage`). Mirrors the done branch's `chunk` call
+/// in `openai_chunks` (serve/api/openai.py).
 fn final_chunk_value(id: &str, created: i64, model: &str, finish: &str, usage: Value) -> Value {
     json!({
         "id": id,
@@ -1311,10 +1204,6 @@ fn final_chunk_value(id: &str, created: i64, model: &str, finish: &str, usage: V
     })
 }
 
-fn final_chunk(id: &str, created: i64, model: &str, finish: &str, usage: Value) -> Event {
-    Event::default().data(final_chunk_value(id, created, model, finish, usage).to_string())
-}
-
 /// The usage-only chunk that ends a stream when `stream_options.include_usage` asked for it: OpenAI's
 /// shape puts the counts in a chunk of their own, with no choices. Mirrors the trailing yield of
 /// `openai_chunks` in `serve/api/openai.py`.
@@ -1327,10 +1216,6 @@ fn usage_chunk_value(id: &str, created: i64, model: &str, usage: &Value) -> Valu
         "choices": [],
         "usage": usage,
     })
-}
-
-fn usage_chunk(id: &str, created: i64, model: &str, usage: &Value) -> Event {
-    Event::default().data(usage_chunk_value(id, created, model, usage).to_string())
 }
 
 /// A `chatcmpl-<24 hex>` completion id, matching `serve/api/openai.py`.
@@ -1370,7 +1255,6 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
 /// One wire output of the OpenAI emitter: an SSE `data:` payload (a `chat.completion.chunk`,
 /// or the usage-only chunk an `include_usage` stream ends with), or the SSE keep-alive comment
 /// `: keep-alive\n\n`.
-#[allow(dead_code)] // staged: the chat rewire wires the handler to these in the next commit.
 #[derive(Debug, PartialEq)]
 pub enum Wire {
     /// An SSE `data:` payload — a `chat.completion.chunk`.
@@ -1388,7 +1272,6 @@ pub enum Wire {
 /// reasoning/content/tool-call deltas, the logprobs riding the next chunk that carries content
 /// or a finish reason, the finish chunk with the usage totals, and the usage-only chunk under
 /// `include_usage`.
-#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
 pub struct Emitter {
     id: String,
     created: i64,
@@ -1403,13 +1286,14 @@ pub struct Emitter {
     lps_tools: BTreeMap<usize, Vec<logprobs::LpEntry>>,
 }
 
-#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
 impl Emitter {
-    /// The emitter of one reply: `model` the served name, `include_usage` the request's
-    /// `stream_options.include_usage`, `want_logprobs` the request's checked logprobs ask.
-    pub fn new(model: &str, include_usage: bool, want_logprobs: bool) -> Self {
+    /// The emitter of one reply: `id` the response id the live request is registered under (Python
+    /// registers the chat completion under the same id it yields), `model` the served name,
+    /// `include_usage` the request's `stream_options.include_usage`, `want_logprobs` the request's
+    /// checked logprobs ask.
+    pub fn new(id: &str, model: &str, include_usage: bool, want_logprobs: bool) -> Self {
         Self {
-            id: completion_id(),
+            id: id.to_string(),
             created: unix_now(),
             model: model.to_string(),
             include_usage,
@@ -1486,8 +1370,17 @@ impl Emitter {
                     "prompt_tokens_details": { "cached_tokens": facts.reused.unwrap_or(0).min(prompt) },
                     "completion_tokens_details": details,
                 });
-                let mut last = self.chunk(json!({}), Some(finish.as_str()), false);
-                last["usage"] = if self.include_usage { Value::Null } else { usage.clone() };
+                let mut last = final_chunk_value(
+                    &self.id,
+                    self.created,
+                    &self.model,
+                    &finish,
+                    if self.include_usage {
+                        Value::Null
+                    } else {
+                        usage.clone()
+                    },
+                );
                 if let Some(timings) = &facts.timings {
                     // llama.cpp's field, verbatim: the speed its clients show.
                     last["timings"] = timings.clone();
@@ -1540,13 +1433,16 @@ impl Emitter {
 /// `openai_collect` in serve/api/openai.py: keep-alives are dropped, the content and the
 /// thinking are joined, the tool-call pieces are merged by index, a call the output ended inside
 /// is dropped unless the reply finished on tool calls, and the usage rides the finish chunk's.
-#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
 pub fn collect_completion(wires: &[Wire]) -> Value {
     let mut content = String::new();
     let mut reasoning = String::new();
     // Each tool call's index: its id, the name pieces, the argument pieces, merged as they arrive.
     let mut by_index: BTreeMap<usize, (Option<String>, Vec<String>, Vec<String>)> = BTreeMap::new();
     let mut last: Option<&Value> = None;
+    // The last chunk that carries a choice: Python's `openai_collect` reads the finish reason off
+    // the last chunk's choice and the usage off the last chunk, and the usage-only chunk that ends
+    // an `include_usage` stream carries no choice — so the two are tracked apart.
+    let mut finished: Option<&Value> = None;
     let mut lps: Option<Vec<logprobs::LpEntry>> = None;
     let mut lps_reasoning: Vec<logprobs::LpEntry> = Vec::new();
     let mut lps_tools: BTreeMap<usize, Vec<logprobs::LpEntry>> = BTreeMap::new();
@@ -1561,6 +1457,7 @@ pub fn collect_completion(wires: &[Wire]) -> Value {
             last = Some(chunk);
             continue;
         };
+        finished = Some(chunk);
         if let Some(part) = ch.get("logprobs") {
             if lps.is_none() {
                 lps = Some(Vec::new());
@@ -1624,9 +1521,10 @@ pub fn collect_completion(wires: &[Wire]) -> Value {
             "function": { "name": names.concat(), "arguments": args.concat() },
         }));
     }
-    let finish = last
+    let finish = finished
         .and_then(|chunk| chunk.pointer("/choices/0/finish_reason"))
         .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
         .unwrap_or("stop")
         .to_string();
     if finish != "tool_calls" && !calls.is_empty() {
@@ -1687,6 +1585,30 @@ mod tests {
     use super::*;
     // The done line's facts: only the tests name the type (the emitter matches the item).
     use crate::anthropic::DoneFacts;
+    // The thinking-effort levels and the reply parser: the tests name them; the wired handler
+    // reaches them through the service layer.
+    use crate::output_parser::OutputParser;
+    use crate::qwen4::ReasoningEffort;
+
+    #[test]
+    fn the_request_carries_the_stop_fields() {
+        // Python's `stop_strings(req)` reads `stop` / `stop_sequences` off the request
+        // (serve/util/text.py:113); the handler validates them and rides the valid ones on the
+        // sampling, where the run's StopMatcher cuts the answer at them.
+        let req: ChatRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [],
+            "stop": ["\n\n"],
+            "stop_sequences": ["END"],
+        }))
+        .unwrap();
+        assert_eq!(req.stop, Some(json!(["\n\n"])));
+        assert_eq!(req.stop_sequences, Some(json!(["END"])));
+        // Absent stops are no stops: the handler leaves the sampling without a `stop` key.
+        let req: ChatRequest = serde_json::from_value(json!({ "model": "m", "messages": [] })).unwrap();
+        assert_eq!(req.stop, None);
+        assert_eq!(req.stop_sequences, None);
+    }
 
     #[test]
     fn checked_max_tokens_picks_the_first_non_zero() {
@@ -2388,7 +2310,7 @@ mod tests {
 
     #[test]
     fn the_emitter_folds_a_run_into_openai_chunks() {
-        let mut emitter = Emitter::new("m", false, false);
+        let mut emitter = Emitter::new("x", "m", false, false);
         let intro = emitter.start();
         let Wire::Data(chunk) = &intro else {
             panic!("the intro is a chunk")
@@ -2442,7 +2364,7 @@ mod tests {
 
     #[test]
     fn include_usage_moves_the_counts_to_their_own_chunk() {
-        let mut emitter = Emitter::new("m", true, false);
+        let mut emitter = Emitter::new("x", "m", true, false);
         emitter.start();
         let folded = emitter.feed(&ServiceItem::Done(done_facts("length")));
         // The finish chunk carries no counts; the counts ride a chunk of their own.
@@ -2463,7 +2385,7 @@ mod tests {
 
     #[test]
     fn streamed_tool_calls_finish_on_tool_calls() {
-        let mut emitter = Emitter::new("m", false, false);
+        let mut emitter = Emitter::new("x", "m", false, false);
         emitter.start();
         // A streamed tool call: its opening, then an argument piece, then the whole call.
         let opening = ToolCall {
@@ -2531,7 +2453,7 @@ mod tests {
 
     #[test]
     fn collect_builds_the_non_streaming_reply() {
-        let mut emitter = Emitter::new("m", false, false);
+        let mut emitter = Emitter::new("x", "m", false, false);
         let mut wires = vec![emitter.start()];
         wires.extend(emitter.feed(&ServiceItem::Event(OutEvent::content("hel".to_string()))));
         wires.extend(emitter.feed(&ServiceItem::Event(OutEvent::content("lo".to_string()))));

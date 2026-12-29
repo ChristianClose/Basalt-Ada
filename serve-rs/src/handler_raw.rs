@@ -124,7 +124,7 @@ pub(crate) fn resolve_model(
 
 /// The 404 for a model name that serves nothing, or no name where several models are configured, in
 /// the shape of the API called (Python's `_unknown_model`).
-fn unknown_model_response(path: &str, requested: Option<&Value>) -> Response {
+pub(crate) fn unknown_model_response(path: &str, requested: Option<&Value>) -> Response {
     // Python echoes any present name — `f"The model '{name}' does not exist"` — string or not, so a
     // present non-string name is rendered as its JSON text; an absent or null name reads as none.
     let name: Option<String> = match requested {
@@ -529,7 +529,7 @@ pub(crate) fn session_id_from(headers: &HeaderMap, request: &Value) -> Option<St
 
 /// The per-request opt-in to pin a session to one slot (Python's `_pin_session`): the
 /// `x-session-conversations: 1` header, stripped.
-fn pin_session_from(headers: &HeaderMap) -> bool {
+pub(crate) fn pin_session_from(headers: &HeaderMap) -> bool {
     headers
         .get("x-session-conversations")
         .and_then(|value| value.to_str().ok())
@@ -539,7 +539,7 @@ fn pin_session_from(headers: &HeaderMap) -> bool {
 
 /// The client's own request id (Python's `_open_live`'s `client`): stripped, blank or absent reads
 /// as none, and it is kept to 256 characters.
-fn client_request_id_from(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn client_request_id_from(headers: &HeaderMap) -> Option<String> {
     let value = headers
         .get("x-client-request-id")
         .and_then(|value| value.to_str().ok())
@@ -571,10 +571,10 @@ fn pool_prefix(
 /// Ends the request's router turn and closes its live entry when the handler returns (Python's
 /// `_end_request`: `router.leave(self.turn)` + `router.live.close(self.live)`). The service-level
 /// `drop_embeddings` / `monitor.finish` are not on this seam yet.
-struct TurnGuard {
-    router: Arc<Router>,
-    turn: Option<Arc<Turn>>,
-    live: Arc<LiveRequest>,
+pub(crate) struct TurnGuard {
+    pub(crate) router: Arc<Router>,
+    pub(crate) turn: Option<Arc<Turn>>,
+    pub(crate) live: Arc<LiveRequest>,
 }
 
 impl Drop for TurnGuard {
@@ -676,7 +676,7 @@ pub(crate) fn server_failure_response(failure: &ServerFailure, stopping: bool) -
 /// Render a raw run's failure: the request's own fault (a client error, a KV-room refusal, a context
 /// overflow) is a 400, the engine's own failure a 500, and an engine that died or went silent a 503
 /// the client can retry against.
-fn render_raw_failure(failure: &SoloFailure) -> Response {
+pub(crate) fn render_raw_failure(failure: &SoloFailure) -> Response {
     match failure {
         SoloFailure::Request(request) => {
             let status = if request.is_engine() {

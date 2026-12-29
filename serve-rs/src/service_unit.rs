@@ -652,6 +652,21 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         core.prepare(args)
     }
 
+    /// Python's handler-level `kw.update(self.svc.dialect.format_kwargs(response_format))`
+    /// (`handler_chat.py:37`), over the core's dialect under the same lock the run takes.
+    fn format_kwargs(&self, response_format: Option<&Value>) -> Map<String, Value> {
+        let core = self.core.lock().unwrap();
+        core.dialect
+            .format_kwargs(response_format.unwrap_or(&Value::Null))
+    }
+
+    /// The core's dialect's opening of a forced call (Python's
+    /// `forced_call(..., self.svc.dialect.forced_opening)`, `handler_chat.py:34`).
+    fn forced_opening(&self, name: Option<&str>) -> String {
+        let core = self.core.lock().unwrap();
+        core.dialect.forced_opening(name)
+    }
+
     /// Python's chat routes' `svc.run(...)`: run one chat request over the core — the owned
     /// [`ChatRunArgs`] bundle becomes a [`RunRequest`] over the prompt the core borrows. The text
     /// case builds the [`PromptText`] from the core's tokenizer, as [`RouterUnit::run_raw`] does
