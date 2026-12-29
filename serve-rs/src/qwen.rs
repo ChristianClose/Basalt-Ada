@@ -266,7 +266,7 @@ mod dialect_tests {
             .expect("the template compiles")
             .render(&msgs, None, true, &Map::new())
             .expect("the baseline renders");
-        let mut template = Qwen::new().template(SOURCE).expect("the renderer builds");
+        let template = Qwen::new().template(SOURCE).expect("the renderer builds");
         // tools=None
         let rendered = template
             .render(&msgs, None, true, &Map::new())
@@ -286,7 +286,7 @@ mod dialect_tests {
     fn bare_and_wrapped_direct_calls_render_single_openai_wrapper() {
         let msgs = json!([{"role": "user", "content": "Weather in Tokyo?"}]);
         let expected = vec![json!({"type": "function", "function": weather_fn()})];
-        let mut template = Qwen::new().template(SOURCE).expect("the renderer builds");
+        let template = Qwen::new().template(SOURCE).expect("the renderer builds");
         // A bare function object is wrapped into the OpenAI envelope.
         let bare = json!([weather_fn()]);
         let snapshot = bare.clone();

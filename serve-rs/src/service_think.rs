@@ -938,7 +938,7 @@ mod tests {
     fn the_header_branch_closes_with_the_message_prefix() {
         let core = cont_core(Box::new(CloseDialect));
         let parser = ScriptParser { state: "header", prefix: Some("<prefix>".to_string()) };
-        let mut args = cont_args(&parser, Some("<call>".to_string()), 100);
+        let args = cont_args(&parser, Some("<call>".to_string()), 100);
         let end = core.continuation(args);
         let prefix_ids = CoreTokenizer::encode(&core.tok, "<prefix>", true, &[], &[]);
         assert_eq!(end.close_n, prefix_ids.len());
