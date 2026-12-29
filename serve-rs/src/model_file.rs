@@ -25,6 +25,7 @@ const HEADER_SIZE: usize = 64;
 /// Size of one section-table entry.
 const ENTRY_SIZE: usize = 128;
 /// Size of one "later part" record (part 1 only).
+#[allow(dead_code)] // staged: the pack reader parses the later-part records at this size.
 const PART_SIZE: usize = 40;
 /// Offset of the name field inside a section entry.
 const ENTRY_NAME_OFF: usize = 0;
@@ -55,6 +56,7 @@ struct SectionEntry {
     offset: u64,
     size: u64,
     part: u8,
+    #[allow(dead_code)] // staged: the section reader verifies a section's bytes against this hash.
     sha256: [u8; 32],
 }
 
@@ -64,6 +66,7 @@ pub struct ModelFile {
     sections: HashMap<String, SectionEntry>,
     /// The part files, indexed by part number (part 0 is the file that was opened).
     parts: Vec<PathBuf>,
+    #[allow(dead_code)] // staged: the pack loader reports the file's version to the console.
     version: u32,
 }
 
@@ -153,11 +156,13 @@ impl ModelFile {
     }
 
     /// The `(offset, size)` of a section, if present.
+    #[cfg(test)] // only the synthetic-pack test reads a section's offset and size; production reads sections through read().
     pub fn section(&self, name: &str) -> Option<(u64, u64)> {
         self.sections.get(name).map(|e| (e.offset, e.size))
     }
 
     /// Every section name in the pack.
+    #[allow(dead_code)] // staged: the model-pack tooling lists the pack's sections through this.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.sections.keys().map(String::as_str)
     }

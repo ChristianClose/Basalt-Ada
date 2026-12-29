@@ -67,6 +67,7 @@ pub struct ConfiguredModel {
 
 /// A parsed `basalt_config.json`.
 pub struct Config {
+    #[allow(dead_code)] // staged: the config console reports the parsed config's version.
     pub version: u64,
     pub models: Vec<ConfiguredModel>,
     /// The shared top-level `engine` section, in config order.
@@ -630,6 +631,7 @@ pub const SAMPLING_KEYS: &[SamplingKey] = &[
 ];
 
 /// Python's `config.SAMPLING_NAMES`: the console's short names for a few keys; the rest print under their own name.
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; these shorten the keys it prints.
 pub const SAMPLING_NAMES: [(&str, &str); 5] = [
     ("temperature", "temp"),
     ("presence_penalty", "pres"),
@@ -639,6 +641,7 @@ pub const SAMPLING_NAMES: [(&str, &str); 5] = [
 ];
 
 /// Python's `config.SAMPLING_OFF`: the value each key holds when it changes nothing, so the startup line leaves it out.
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; these are the no-op values it leaves out.
 pub const SAMPLING_OFF: [(&str, f64); 5] = [
     ("min_p", 0.0),
     ("presence_penalty", 0.0),
@@ -786,12 +789,14 @@ pub fn more_samplers_on(req: &Map<String, Value>) -> Vec<String> {
 
 /// The number behind a defaults entry, or `default` when the key is absent or not a number. Python's
 /// `defaults.get(key, default)` over a dict the config and launch options only ever fill with numbers.
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this reads its defaults.
 fn num_default(map: &Map<String, Value>, key: &str, default: f64) -> f64 {
     map.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
 }
 
 /// Python's `config.unfiltered_penalty`: the effective defaults ask for a repetition penalty with nothing else
 /// filtering (a temperature above greedy, an open top-k, top_p 1 and min_p 0).
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this detects the unfiltered-penalty warning.
 pub fn unfiltered_penalty(defaults: &Map<String, Value>) -> bool {
     num_default(defaults, "repetition_penalty", 1.0) > 1.0
         && num_default(defaults, "penalty_last_n", 64.0) > 0.0
@@ -803,6 +808,7 @@ pub fn unfiltered_penalty(defaults: &Map<String, Value>) -> bool {
 
 /// Python's `config.sampling_items`: the effective sampling defaults as startup items, leaving out those that change
 /// nothing. Each key prints under its console short name ([`SAMPLING_NAMES`]) or its own.
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this builds the items it prints.
 pub fn sampling_items(effective: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
     for (key, value) in effective {
@@ -824,6 +830,7 @@ pub fn sampling_items(effective: &Map<String, Value>) -> Vec<String> {
 /// Python's `config.sampling_defaults_from_config`: the model file's sampling defaults (its `sampling` block) —
 /// defaults for fields a request omits. A bad value refuses to start; unknown keys are named and ignored. `Err` is
 /// the message the start aborts on (Python's `SystemExit`).
+#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this reads the model file's sampling block.
 pub fn sampling_defaults_from_config(cfg: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     let items = match cfg.get("sampling").and_then(|v| v.as_object()) {
@@ -863,6 +870,7 @@ pub fn sampling_defaults_from_config(cfg: &Map<String, Value>) -> Result<Map<Str
 
 /// Python's `config.model_line`: a model's startup line — its name padded to the column of the longest name, then its
 /// items. A name longer than `width` is kept whole; trailing whitespace is dropped.
+#[allow(dead_code)] // staged: the server's startup banner prints each model's line with this.
 pub fn model_line(name: &str, width: usize, items: &[String]) -> String {
     // Python's `{name:<{width}}` pads by character count, not bytes.
     let name_chars = name.chars().count();
@@ -879,6 +887,7 @@ pub fn model_line(name: &str, width: usize, items: &[String]) -> String {
 
 /// Python's `config.slots_text`: the startup slot line — the slots and the context each one can reach (the KV pool) or
 /// holds (`--kv-pool full`). `requested` appends a note when it asked for more slots than there are.
+#[allow(dead_code)] // staged: the server's startup banner prints the slot line with this.
 pub fn slots_text(slots: i64, per_slot: i64, kv_pool: &str, requested: Option<i64>) -> String {
     let reach = if kv_pool == "full" { "" } else { "up to " };
     let mut line = format!("slots {slots} \u{d7} {reach}{per_slot} ctx");
@@ -894,6 +903,7 @@ pub fn slots_text(slots: i64, per_slot: i64, kv_pool: &str, requested: Option<i6
 /// Python's `config.with_spec`: a model's items with `verify-window=N` the window the engine will run (its --gpu-plan
 /// answer) in place of the flag as given, and `requested-spec=M` when an explicit --spec differs from it. `None` spec
 /// is an engine with no answer: the items are left exactly as they are.
+#[allow(dead_code)] // staged: the server's startup banner annotates the model items with the verify window via this.
 pub fn with_spec(items: &[String], spec: Option<i64>) -> Vec<String> {
     let spec = match spec {
         Some(spec) => spec,
@@ -926,6 +936,7 @@ pub fn with_spec(items: &[String], spec: Option<i64>) -> Vec<String> {
 
 /// Python's `config.shared_line`: the items every model shares, with the idle sleep when all of several models sleep
 /// after the same time; and whether it took the sleep (the models then do not say it each).
+#[allow(dead_code)] // staged: the server's startup banner prints the items every model shares with this.
 pub fn shared_line(shared: &[String], sleeps: &[Option<i64>]) -> (String, bool) {
     // `s = {x or 0 for x in sleeps}`: a missing or zero sleep collapses to 0.
     let values: std::collections::BTreeSet<i64> = sleeps.iter().map(|x| x.unwrap_or(0)).collect();
@@ -1675,6 +1686,7 @@ pub fn words_without_secrets(words: &[String]) -> Vec<String> {
 
 /// The engine words that make grammar enforcement available, as `config.grammar_words`: `--grammar on` whenever the
 /// engine binary has the flag, else nothing.
+#[allow(dead_code)] // staged: the engine command builder adds grammar enforcement with these words.
 pub fn grammar_words(known: Option<&[String]>) -> Vec<String> {
     match known {
         Some(words) if words.iter().any(|word| word == "--grammar") => {
@@ -2141,6 +2153,7 @@ pub fn engine_groups(words: &[String]) -> Vec<Vec<String>> {
 
 /// The names the start line shows some engine flags under: `{key: label}` for every engine flag the table labels.
 /// `config.ENGINE_NAMES`.
+#[allow(dead_code)] // staged: the flag-table port shows engine flags under these labels on the start line.
 fn engine_names() -> &'static HashMap<String, String> {
     static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -2157,9 +2170,11 @@ fn engine_names() -> &'static HashMap<String, String> {
 }
 
 /// A -mib or -gib flag's unit follows its value. `config.UNIT_SUFFIXES`.
+#[allow(dead_code)] // staged: the flag-table port formats these units on the start line.
 const UNIT_SUFFIXES: [(&str, &str); 2] = [("-mib", "MiB"), ("-gib", "GiB")];
 
 /// One engine flag with its values as `name=value`; a switch is its bare name. `engine_item` in `serve/config.py`.
+#[allow(dead_code)] // staged: the flag-table port builds each engine flag's start-line item with this.
 pub fn engine_item(group: &[String]) -> String {
     let flag = group[0].get(2..).unwrap_or("");
     let values = &group[1..];
@@ -2185,6 +2200,7 @@ pub fn engine_item(group: &[String]) -> String {
 /// The engine words from --config and the command line as key=value items for a model's startup line, a flag given
 /// twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
 /// conversation folder shows only with --debug. `start_items` in `serve/config.py`.
+#[allow(dead_code)] // staged: the server's startup banner builds each model's start-line items with this.
 pub fn start_items(
     file_words: &[String],
     cli_words: &[String],
@@ -3036,6 +3052,7 @@ pub fn parse_known_args(parser: &Parser, words: &[String]) -> Result<(Namespace,
 #[derive(Debug)]
 pub struct Parsed {
     pub args: Namespace,
+    #[allow(dead_code)] // staged: the config console echoes the parsed command words.
     pub argv: Vec<String>,
     pub file_words: Vec<String>,
     pub cli_words: Vec<String>,
@@ -4172,16 +4189,19 @@ pub fn engine_flags_of_bin(engine_bin: &str) -> Result<Option<HashSet<String>>, 
 
 /// `config.engine_build_of`'s {"version", "commit"}: what the engine binary's `--version` says.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // staged: the console shows the engine's build before any model loads.
 pub struct EngineBuild {
     pub version: String,
     pub commit: Option<String>,
 }
 
+#[allow(dead_code)] // staged: the console shows the engine's build before any model loads.
 static VERSION_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\Av(\S+)(?: \(([^()\s]+)\))?\z").unwrap());
 
 /// `config.engine_build_of`: {"version", "commit"} of the engine binary as `--version` prints it
 /// (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); `None` when it cannot be run or
 /// says neither.
+#[allow(dead_code)] // staged: the console shows the engine's build before any model loads.
 pub fn engine_build_of_bin(engine_bin: &str) -> Option<EngineBuild> {
     let output = run_probe(engine_bin, "--version")?;
     if !output.status.success() {
@@ -4271,6 +4291,7 @@ pub fn model_settings(
 /// selection. The server options and request settings stay with the server. `engine_flags_of` is the
 /// engine-flags source (the Rust stand-in for the module's `engine_flags_of`, which production runs as
 /// the engine binary): `Err` is a binary that runs but lists no flags, `Ok(None)` one it cannot run.
+#[allow(dead_code)] // staged: basalt-bench builds its engine arguments with these.
 pub fn bench_args(
     path: &str,
     engine_bin: &str,

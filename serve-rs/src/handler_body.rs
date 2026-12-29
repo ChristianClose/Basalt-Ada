@@ -66,6 +66,7 @@ pub const LOG_TOKEN_LIMIT: usize = 64;
 
 /// The size of `n` bytes in the unit a 413 names (Python's `_size_text`): MiB at or above 1 MiB,
 /// KiB below it. Both shift, so a sub-KiB limit reads "0 KiB" — the Python quirk kept as-is.
+#[allow(dead_code)] // staged: a route that reads its own body answers 413 with this size wording.
 pub fn size_text(n: i64) -> String {
     if n >= 1 << 20 {
         format!("{} MiB", n >> 20)
@@ -141,6 +142,7 @@ pub fn clean_log_token(text: &str, limit: usize) -> String {
 
 /// The body is sent as `Transfer-Encoding: chunked` (Python's `_chunked`): the LAST encoding
 /// token decides (RFC 9112), so it wins over a `Content-Length` and over an earlier `gzip`.
+#[allow(dead_code)] // staged: a route that reads its own body detects chunked encoding with this.
 pub fn is_chunked(headers: &HeaderMap) -> bool {
     let te = headers
         .get(axum::http::header::TRANSFER_ENCODING)
@@ -155,6 +157,7 @@ pub fn is_chunked(headers: &HeaderMap) -> bool {
 
 /// The request declares itself JSON (Python's `_is_json_content_type`): the content type without
 /// its parameters, case-insensitively `application/json`.
+#[allow(dead_code)] // staged: a route that reads its own body detects a JSON declaration with this.
 pub fn is_json_content_type(headers: &HeaderMap) -> bool {
     let ct = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -167,6 +170,7 @@ pub fn is_json_content_type(headers: &HeaderMap) -> bool {
 /// `read_line` returns at most `limit` bytes up to and including `\n`, empty at end of stream;
 /// `read` returns up to `n` bytes, short only at end of stream (Python's `read` blocks until `n`
 /// bytes or EOF, and a timeout surfaces as the source's error).
+#[allow(dead_code)] // staged: the chunked decoder stays testable behind this seam for any route that reads a body itself.
 pub trait BodySource {
     /// One line, at most `limit` bytes (Python's `_readline`).
     fn read_line(&mut self, limit: usize) -> Result<Vec<u8>, BadBody>;
@@ -177,6 +181,7 @@ pub trait BodySource {
 /// A chunk size as Python's `int(text, 16)` reads it: surrounding whitespace gone, an optional
 /// sign, an optional `0x` prefix (base 16 allows it), then hex digits. `None` is Python's
 /// `ValueError`.
+#[allow(dead_code)] // staged: a route that reads a chunked body parses its chunk sizes with this.
 fn parse_chunk_size(text: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(text).ok()?.trim();
     let (sign, s) = if let Some(rest) = s.strip_prefix('-') {
@@ -201,6 +206,7 @@ fn parse_chunk_size(text: &[u8]) -> Option<i64> {
 /// is checked BEFORE the chunk is read, so a huge announced chunk is never allocated (413 beyond
 /// it) — 400 for a malformed one, 400 for a body that ends early. `keep` = false drops the
 /// payload (the drain case: read it, do not hold it).
+#[allow(dead_code)] // staged: a route that reads a chunked body decodes it with this.
 pub fn read_chunked(src: &mut dyn BodySource, limit: i64, keep: bool) -> Result<Vec<u8>, BadBody> {
     let mut parts: Vec<Vec<u8>> = Vec::new();
     let mut total: i64 = 0;
@@ -258,6 +264,7 @@ pub fn read_chunked(src: &mut dyn BodySource, limit: i64, keep: bool) -> Result<
 /// caller's `limit` and the server's `max_payload` cap (Python's `_body`). An absent
 /// `Content-Length` reads nothing (Python's `headers.get("Content-Length", 0)`); a malformed or
 /// negative one is a 400; a short body is a 400 even when what arrived is valid JSON.
+#[allow(dead_code)] // staged: a route that reads its own body draws the bytes with this.
 pub fn read_body(
     src: &mut dyn BodySource,
     chunked: bool,

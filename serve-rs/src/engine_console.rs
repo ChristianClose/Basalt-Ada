@@ -180,6 +180,7 @@ impl Counts {
     }
 
     /// The six counters as a JSON object (`COUNTS` order).
+    #[allow(dead_code)] // staged: the engine console's slot view serialises the counts with this.
     fn to_json(&self) -> Value {
         let mut m = Map::new();
         for name in COUNTS {
@@ -1094,6 +1095,7 @@ pub(crate) fn fact_int(info: &Map<String, Value>, name: &str) -> i64 {
 }
 
 /// A bool fact from the info block (Python's truthiness check on `info.get(name)`).
+#[allow(dead_code)] // staged: the engine console reads boolean facts from the info block with this.
 pub(crate) fn fact_bool(info: &Map<String, Value>, name: &str) -> bool {
     match info.get(name) {
         None => false,

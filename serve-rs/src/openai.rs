@@ -38,7 +38,9 @@ use crate::handler_raw::resolve_model;
 use crate::logit_bias;
 use crate::logprobs;
 use crate::output_parser::OutputParser;
-use crate::qwen4::{self, Message, ReasoningEffort, THINK_CLOSE};
+use crate::qwen4::{self, Message, ReasoningEffort};
+#[cfg(test)]
+use crate::qwen4::THINK_CLOSE;
 use crate::structured;
 use crate::tokenizer::{Tokenizer, Utf8Tail};
 use crate::tool_calls::{forced_call, Event as OutEvent, EventKind, ToolCall};
@@ -226,6 +228,7 @@ pub fn select_model_index(models: &[ModelInfo], requested: Option<&str>) -> Opti
 
 /// Floor a byte index down to the nearest UTF-8 character boundary, so a buffer can be split without
 /// cutting a multi-byte character in half.
+#[cfg(test)] // exercised by the unit tests; the wired paths parse with OutputParser
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     while index > 0 && !text.is_char_boundary(index) {
         index -= 1;
@@ -237,6 +240,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 /// `OutputParser` with `thinking` set: everything before `` is reasoning, everything after is content, and
 /// the newlines immediately after the close are not part of the answer. With thinking off the whole reply is
 /// content; with thinking on and no close tag the whole reply is reasoning (the cap fell inside it).
+#[cfg(test)] // exercised by the unit tests; the wired paths parse with OutputParser
 pub fn split_thinking(text: &str, thinking_enabled: bool) -> (String, String) {
     if !thinking_enabled {
         return (String::new(), text.to_string());
@@ -257,6 +261,7 @@ pub fn split_thinking(text: &str, thinking_enabled: bool) -> (String, String) {
 /// `(reasoning_delta, content_delta)` back, holding a trailing partial `` until it completes so a split
 /// tag is never emitted as answer text. Mirrors `OutputParser`'s "a split tag is held until complete"
 /// behaviour, narrowed to the thinking/content split (tool calls arrive with M2).
+#[cfg(test)] // exercised by the unit tests; the wired paths parse with OutputParser
 pub struct ThinkingSplitter {
     thinking_enabled: bool,
     /// Text held back: a possible partial `` at the end, or newlines still being trimmed.
@@ -267,6 +272,7 @@ pub struct ThinkingSplitter {
     lead: bool,
 }
 
+#[cfg(test)] // exercised by the unit tests; the wired paths parse with OutputParser
 impl ThinkingSplitter {
     pub fn new(thinking_enabled: bool) -> Self {
         ThinkingSplitter {

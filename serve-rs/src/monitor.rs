@@ -31,9 +31,13 @@ use serde_json::{json, Map, Value};
 
 pub const RECORDS: usize = 100; // requests kept in memory, per model
 pub const CHARS: usize = 131072; // per field (input, output, reasoning, response, each tool call's arguments)
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps the offered tools per request.
 pub const TOOLS: usize = 128; // offered tools kept per request
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps the parameters per tool.
 pub const TOOL_PARAMS: usize = 64; // parameters kept per tool
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps a description's length.
 pub const TOOL_TEXT: usize = 240; // characters of a tool's or parameter's description, one line
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps the tool calls per request.
 pub const TOOL_CALLS: usize = 64; // tool calls kept per request
 
 /// Keys a summary leaves out: the fields' full text, which only the detail carries.
@@ -45,6 +49,7 @@ const SUMMARY_SKIP: [&str; 6] =
 // ---------------------------------------------------------------------------
 
 /// Python's `str(v)`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this renders the recorded values.
 fn py_str(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -68,6 +73,7 @@ fn truthy(v: &Value) -> bool {
 }
 
 /// Python's `value[:limit], len(value) > limit`, counted in characters.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps the recorded text.
 fn truncate(value: &str, limit: usize) -> (String, bool) {
     let count = value.chars().count();
     if count > limit {
@@ -79,6 +85,7 @@ fn truncate(value: &str, limit: usize) -> (String, bool) {
 }
 
 /// Python's `round(x, 3)`; see the header for the rounding deviation.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this formats the recorded timings.
 fn round3(x: f64) -> f64 {
     (x * 1000.0).round() / 1000.0
 }
@@ -87,6 +94,7 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this timestamps the records.
 fn epoch_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -125,11 +133,14 @@ fn opt_str(v: Option<&str>) -> Value {
 #[derive(Debug)]
 pub struct TextBuf {
     chunks: Vec<String>,
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this tracks the buffer's fill.
     length: usize,
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps the buffer.
     limit: usize,
 }
 
 impl TextBuf {
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this seeds the recorded-text buffer.
     pub fn new(text: &str, limit: usize) -> Self {
         TextBuf {
             chunks: if text.is_empty() {
@@ -143,6 +154,7 @@ impl TextBuf {
     }
 
     /// Append a chunk; true when the buffer is now full (the value was cut, or the field is capped).
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this appends a recorded chunk.
     pub fn append(&mut self, value: &str) -> bool {
         let rem = self.limit.saturating_sub(self.length);
         if rem == 0 {
@@ -161,6 +173,7 @@ impl TextBuf {
     }
 
     /// Replace the buffer's contents; the (possibly truncated) text and whether it was cut.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this replaces the buffer's contents.
     pub fn reset(&mut self, value: &str) -> (String, bool) {
         let (text, cut) = truncate(value, self.limit);
         self.chunks = if text.is_empty() {
@@ -195,6 +208,7 @@ pub struct Bufs {
 }
 
 impl Bufs {
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this sets up a record's buffers.
     fn new(chars: usize, output: &str, reasoning: &str, calls: &[CallEntry]) -> Self {
         Bufs {
             output: TextBuf::new(output, chars),
@@ -212,6 +226,7 @@ impl Bufs {
 // ---------------------------------------------------------------------------
 
 /// A description cut to one bounded line. Python's `_line`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this renders a bounded description line.
 fn line(value: &Value, limit: usize) -> String {
     let raw = if truthy(value) { py_str(value) } else { String::new() };
     let text: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -224,6 +239,7 @@ fn line(value: &Value, limit: usize) -> String {
 }
 
 /// The type a JSON schema states, in the page's words. Python's `_schema_type`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this names a schema's type.
 fn schema_type(spec: &Value) -> String {
     let obj = match spec.as_object() {
         Some(o) => o,
@@ -272,6 +288,7 @@ fn schema_type(spec: &Value) -> String {
 
 /// The request's tools as `[{name, description, params: [{name, type, required, description}]}]`,
 /// bounded. Python's `_offered`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this records the request's offered tools.
 fn offered(tools: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let list = match tools.as_array() {
@@ -340,6 +357,7 @@ fn offered(tools: &Value) -> Vec<Value> {
 
 /// A tool call's arguments as text: a string as it is, anything else pretty-printed. Python's
 /// `_argument_text`. Python's `repr` fallback is unreachable for a JSON value.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this renders a tool call's arguments.
 fn argument_text(value: &Value) -> String {
     if let Value::String(s) = value {
         return s.clone();
@@ -354,8 +372,10 @@ fn argument_text(value: &Value) -> String {
 /// The minimum the monitor touches of its service: a name, a live-request count, and the last
 /// timings. Python reads these off `svc`.
 pub trait MonitorHost: Send + Sync {
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; the monitor reads the model name off the service.
     fn model(&self) -> String;
     fn live_reqs(&self) -> usize;
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; the monitor reads the last timings off the service.
     fn last_timings(&self) -> Option<Value>;
 }
 
@@ -374,10 +394,13 @@ pub struct CallEntry {
 /// The API's index or item id a tool-call fragment belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SlotKey {
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; a tool-call fragment keys on this.
     Index(i64),
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; a tool-call fragment keys on this.
     Id(String),
 }
 
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this keys a tool-call fragment.
 fn slot_key(v: &Value) -> SlotKey {
     match v {
         Value::String(s) => SlotKey::Id(s.clone()),
@@ -416,11 +439,13 @@ pub struct Record {
     pub wallclock_s: Option<f64>,
     pub first_token_s: Option<f64>,
     /// Python's `_clock`: a monotonic reading taken at `begin`.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this times the request.
     clock: Instant,
     cleared: bool,
     /// Python's `_bufs`: None once [`Monitor::finish`] has materialised them.
     bufs: Option<Bufs>,
     /// Python's `_slots`: a slot to its index in `tool_calls`.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this indexes the recorded tool calls.
     slots: IndexMap<SlotKey, usize>,
 }
 
@@ -443,6 +468,7 @@ pub struct Monitor {
     /// `with_lock`, shared with the service's own status.
     lock: Arc<Mutex<()>>,
     /// Python's module `CHARS`, per instance so the suite can vary it.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this caps each recorded field.
     chars: usize,
     /// Guarded by `lock`, as Python's deque under `svc.status_lock`. A `Mutex` (not `RefCell`) so
     /// the monitor is `Sync` and can be shared across the threads the suite exercises.
@@ -468,6 +494,7 @@ impl Monitor {
 
     /// A monitor whose per-field bound is `chars`, standing in for Python's
     /// `patch("serve.monitor.CHARS", …)`.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this constructor varies its per-field cap.
     pub fn with_chars(host: Arc<dyn MonitorHost>, chars: usize) -> Self {
         Monitor {
             host,
@@ -479,10 +506,12 @@ impl Monitor {
 
     /// The shared critical section, for a caller that holds it across a fold (Python's
     /// `with mon.lock:`).
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; callers fold a request across this lock.
     pub fn lock(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap()
     }
 
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this reads the thread's current record.
     fn trace_get(&self) -> Option<RecordHandle> {
         let key = self as *const Monitor as usize;
         TRACE.with(|t| {
@@ -493,6 +522,7 @@ impl Monitor {
         })
     }
 
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this sets the thread's current record.
     fn trace_set(&self, record: Option<RecordHandle>) {
         let key = self as *const Monitor as usize;
         TRACE.with(|t| {
@@ -507,6 +537,7 @@ impl Monitor {
     // ------------------------------------------------------------------ lifecycle
 
     /// Start recording this request; the record the capture and the reply fold into.
+    #[allow(dead_code)] // staged: the request path begins its record here once the service wiring lands.
     pub fn begin(&self, path: &str, req: &Value) -> RecordHandle {
         let raw = serde_json::to_string_pretty(req).unwrap_or_else(|_| py_str(req));
         let (input, input_truncated) = truncate(&raw, self.chars);
@@ -594,6 +625,7 @@ impl Monitor {
     }
 
     /// Close this request's record; safe to call more than once.
+    #[allow(dead_code)] // staged: the request path finishes its record here once the service wiring lands.
     pub fn finish(&self) {
         let record = match self.trace_get() {
             Some(r) => r,
@@ -642,6 +674,7 @@ impl Monitor {
 
     /// Yield the API's chunks unchanged while recording them; `api` is "openai", "anthropic" or
     /// "responses".
+    #[allow(dead_code)] // staged: the streaming path captures its deltas here once the service wiring lands.
     pub fn capture<'a, I: IntoIterator<Item = Value> + 'a>(
         &'a self,
         items: I,
@@ -659,6 +692,7 @@ impl Monitor {
 
     /// Fold one tool-call fragment into the record's call for `slot` (the API's index or item id).
     /// The caller holds the lock, as Python's `_call` expects.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this records a tool call.
     pub fn call(
         &self,
         record: &RecordHandle,
@@ -672,6 +706,7 @@ impl Monitor {
         self.call_inner(&mut rec, slot, call_id, name, arguments, whole);
     }
 
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this folds a tool-call fragment.
     fn call_inner(
         &self,
         rec: &mut Record,
@@ -733,6 +768,7 @@ impl Monitor {
     }
 
     /// Fold one streamed chunk into the record. Python's `_eat`.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this records a response item.
     pub fn eat(&self, record: &RecordHandle, api: &str, item: &Value) {
         let mut content = String::new();
         let mut reasoning = String::new();
@@ -995,6 +1031,7 @@ impl Monitor {
 
     /// The handler's JSON reply for the request in flight, if any: raw body, status, usage and
     /// errors. Python's `json`.
+    #[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this records a JSON reply.
     pub fn json(&self, code: i64, obj: &Value) {
         let record = match self.trace_get() {
             Some(r) => r,
@@ -1104,6 +1141,7 @@ impl Monitor {
 }
 
 /// Wraps an API's chunks, recording each as it passes. Python's `capture` generator.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this accumulates a streamed reply.
 pub struct Capture<'a> {
     mon: &'a Monitor,
     api: &'a str,
@@ -1143,6 +1181,7 @@ impl Drop for Capture<'_> {
 }
 
 /// Materialise buffered stream chunks into the record; the lock is held. Python's `_flush`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this materialises the buffers into a record.
 fn flush(rec: &mut Record, final_: bool) {
     if let Some(bufs) = rec.bufs.as_mut() {
         rec.output = bufs.output.text();
@@ -1159,6 +1198,7 @@ fn flush(rec: &mut Record, final_: bool) {
 
 /// (id, name, arguments) of the tool calls in a finished reply of any of the three APIs. Python's
 /// `_replied_calls`.
+#[allow(dead_code)] // staged: the monitor's request-capture recording rides the service wiring; this reads a reply's tool calls.
 fn replied_calls(obj: &Value) -> Vec<(Option<String>, Option<String>, String)> {
     let mut out = Vec::new();
     let obj = match obj.as_object() {
