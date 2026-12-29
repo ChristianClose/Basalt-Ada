@@ -3253,6 +3253,10 @@ mod service_core_state_tests {
         max_context: u64,
         alive: Option<bool>,
         model_path: Option<String>,
+        /// Python's `engine.starting`: a restart is under way, so the engine has no context size yet.
+        starting: bool,
+        /// Python's `engine.takes_text`: the engine tokenizes a text prompt itself (INFO text_prompt).
+        takes_text: bool,
     }
     impl EngineFacts for FakeEngine {
         fn max_context(&self) -> u64 {
@@ -3263,6 +3267,12 @@ mod service_core_state_tests {
         }
         fn model_path(&self) -> Option<String> {
             self.model_path.clone()
+        }
+        fn starting(&self) -> bool {
+            self.starting
+        }
+        fn takes_text(&self) -> bool {
+            self.takes_text
         }
     }
 
@@ -3321,6 +3331,8 @@ mod service_core_state_tests {
             max_context: 4096,
             alive: None,
             model_path: None,
+            starting: false,
+            takes_text: false,
         })
     }
 
@@ -3975,6 +3987,8 @@ mod service_core_state_tests {
             max_context: 4096,
             alive: None,
             model_path: Some("/models/some/where/qwen.gguf".to_string()),
+            starting: false,
+            takes_text: false,
         });
         let core = ServiceCore::new(eng, ByteTokenizer, qwen(), "mymodel", None);
         assert_eq!(core.served_names(), vec!["mymodel", "qwen.gguf"]);
@@ -3986,11 +4000,15 @@ mod service_core_state_tests {
             max_context: 4096,
             alive: Some(true),
             model_path: None,
+            starting: false,
+            takes_text: false,
         });
         let down: Arc<dyn EngineFacts> = Arc::new(FakeEngine {
             max_context: 4096,
             alive: Some(false),
             model_path: None,
+            starting: false,
+            takes_text: false,
         });
         assert!(ServiceCore::new(up, ByteTokenizer, qwen(), "m", None).loaded());
         assert!(!ServiceCore::new(down, ByteTokenizer, qwen(), "m", None).loaded());
@@ -4103,5 +4121,146 @@ mod service_core_state_tests {
         assert_eq!(core.cost_input_per_million, 1.0);
         assert_eq!(core.totals.get("prompt").unwrap().as_i64(), Some(5));
         let _ = std::fs::remove_file(&path);
+    }
+
+    // ─── ServicePrompt: prepare (Python's `ServicePrompt.prepare`, service_prompt.py:240) ───────
+
+    /// The borrowed inputs of a plain text request's preparation: no tools, no forced opening.
+    fn prepare_args<'a>(messages: &'a [Value], kwargs: &'a Map<String, Value>, max_new: i64) -> ChatPrepareArgs<'a> {
+        ChatPrepareArgs {
+            messages,
+            tools: None,
+            kwargs,
+            max_new,
+            force: None,
+        }
+    }
+
+    #[test]
+    fn prepare_refuses_a_cap_that_exceeds_the_context() {
+        // Python's `_fit` (service_prompt.py:356): an over-room cap is a 400 — a ContextOverflow —
+        // while `fit_max_tokens` is false, the server's default. The refusal carries the counts the
+        // API-specific error messages need.
+        let mut core = qwen_templated();
+        assert!(!core.fit_max_tokens, "fit_max_tokens defaults to false");
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let kwargs = jmap(json!({}));
+        let failure = core
+            .prepare(&prepare_args(&messages, &kwargs, 100_000))
+            .expect_err("the cap exceeds the room the context leaves");
+        match failure {
+            PrepareFailure::Request(RequestError::Overflow(overflow)) => {
+                assert_eq!(overflow.context, 4096, "the refusal names the context");
+                assert_eq!(overflow.max_new, Some(100_000), "the refusal names the asked cap");
+                assert!(overflow.prompt > 0, "the refusal names the prompt's token count");
+            }
+            PrepareFailure::Starting(text) => panic!("the engine is not starting: {text}"),
+            PrepareFailure::Request(other) => panic!("not an overflow: {}", other.message()),
+        }
+    }
+
+    #[test]
+    fn prepare_reports_an_engine_that_is_starting() {
+        // Python's `EngineStarting` (service_prompt.py:267): an engine with no context size yet is a
+        // retryable 503, never a 400 — the request is fine, the engine is not ready to plan with it.
+        let eng: Arc<dyn EngineFacts> = Arc::new(FakeEngine {
+            max_context: 0,
+            alive: None,
+            model_path: None,
+            starting: true,
+            takes_text: false,
+        });
+        let template =
+            ChatTemplate::new(include_str!("../../serve/chat_template.jinja")).expect("the template compiles");
+        let mut core = ServiceCore::new(eng, ByteTokenizer, qwen(), "qwen", None).with_template(template, false);
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let kwargs = jmap(json!({}));
+        let failure = core
+            .prepare(&prepare_args(&messages, &kwargs, 100))
+            .expect_err("the engine has no context to plan with yet");
+        match failure {
+            PrepareFailure::Starting(text) => {
+                assert!(text.contains("starting"), "the refusal says the engine is starting: {text}");
+            }
+            PrepareFailure::Request(other) => panic!("not a starting refusal: {}", other.message()),
+        }
+    }
+
+    #[test]
+    fn prepare_fits_an_over_room_cap_when_the_server_fits_caps() {
+        // Python's `_fit` with `fit_max_tokens` on: the over-room cap is shortened to the room the
+        // context leaves (and the shortening logged), not refused with a 400.
+        let mut core = qwen_templated();
+        core.fit_max_tokens = true;
+        let messages = [json!({"role": "user", "content": "hi"})];
+        let kwargs = jmap(json!({}));
+        let prepared = core
+            .prepare(&prepare_args(&messages, &kwargs, 100_000))
+            .expect("the over-room cap is fitted, not refused");
+        let n = match &prepared.prompt {
+            ChatPrompt::Ids(ids) => ids.len() as i64,
+            ChatPrompt::Text { text, .. } => panic!("the ids path returned a text prompt: {text}"),
+        };
+        assert_eq!(
+            prepared.max_new,
+            (4096 - CTX_SLACK - n).max(1),
+            "the cap is the room the context leaves"
+        );
+        assert!(prepared.max_new < 100_000, "the cap was cut, not kept");
+    }
+
+    #[test]
+    fn prepare_encodes_a_media_request_through_the_vision_encoder() {
+        // The image's source rides as a base64 dict. The prepare path's converter (`image_source`,
+        // applied by `parts_of` in frontend.rs) turns it into a `data:` URL string before
+        // `encode_items` reads the source, so the media path encodes the image and its pad expands
+        // to the encoder's row count — the ids come out longer than the same prompt's text-only ones.
+        let mut vision = Vision::new(false);
+        vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+        vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
+        vision.enc = Box::new(|_img, out| {
+            std::fs::write(out, b"sve").unwrap();
+            Ok("OK 7 2 2 5".to_string())
+        });
+        let mut core = qwen_templated().with_vision(Arc::new(Mutex::new(vision)));
+        let kwargs = jmap(json!({}));
+        // The request as the client sent it: the image's source a base64 dict. The converter
+        // (`openai_to_messages` -> `parts_of` -> `image_source`) turns it into a `data:` URL string
+        // before `encode_items` reads the source, as Python's handler converts before `prepare`.
+        let req = json!({"messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+            ]
+        }]});
+        let (with_image, _tools, _kw) =
+            crate::frontend::openai_to_messages(&req, false).expect("the request converts");
+        let prepared = core
+            .prepare(&prepare_args(&with_image, &kwargs, 0))
+            .expect("the media request prepares");
+        let (ids, max_new) = match &prepared.prompt {
+            ChatPrompt::Ids(ids) => (ids.clone(), prepared.max_new),
+            ChatPrompt::Text { text, .. } => panic!("the media path returned a text prompt: {text}"),
+        };
+        // The text-only baseline: the same request without the image part.
+        let text_req = json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}]}]});
+        let (text_only, _tools, _kw) =
+            crate::frontend::openai_to_messages(&text_req, false).expect("the baseline converts");
+        let plain = core
+            .prepare(&prepare_args(&text_only, &kwargs, 0))
+            .expect("the text request prepares");
+        let base_n = match plain.prompt {
+            ChatPrompt::Ids(ids) => ids.len(),
+            ChatPrompt::Text { text, .. } => panic!("the text path returned a text prompt: {text}"),
+        };
+        assert!(
+            ids.len() > base_n,
+            "the encoded image expands its pad: {} vs {}",
+            ids.len(),
+            base_n
+        );
+        // The unset cap settled against the context (Python's `_fit`'s unset branch): the rest of it.
+        assert_eq!(max_new, 4096 - CTX_SLACK - ids.len() as i64);
     }
 }

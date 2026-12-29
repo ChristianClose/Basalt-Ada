@@ -142,6 +142,7 @@ pub struct RunRequest<'a> {
 /// form of [`PassPrompt`], so a handler holding an `Arc<dyn RouterUnit>` can hand the model's
 /// service its prompt without borrowing the handler's own state across the run. Python's chat
 /// handler owns its prompt the same way (`handler_chat.py` runs `svc.prepare(...)`'s result).
+#[derive(Debug)]
 pub enum ChatPrompt {
     /// A rendered text prompt (Python's `_prepare_text`'s `PromptText` inputs): the unit builds the
     /// [`PromptText`] from its core's tokenizer and the engine settles its count through it.
@@ -166,6 +167,7 @@ pub enum ChatPrompt {
 
 /// What [`ServiceCore::prepare`](crate::service_core::ServiceCore::prepare) settled: the owned
 /// form of Python's `prepare`'s `(ids, thinking, max_new)` triple.
+#[derive(Debug)]
 pub struct ChatPrepared {
     /// The prompt to run (Python's `ids`).
     pub prompt: ChatPrompt,
@@ -194,6 +196,7 @@ pub struct ChatPrepareArgs<'a> {
 /// Why a chat request could not be prepared: Python's `prepare` raises `EngineStarting` — a 503
 /// the client can retry — or the request's own refusals, which [`RequestError`] classifies (the
 /// 400s and the engine's own 500).
+#[derive(Debug)]
 pub enum PrepareFailure {
     /// Python's `EngineStarting`: the engine has no context size to plan with yet.
     Starting(String),
