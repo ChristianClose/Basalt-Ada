@@ -683,15 +683,23 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
                 cuts,
                 tail,
                 clip,
+                asked,
             } => {
-                text_prompt = Some(PromptText::new(
+                let mut prompt_text = PromptText::new(
                     Box::new(core.tok.clone()),
                     text,
                     plain,
                     tail,
                     clip,
                     cuts,
-                ));
+                );
+                // Python's `prompt.asked_max_new = max_new` when `fit_max_tokens and not unset`
+                // (service_prompt.py:277): the cap was asked and is eligible for fitting, so the
+                // engine logs the shortening when it cuts it to the room the context leaves.
+                if asked {
+                    prompt_text.asked_max_new = Some(max_new);
+                }
+                text_prompt = Some(prompt_text);
             }
             ChatPrompt::Ids(ids) => ids_prompt = ids,
         }
@@ -885,6 +893,7 @@ mod tests {
                 cuts: Vec::new(),
                 tail: String::new(),
                 clip: false,
+                asked: false,
             }),
             &mut |_| ServiceFlow::Continue,
         );

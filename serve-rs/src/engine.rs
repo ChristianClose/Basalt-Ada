@@ -1334,6 +1334,13 @@ impl EngineFacts for Engine {
         true
     }
 
+    /// Python's `engine.takes_text` (`process.py:148`): the process engine tokenizes a text prompt
+    /// (sent as GENT) when it stated `INFO text_prompt`, so a text-only prompt is sent as text and the
+    /// engine settles its count. An engine that stated none takes ids only.
+    fn takes_text(&self) -> bool {
+        self.takes_text_prompt()
+    }
+
     /// The engine's slot count (Python's `engine.batch`): the `batch_slots` INFO fact it reported at
     /// start-up, 0 when it reported none — the same fact [`Engine::batch`] parses.
     fn batch(&self) -> u64 {

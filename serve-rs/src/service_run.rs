@@ -156,9 +156,49 @@ pub enum ChatPrompt {
         tail: String,
         /// The answer cap is a cap: cut to the room the context leaves (Python's `clip`).
         clip: bool,
+        /// The cap was asked and is eligible for fitting (Python's `prompt.asked_max_new = max_new`
+        /// when `fit_max_tokens and not unset`): the engine logs the shortening when it cuts it.
+        asked: bool,
     },
     /// Token ids (Python's `_prompt_ids`' result): the media path, encoded server-side already.
     Ids(Vec<u32>),
+}
+
+/// What [`ServiceCore::prepare`](crate::service_core::ServiceCore::prepare) settled: the owned
+/// form of Python's `prepare`'s `(ids, thinking, max_new)` triple.
+pub struct ChatPrepared {
+    /// The prompt to run (Python's `ids`).
+    pub prompt: ChatPrompt,
+    /// Whether the reply may think (Python's `thinking`).
+    pub thinking: bool,
+    /// The settled answer cap (Python's `max_new`).
+    pub max_new: i64,
+}
+
+/// The borrowed inputs of a chat request's preparation (Python's `prepare`'s arguments, as
+/// `handler_chat.py` passes them: the converted messages, the forced tools, the request's kwargs,
+/// the asked cap and the forced opening).
+pub struct ChatPrepareArgs<'a> {
+    /// The template messages (Python's `messages`).
+    pub messages: &'a [Value],
+    /// The tool schemas as the template takes them (Python's `tools`); `None` sends none.
+    pub tools: Option<&'a Value>,
+    /// The request's template kwargs, before the service's `thinking_kwargs` pass (Python's `kw`).
+    pub kwargs: &'a Map<String, Value>,
+    /// The asked answer cap; `<= 0` is unset, the rest of the context (Python's `max_new`).
+    pub max_new: i64,
+    /// The opening of the call the reply must make (Python's `force`); `None` forces nothing.
+    pub force: Option<&'a str>,
+}
+
+/// Why a chat request could not be prepared: Python's `prepare` raises `EngineStarting` — a 503
+/// the client can retry — or the request's own refusals, which [`RequestError`] classifies (the
+/// 400s and the engine's own 500).
+pub enum PrepareFailure {
+    /// Python's `EngineStarting`: the engine has no context size to plan with yet.
+    Starting(String),
+    /// The request's refusal or the engine's, classified as [`RequestError`] is.
+    Request(RequestError),
 }
 
 /// The owned chat-request bundle: [`RunRequest`]'s fields owned, so a handler holding an

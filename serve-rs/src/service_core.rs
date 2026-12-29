@@ -39,14 +39,17 @@ use crate::engine_run::ConversationTotals;
 use crate::engine_slots::SlotView;
 use crate::engine_solo::{SoloFlow, SoloFailure, SoloYield};
 use crate::engine_stats::{ProgressState, RunState, RunStats};
-use crate::errors::{ControlFailure, ServerFailure, CTX_SLACK};
+use crate::errors::{
+    overflow_error, room_error, ControlFailure, RequestError, ServerFailure, CTX_SLACK,
+};
 use crate::frontend::{anthropic_to_messages, mark_think_literals, media_of, unmark_think_literals};
 use crate::live::LiveRequest;
-use crate::prompt::PromptText;
+use crate::prompt::{log_shortening, PromptText};
 use crate::prometheus::PromStats;
 use crate::qwen4::{effort_kwargs, EffortChoice};
 use crate::router::TotalsResetError;
 use crate::service_finish::{HistoryRow, LiveEntry, RequestCtx, RequestStatus, SlotLast, WaitingRow};
+use crate::service_run::{ChatPrepared, ChatPrepareArgs, ChatPrompt, PrepareFailure};
 use crate::service_status::BestBook;
 
 // `run` (service_run.rs) reaches the clock and the debug switch through here, mirroring how Python's
@@ -875,6 +878,20 @@ pub trait EngineFacts: Send + Sync {
     /// `max_context or known_ctx`.
     fn known_ctx(&self) -> u64 {
         0
+    }
+    /// Python's `getattr(engine, "takes_text", False)` (`service_prompt.py:300`): whether the engine
+    /// tokenizes a text prompt itself (its `INFO text_prompt` fact). A text-only prompt is sent to the
+    /// engine as text only when this is true; otherwise even a text prompt is encoded to ids here (the
+    /// media path). The default is false — an engine that does not answer the seam takes ids only.
+    fn takes_text(&self) -> bool {
+        false
+    }
+    /// Python's `getattr(engine, "starting", False)` (`service_prompt.py:267`): the engine is
+    /// starting (a restart is under way), so it has no context size to plan a prompt with yet. A
+    /// prompt prepared meanwhile gets Python's `EngineStarting` (a retryable 503). The default is
+    /// false — an engine that does not answer the seam is never mid-start.
+    fn starting(&self) -> bool {
+        false
     }
     /// The engine's info dict (Python's `getattr(engine, "info", None)`): the slot/logit-bias
     /// capabilities the reasoning ban checks. `None`: the engine has no `info` attribute.
@@ -2073,6 +2090,249 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             return refuse_images("the prompt and its images do not match");
         }
         Ok(out)
+    }
+
+    // ─── the chat request's preparation (Python's `ServicePrompt.prepare`) ───────────────────
+
+    /// A refused image or video, as `_refuse_images` raises it: the request's own 400.
+    fn client_failure(message: String) -> PrepareFailure {
+        PrepareFailure::Request(RequestError::Client(message))
+    }
+
+    /// Python's `ServicePrompt.prepare` (`service_prompt.py:240`): render and settle a chat request's
+    /// prompt, returning the owned [`ChatPrepared`] — the prompt (text or ids), whether the reply may
+    /// think, and the settled answer cap. A text-only prompt goes to the engine as text when the engine
+    /// takes text (`_prepare_text`); otherwise — and for any request carrying media — the prompt is
+    /// encoded to ids here (`_prompt_ids`) and the cap settled against the context (`_fit`).
+    ///
+    /// The embeddings file of a media request's images belongs to this request: it is cleared at the
+    /// start and kept on success for [`ServiceCore::run`] to consume, and dropped when preparation
+    /// fails, as Python's `except BaseException: self.drop_embeddings(); raise` does.
+    pub fn prepare(&mut self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
+        // Python's `self.embeddings.path = None`: a fresh file for this request, whatever the last left.
+        *self.embeddings.borrow_mut() = None;
+        // Python's `kwargs = self.thinking_kwargs(kwargs)`.
+        let kwargs = self
+            .thinking_kwargs(args.kwargs)
+            .map_err(|e| Self::client_failure(e))?;
+        // Python's `try: return self._prepare(...) except BaseException: self.drop_embeddings(); raise`.
+        match self.prepare_dispatch(args.messages, args.tools, &kwargs, args.max_new, args.force) {
+            Ok(prepared) => Ok(prepared),
+            Err(failure) => {
+                self.drop_embeddings();
+                Err(failure)
+            }
+        }
+    }
+
+    /// Python's `ServicePrompt._prepare` (`service_prompt.py:298`): the text path when there is no media
+    /// and the engine takes text, else the ids path (encode the prompt, then settle the cap).
+    fn prepare_dispatch(
+        &mut self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+        max_new: i64,
+        force: Option<&str>,
+    ) -> Result<ChatPrepared, PrepareFailure> {
+        let media = media_of(messages);
+        if media.is_empty() && self.engine.takes_text() {
+            return self.prepare_text(messages, tools, kwargs, max_new, force);
+        }
+        let ids = self.prompt_ids(messages, tools, kwargs, force, &media)?;
+        self.fit(ids, kwargs, max_new, force)
+    }
+
+    /// Python's `ServicePrompt._prepare_text` (`service_prompt.py:260`): the engine tokenizes, so the
+    /// rendered prompt is sent as it is and the engine settles its count. The cap is a cap (clip: cut to
+    /// the room the context leaves) when it was left unset or the server fits caps.
+    fn prepare_text(
+        &mut self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+        max_new: i64,
+        force: Option<&str>,
+    ) -> Result<ChatPrepared, PrepareFailure> {
+        let (text, plain, cuts) = self
+            .render_text(messages, tools, kwargs)
+            .map_err(|e| Self::client_failure(e))?;
+        // Python's `tail = self.dialect.nothink_lead + force if force and enable_thinking is False else
+        // ""`: without thinking the forced opening ends the prompt, so the parser reads it as written.
+        let force_set = force.is_some_and(|f| !f.is_empty());
+        let thinking_off = kwargs.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false);
+        let tail = match force.filter(|f| !f.is_empty()) {
+            Some(f) if thinking_off => format!("{}{}", self.dialect.nothink_lead(), f),
+            _ => String::new(),
+        };
+        let ctx = self.context_or_starting()?;
+        // Python's `unset = max_new is None or max_new <= 0`; unset takes the rest of the context.
+        let unset = max_new <= 0;
+        let max_new = if unset { ctx - CTX_SLACK } else { max_new };
+        // Python's `clip=unset or self.fit_max_tokens`, and `asked_max_new` when `fit and not unset`.
+        let clip = unset || self.fit_max_tokens;
+        let asked = self.fit_max_tokens && !unset;
+        // The prompt seam reads character offsets as `i64`; `render_text` states them as `usize`.
+        let plain: Vec<(i64, i64)> = plain.into_iter().map(|(a, b)| (a as i64, b as i64)).collect();
+        let cuts: Vec<i64> = cuts.into_iter().map(|c| c as i64).collect();
+        Ok(ChatPrepared {
+            prompt: ChatPrompt::Text {
+                // Python's `PromptText(self.tok, text + tail, plain, tail, ...)`: the full text is the
+                // rendered prompt with its tail; the tail rides separately for the unit to encode apart.
+                text: format!("{text}{tail}"),
+                plain,
+                cuts,
+                tail,
+                clip,
+                asked,
+            },
+            thinking: self.thinking_on(kwargs, force_set),
+            max_new,
+        })
+    }
+
+    /// Python's `ServicePrompt._prompt_ids` (`service_prompt.py:305`): the media path. The image and
+    /// video gates run before any rendering, then the media is encoded, each video's marker spliced to
+    /// its groups' text, the prompt rendered, and each image's pad expanded to its rows. A request
+    /// carrying no media but an engine that takes ids just renders and encodes. Deviation: Python drops
+    /// an unreadable image and retries (`_without_unreadable`); here a refused image is the 400.
+    fn prompt_ids(
+        &mut self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+        force: Option<&str>,
+        media: &[Value],
+    ) -> Result<Vec<u32>, PrepareFailure> {
+        let images: Vec<Value> = media
+            .iter()
+            .filter(|m| m.get("type").and_then(Value::as_str) == Some("image"))
+            .map(|m| m.get("source").cloned().unwrap_or(Value::Null))
+            .collect();
+        let videos: Vec<Value> = media
+            .iter()
+            .filter(|m| m.get("type").and_then(Value::as_str) == Some("video"))
+            .cloned()
+            .collect();
+        if !images.is_empty() {
+            self.check_images(messages, &images).map_err(Self::client_failure)?;
+        }
+        if !videos.is_empty() {
+            self.check_videos(&videos).map_err(Self::client_failure)?;
+            // Python's `_prompt_ids`: when the vision encoder is in the engine (`--vision dynamic`), the
+            // engine must be loaded so its encoder can answer the video state check.
+            let in_engine = match &self.vision {
+                Some(v) => v.lock().map(|g| g.in_engine).unwrap_or(false),
+                None => false,
+            };
+            if in_engine {
+                if !self.fifo.acquire_timeout(crate::service_load::LOAD_FIFO_TIMEOUT) {
+                    return Err(Self::client_failure("waiting for the model's turn".to_string()));
+                }
+                let loaded = self.ensure_loaded();
+                self.fifo.release();
+                loaded.map_err(|e| {
+                    PrepareFailure::Request(RequestError::Engine(e.message().to_string()))
+                })?;
+            }
+            self.video_state_check().map_err(Self::client_failure)?;
+        }
+        if media.is_empty() {
+            // An engine that takes ids with no media: render and encode, nothing to expand.
+            return self
+                .encode_prompt(messages, tools, kwargs, None, force)
+                .map_err(Self::client_failure);
+        }
+        // Python's `_encode_media`: read and encode the media into this request's embeddings file.
+        let (results, _ms) = self.encode_items(media).map_err(Self::client_failure)?;
+        // Each video's marker becomes its groups' text before the prompt is tokenized.
+        let spliced: Option<Vec<String>> = if videos.is_empty() {
+            None
+        } else {
+            Some(
+                results
+                    .iter()
+                    .filter_map(|r| match r {
+                        crate::media_file::Rows::Video(video) => {
+                            Some(self.dialect.video_text(&video.times, video.rows as usize))
+                        }
+                        crate::media_file::Rows::Image(_) => None,
+                    })
+                    .collect(),
+            )
+        };
+        let mut ids = self
+            .encode_prompt(messages, tools, kwargs, spliced.as_deref(), force)
+            .map_err(Self::client_failure)?;
+        if !images.is_empty() {
+            let counts: Vec<i64> = results
+                .iter()
+                .filter_map(|r| match r {
+                    crate::media_file::Rows::Image(tokens) => Some(*tokens),
+                    crate::media_file::Rows::Video(_) => None,
+                })
+                .collect();
+            ids = self.expand_images(&ids, &counts).map_err(Self::client_failure)?;
+        }
+        // Python prints the `images=... image_tokens=... media_ms=...` line here; the log line is the
+        // service's, and no Rust test asserts it.
+        Ok(ids)
+    }
+
+    /// Python's `ServicePrompt._fit` (`service_prompt.py:356`): the answer cap settled against the
+    /// context. An unset cap takes the room the context leaves; an over-room cap is a 400 unless the
+    /// server fits caps, in which case it is shortened to the room and the shortening logged.
+    fn fit(
+        &self,
+        ids: Vec<u32>,
+        kwargs: &Map<String, Value>,
+        max_new: i64,
+        force: Option<&str>,
+    ) -> Result<ChatPrepared, PrepareFailure> {
+        let ctx = self.context_or_starting()?;
+        let n = ids.len() as i64;
+        let room = ctx - CTX_SLACK - n;
+        let unset = max_new <= 0;
+        let max_new = if unset || (self.fit_max_tokens && room < 1) {
+            if room < 1 {
+                return Err(PrepareFailure::Request(RequestError::Overflow(room_error(n, ctx))));
+            }
+            room
+        } else if max_new > room {
+            if !self.fit_max_tokens {
+                return Err(PrepareFailure::Request(RequestError::Overflow(overflow_error(
+                    n, max_new, ctx,
+                ))));
+            }
+            log_shortening(max_new, room, n, ctx);
+            room.max(1)
+        } else {
+            max_new
+        };
+        Ok(ChatPrepared {
+            prompt: ChatPrompt::Ids(ids),
+            thinking: self.thinking_on(kwargs, force.is_some_and(|f| !f.is_empty())),
+            max_new,
+        })
+    }
+
+    /// Python's `ctx = self.engine.max_context; if ctx <= 0: ...` (`service_prompt.py:265`/`:358`): the
+    /// context to plan with, or Python's `EngineStarting` when the engine has none yet — it is starting,
+    /// or a failed restart left no known context.
+    fn context_or_starting(&self) -> Result<i64, PrepareFailure> {
+        const ENGINE_STARTING: &str = "the engine is starting (a minute or two); try again shortly";
+        let ctx = self.engine.max_context();
+        if ctx > 0 {
+            return Ok(ctx as i64);
+        }
+        if self.engine.starting() {
+            return Err(PrepareFailure::Starting(ENGINE_STARTING.to_string()));
+        }
+        let known = self.engine.known_ctx();
+        if known > 0 {
+            return Ok(known as i64);
+        }
+        Err(PrepareFailure::Starting(ENGINE_STARTING.to_string()))
     }
 
     /// Python's `RawRoutes._apply_template`: llama.cpp's /apply-template — the chat template rendered for
