@@ -36,7 +36,8 @@ use crate::engine_control::WakeEvent;
 use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, render_raw_failure, resolve_model,
-    server_failure_response, session_id_from, unknown_model_response, TurnGuard, wait_for_turn,
+    server_failure_response, session_id_from, unknown_model_response, blocking, TurnGuard,
+    run_unless_dropped, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logit_bias;
@@ -989,13 +990,15 @@ pub async fn chat_completions(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+    // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
+    // block for a long time: `blocking` keeps them from pinning a tokio worker.
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
     // the service the model resolved to.
     let unit = turn.replica();
-    if let Err(failure) = unit.load() {
+    if let Err(failure) = blocking(|| unit.load()) {
         return server_failure_response(&failure, state.router.stopping());
     }
     // `req[BIAS_KEY] = checked_bias(req, self.svc.engine)`: after the load, as Python's order has
@@ -1021,13 +1024,16 @@ pub async fn chat_completions(
     let prepare_tools = forced_tools
         .as_ref()
         .map(|tools| Value::Array(tools.clone()));
-    let prepared = match unit.prepare(&ChatPrepareArgs {
-        messages: &messages,
-        tools: prepare_tools.as_ref(),
-        kwargs: &kw,
-        max_new: requested,
-        force: force.as_deref(),
-    }) {
+    let prepare_result = blocking(|| {
+        unit.prepare(&ChatPrepareArgs {
+            messages: &messages,
+            tools: prepare_tools.as_ref(),
+            kwargs: &kw,
+            max_new: requested,
+            force: force.as_deref(),
+        })
+    });
+    let prepared = match prepare_result {
         Ok(prepared) => prepared,
         Err(PrepareFailure::Starting(message)) => {
             return error_response(StatusCode::SERVICE_UNAVAILABLE, &message)
@@ -1052,7 +1058,7 @@ pub async fn chat_completions(
         tools: forced_tools,
         max_new: prepared.max_new,
         sampling: Some(sampling),
-        cancel,
+        cancel: Arc::clone(&cancel),
         force,
         session,
         live: Some(Arc::clone(&live)),
@@ -1080,10 +1086,22 @@ pub async fn chat_completions(
             logprobs.is_some(),
         );
         let mut wires = vec![emitter.start()];
-        let result = unit.run(args, &mut |item| {
-            wires.extend(emitter.feed(&item));
-            ServiceFlow::Continue
-        });
+        // The run goes to the blocking pool and owns everything it touches, the turn guard
+        // included: a client that leaves drops this future, which sets `cancel` and ends the run,
+        // and the turn is held until the run has really ended.
+        let ran = run_unless_dropped(&cancel, move || {
+            let _guard = guard;
+            let result = unit.run(args, &mut |item| {
+                wires.extend(emitter.feed(&item));
+                ServiceFlow::Continue
+            });
+            (result, wires)
+        })
+        .await;
+        let (result, wires) = match ran {
+            Ok(outcome) => outcome,
+            Err(failure) => return server_failure_response(&failure, state.router.stopping()),
+        };
         if let Err(failure) = result {
             return render_raw_failure(&failure);
         }

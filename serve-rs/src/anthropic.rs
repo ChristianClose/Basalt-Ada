@@ -38,7 +38,7 @@ use crate::grammar;
 use crate::handler_body::{checked_max_tokens, BadBody};
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, session_id_from,
-    unknown_model_response, TurnGuard, wait_for_turn,
+    unknown_model_response, blocking, run_unless_dropped, TurnGuard, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, Channel, LpEntry};
@@ -1297,13 +1297,15 @@ pub async fn messages(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+    // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
+    // block for a long time: `blocking` keeps them from pinning a tokio worker.
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return anthropic_server_failure(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
     // the service the model resolved to.
     let unit = turn.replica();
-    if let Err(failure) = unit.load() {
+    if let Err(failure) = blocking(|| unit.load()) {
         return anthropic_server_failure(&failure, state.router.stopping());
     }
     // The grammar rides the sampling map, where the run reads it (Python's `req[GRAMMAR_KEY]`).
@@ -1320,13 +1322,16 @@ pub async fn messages(
     let prepare_tools = forced_tools
         .as_ref()
         .map(|tools| Value::Array(tools.clone()));
-    let prepared = match unit.prepare(&ChatPrepareArgs {
-        messages: &messages,
-        tools: prepare_tools.as_ref(),
-        kwargs: &kw,
-        max_new: requested,
-        force: force.as_deref(),
-    }) {
+    let prepare_result = blocking(|| {
+        unit.prepare(&ChatPrepareArgs {
+            messages: &messages,
+            tools: prepare_tools.as_ref(),
+            kwargs: &kw,
+            max_new: requested,
+            force: force.as_deref(),
+        })
+    });
+    let prepared = match prepare_result {
         Ok(prepared) => prepared,
         Err(PrepareFailure::Starting(message)) => {
             return anthropic_error(503, "server_error", &message)
@@ -1404,10 +1409,23 @@ pub async fn messages(
             Some(&id),
         );
         let mut collected: Vec<AnthropicEvent> = Vec::new();
-        let result = unit.run(args, &mut |item| {
-            collected.extend(emitter.feed(&item));
-            ServiceFlow::Continue
-        });
+        // The run owns everything it touches (`'static`): the turn guard rides into it so the
+        // turn is held until the run has really ended, even when a client disconnect drops this
+        // future. `run_unless_dropped` sets `cancel` on that drop, which winds the run down.
+        let cancel = Arc::clone(&args.cancel);
+        let (result, collected) = match run_unless_dropped(&cancel, move || {
+            let _guard = guard;
+            let result = unit.run(args, &mut |item| {
+                collected.extend(emitter.feed(&item));
+                ServiceFlow::Continue
+            });
+            (result, collected)
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(failure) => return anthropic_server_failure(&failure, state.router.stopping()),
+        };
         if let Err(failure) = result {
             return run_failure_response(&failure, state.router.stopping());
         }

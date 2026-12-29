@@ -337,8 +337,10 @@ pub async fn load(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     };
     let turn = state.router.join(&shown, &JoinOpts::default());
     // Python's `_take_turn` ends with `self.svc = self.turn.replica`, and the load runs on it.
-    let outcome = handler_raw::wait_for_turn(&state.router, &turn)
-        .and_then(|()| state.router.load(&turn.replica()));
+    let outcome = handler_raw::blocking(|| {
+        handler_raw::wait_for_turn(&state.router, &turn)
+            .and_then(|()| state.router.load(&turn.replica()))
+    });
     state.router.leave(&turn);
     match outcome {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "loaded" }))).into_response(),
@@ -362,7 +364,7 @@ pub async fn unload(State(state): State<Arc<AppState>>, headers: HeaderMap, body
         // Python reads `.unload` off `None` here; the starting refusal stands in for it.
         return crate::starting_refusal(&state);
     };
-    match state.router.unload(&shown, None) {
+    match handler_raw::blocking(|| state.router.unload(&shown, None)) {
         Ok(outcome) => {
             let code = if outcome == "busy" {
                 StatusCode::CONFLICT
@@ -407,7 +409,7 @@ async fn sleep_wake(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8], wak
             // registry wait stands for the non-string name, which Python's `await_model` cannot
             // match either.
             if let Some(name) = value.as_str() {
-                if let Err(failure) = state.router.await_model(name) {
+                if let Err(failure) = handler_raw::blocking(|| state.router.await_model(name)) {
                     return handler_raw::server_failure_response(&failure, state.router.stopping());
                 }
             }
@@ -426,9 +428,9 @@ async fn sleep_wake(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8], wak
             let Some(target) = target else {
                 return not_found("model not found");
             };
-            state.router.sleep_model(&target, wake)
+            handler_raw::blocking(|| state.router.sleep_model(&target, wake))
         }
-        None => state.router.sleep_control(wake),
+        None => handler_raw::blocking(|| state.router.sleep_control(wake)),
     };
     match outcome {
         Ok(outcome) => outcome_response(&outcome),
@@ -475,7 +477,7 @@ pub async fn pause(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
         // handler.py:665-666: `req.get("unload", False)` reads a present `null` as not a bool.
         Some(_) => return invalid_request("unload: true or false"),
     };
-    match state.router.pause(unload) {
+    match handler_raw::blocking(|| state.router.pause(unload)) {
         Ok(outcome) => {
             let body = if outcome == "paused" {
                 json!({ "status": "paused" })
@@ -515,7 +517,7 @@ async fn model_control(
     let requested = request.get("model").filter(|value| !value.is_null());
     if let Some(value) = requested {
         if let Some(name) = value.as_str() {
-            if let Err(failure) = state.router.await_model(name) {
+            if let Err(failure) = handler_raw::blocking(|| state.router.await_model(name)) {
                 return handler_raw::server_failure_response(&failure, state.router.stopping());
             }
         }
@@ -537,7 +539,7 @@ async fn model_control(
     };
     let status = if unload {
         // handler.py:683-686: a busy model refuses the unload with 409 model_busy.
-        match state.router.unload(&target, None) {
+        match handler_raw::blocking(|| state.router.unload(&target, None)) {
             Ok(outcome) if outcome == "busy" => return model_busy_response(),
             Ok(outcome) => outcome.status,
             Err(failure) => return control_failure_response(&failure, state.router.stopping()),
@@ -545,8 +547,9 @@ async fn model_control(
     } else if state.router.is_pooled(&target) || target.loading() {
         // handler.py:687-690: a load in progress: wait for it like any request.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome =
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| state.router.load(&target));
+        let outcome = handler_raw::blocking(|| {
+            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| state.router.load(&target))
+        });
         state.router.leave(&turn);
         match outcome {
             Ok(()) => "loaded".to_string(),
@@ -556,8 +559,9 @@ async fn model_control(
         // handler.py:691-703: another model's turn: this load waits for it, then takes the
         // service's FIFO without waiting — held or busy reads as 409 model_busy.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome =
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| target.control_load());
+        let outcome = handler_raw::blocking(|| {
+            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| target.control_load())
+        });
         state.router.leave(&turn);
         match outcome {
             Ok(()) => "loaded".to_string(),
