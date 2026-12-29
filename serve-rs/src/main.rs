@@ -374,6 +374,20 @@ async fn main() {
             }
             Err(e) => {
                 eprintln!("[server] error: {}: {e}", model.model_name);
+                // The engine's stderr fed the log ring as `eng` lines. On a start that never
+                // reached READY that ring is the only record of why the engine died, and it dies
+                // with this process — so print the recent lines before exiting. Yielding to the
+                // runtime for a moment lets the stderr pump flush the dying engine's last lines
+                // into the ring first.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let (recent, _) = logs.since(0, 80);
+                eprintln!(
+                    "[server] --- engine/server output before exit (last {} lines) ---",
+                    recent.len()
+                );
+                for line in &recent {
+                    eprintln!("[server] {}| {}", line.src, line.msg);
+                }
                 std::process::exit(2);
             }
         }
