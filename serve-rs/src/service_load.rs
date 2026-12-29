@@ -1652,6 +1652,12 @@ mod tests {
     #[test]
     fn an_unsatisfied_vram_floor_is_refused() {
         let (mut core, _) = lifecycle_core(ScriptedEngine { alive: false, ..ScriptedEngine::new() });
+        // A readable GPU is the premise: with none, free_vram_mib is None, the floor check is
+        // skipped and the load succeeds, so there is nothing to refuse. Skip the same way vram.rs
+        // skips its live NVML tests on a machine without a card.
+        if core.free_vram_mib().is_none() {
+            return;
+        }
         core.min_free_vram_mib = 1_000_000; // above any card
         let err = core.ensure_loaded().unwrap_err();
         assert!(matches!(err, ServerFailure::GpuBusy(ref m) if m.contains("the GPU is in use")), "{err}");
@@ -1704,12 +1710,16 @@ mod tests {
         let mut parked = HashMap::new();
         parked.insert(0u32, 1u64);
         assert_eq!(core.wake_vram_check(Some(&parked)), None);
-        // a need above any card is short: after the window the card names itself
-        let mut big = HashMap::new();
-        big.insert(0u32, 1_000_000_000u64);
-        let who = core.wake_vram_check(Some(&big)).expect("a card below its need is reported");
-        assert!(who.contains("GPU 0 needs"), "{who}");
-        assert!(who.contains("the model stays asleep until that is free"), "{who}");
+        // a need above any card is short: after the window the card names itself. Only a readable
+        // card can be short — with no GPU every reading is None and the check finds nothing, so
+        // this is skipped the same way vram.rs skips its live NVML tests without a card.
+        if crate::vram::free_mib(0).is_some() {
+            let mut big = HashMap::new();
+            big.insert(0u32, 1_000_000_000u64);
+            let who = core.wake_vram_check(Some(&big)).expect("a card below its need is reported");
+            assert!(who.contains("GPU 0 needs"), "{who}");
+            assert!(who.contains("the model stays asleep until that is free"), "{who}");
+        }
     }
 
     // ─── the control commands: the ported service operations over a scripted engine ───
