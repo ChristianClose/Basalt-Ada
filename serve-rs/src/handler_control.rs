@@ -364,7 +364,7 @@ pub async fn unload(State(state): State<Arc<AppState>>, headers: HeaderMap, body
         // Python reads `.unload` off `None` here; the starting refusal stands in for it.
         return crate::starting_refusal(&state);
     };
-    match state.router.unload(&shown, None) {
+    match handler_raw::blocking(|| state.router.unload(&shown, None)) {
         Ok(outcome) => {
             let code = if outcome == "busy" {
                 StatusCode::CONFLICT
@@ -409,7 +409,7 @@ async fn sleep_wake(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8], wak
             // registry wait stands for the non-string name, which Python's `await_model` cannot
             // match either.
             if let Some(name) = value.as_str() {
-                if let Err(failure) = state.router.await_model(name) {
+                if let Err(failure) = handler_raw::blocking(|| state.router.await_model(name)) {
                     return handler_raw::server_failure_response(&failure, state.router.stopping());
                 }
             }
@@ -428,9 +428,9 @@ async fn sleep_wake(state: &Arc<AppState>, headers: &HeaderMap, body: &[u8], wak
             let Some(target) = target else {
                 return not_found("model not found");
             };
-            state.router.sleep_model(&target, wake)
+            handler_raw::blocking(|| state.router.sleep_model(&target, wake))
         }
-        None => state.router.sleep_control(wake),
+        None => handler_raw::blocking(|| state.router.sleep_control(wake)),
     };
     match outcome {
         Ok(outcome) => outcome_response(&outcome),
@@ -477,7 +477,7 @@ pub async fn pause(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
         // handler.py:665-666: `req.get("unload", False)` reads a present `null` as not a bool.
         Some(_) => return invalid_request("unload: true or false"),
     };
-    match state.router.pause(unload) {
+    match handler_raw::blocking(|| state.router.pause(unload)) {
         Ok(outcome) => {
             let body = if outcome == "paused" {
                 json!({ "status": "paused" })
@@ -517,7 +517,7 @@ async fn model_control(
     let requested = request.get("model").filter(|value| !value.is_null());
     if let Some(value) = requested {
         if let Some(name) = value.as_str() {
-            if let Err(failure) = state.router.await_model(name) {
+            if let Err(failure) = handler_raw::blocking(|| state.router.await_model(name)) {
                 return handler_raw::server_failure_response(&failure, state.router.stopping());
             }
         }
@@ -539,7 +539,7 @@ async fn model_control(
     };
     let status = if unload {
         // handler.py:683-686: a busy model refuses the unload with 409 model_busy.
-        match state.router.unload(&target, None) {
+        match handler_raw::blocking(|| state.router.unload(&target, None)) {
             Ok(outcome) if outcome == "busy" => return model_busy_response(),
             Ok(outcome) => outcome.status,
             Err(failure) => return control_failure_response(&failure, state.router.stopping()),
