@@ -5085,4 +5085,124 @@ for raw in sys.stdin:
 
         engine.shutdown().await;
     }
+
+    /// Item 1 — the CONSEQUENCE of suspect 3, as the static review asked for it: request B must never
+    /// receive request A's tokens. The test above checks the mechanism (a STOP reaches the engine's
+    /// stdin when the client leaves); this checks the outcome the review named. A solo double answers
+    /// each request with a reply keyed on the request's ordinal — the first answers `101..`, the second
+    /// `201..` — and streams it slowly enough that the first is still mid-generation when the test
+    /// drops its receiver. With the STOP-and-drain fix, the abandoned generation is drained to its DONE
+    /// before `request_lock` is released, so the second request reads only its own reply; without the
+    /// fix the second request would read the first's leftover tokens off stdout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_later_request_never_receives_an_abandoned_earlier_requests_tokens() {
+        let stem = format!("basalt_disconnect_leak_{}", std::process::id());
+        let script_path = std::env::temp_dir().join(format!("{stem}.py"));
+        // A solo engine double: each request is answered with `[ordinal*100 + 1, ...]` tokens, streamed
+        // one every STEP seconds, and a STOP on stdin cuts the reply short (the fix sends it when the
+        // client leaves). The first request is long, so it is still generating when the test drops its
+        // receiver; later requests are short.
+        let script = r#"#!/usr/bin/env python3
+import queue
+import sys
+import threading
+import time
+
+STEP = 0.02
+lines = queue.Queue()
+stop = threading.Event()
+
+
+def reader():
+    for raw in sys.stdin:
+        line = raw.strip()
+        if line == "QUIT":
+            lines.put(None)
+            break
+        if line == "STOP":
+            stop.set()
+        elif line:
+            lines.put(line)
+    lines.put(None)
+
+
+threading.Thread(target=reader, daemon=True).start()
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+
+ordinal = 0
+while True:
+    line = lines.get()
+    if line is None:
+        break
+    ordinal += 1
+    stop.clear()
+    base = ordinal * 100
+    count = 8 if ordinal == 1 else 3
+    for i in range(1, count + 1):
+        if stop.is_set():
+            break
+        print("T " + str(base + i), flush=True)
+        time.sleep(STEP)
+    print("DONE " + str(count) + " 140 1.0 1.0 stop 0 0 0", flush=True)
+"#;
+        std::fs::write(&script_path, script).expect("writes the disconnect double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the disconnect double executable");
+        }
+
+        let engine = start(
+            &script_path,
+            &[],
+            None,
+            None,
+            Arc::new(crate::logbuf::LogBuffer::new()),
+        )
+        .await
+        .expect("the disconnect double starts and reports READY");
+
+        // Request A: read its first token, then leave (drop the receiver) mid-generation.
+        let mut receiver_a = engine.generate("GENT 1 8\n");
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver_a.recv())
+            .await
+            .expect("A's first token arrives within the timeout")
+            .expect("A yields an event");
+        assert!(
+            matches!(first, GenEvent::Token(101)),
+            "A's first token is A's own (101), got {first:?}"
+        );
+        drop(receiver_a);
+
+        // Request B: started while A's abandoned generation is still being drained. B's run blocks on
+        // `request_lock`, which A holds until its drain finishes, so no explicit wait is needed — B can
+        // only begin reading stdout once A has consumed everything A left behind.
+        let mut receiver_b = engine.generate("GENT 2 8\n");
+        let mut b_tokens: Vec<u32> = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), receiver_b.recv())
+                .await
+                .expect("B completes within the timeout")
+                .expect("B yields an event");
+            match event {
+                GenEvent::Token(id) => b_tokens.push(id),
+                GenEvent::Done(_) => break,
+                GenEvent::Err(message) => panic!("B failed: {message}"),
+            }
+        }
+
+        assert!(
+            b_tokens.iter().all(|&id| (201..=203).contains(&id)),
+            "B never receives A's tokens: B got {b_tokens:?}, expected only 201..=203"
+        );
+        assert_eq!(
+            b_tokens,
+            vec![201u32, 202, 203],
+            "B receives its own complete reply"
+        );
+
+        engine.shutdown().await;
+    }
 }
