@@ -19,36 +19,39 @@ use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event as SseEvent, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
-use crate::config::checked_sampling;
-use crate::engine::{build_gent_payload, DoneInfo, GenEvent, Sampling};
-use crate::engine_lines::request_err;
-use crate::errors::RequestError;
+use crate::engine_control::WakeEvent;
+use crate::engine_solo::SoloFailure;
+use crate::errors::{RequestError, ServerFailure};
 use crate::frontend::anthropic_to_messages;
 use crate::grammar;
 use crate::handler_body::{checked_max_tokens, BadBody};
-use crate::handler_raw::resolve_model;
+use crate::handler_raw::{
+    client_request_id_from, pin_session_from, resolve_model, session_id_from,
+    unknown_model_response, TurnGuard, wait_for_turn,
+};
+use crate::live::LiveRequest;
 use crate::logprobs::{self, Channel, LpEntry};
-use crate::openai::CTX_SLACK;
-use crate::output_parser::OutputParser;
-use crate::qwen4::{self, is_truthy, LATE_SYSTEM, Message, ReasoningEffort};
+use crate::qwen4::{is_truthy, LATE_SYSTEM};
+use crate::router::{JoinOpts, Router, RouterUnit};
 use crate::service_core;
-use crate::service_run::debug_req;
+use crate::service_run::{
+    debug_req, ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ServiceFlow,
+};
 use crate::structured;
 use crate::text::stop_strings;
-use crate::tokenizer::{Tokenizer, Utf8Tail};
 use crate::tool_calls::{forced_call, Event, EventKind};
-use crate::{AppState, ModelInfo};
+use crate::AppState;
 
 /// One SSE event of the Messages API: its name (the SSE `event:` field) and its JSON object.
 #[derive(Debug, Clone, PartialEq)]
@@ -1099,28 +1102,93 @@ fn bad_body_error(error: &BadBody) -> Response {
     anthropic_error(error.status, "invalid_request_error", &error.message)
 }
 
-/// The engine's ERR text as the failure it classifies into (handler.py:857-875): a coded context
+/// A request error as the failure it classifies into (handler.py:857-875): a coded context
 /// refusal becomes a 400 worded the way the Messages API words one (`ContextOverflow`'s
 /// `anthropic_text`), the KV-pool refusal and a plain refusal 400s with the server's wording,
 /// and the engine's own failure a 500.
-fn engine_error(message: &str) -> (u16, &'static str, String) {
-    match request_err(message, None) {
+fn request_error_failure(error: &RequestError) -> (u16, &'static str, String) {
+    match error {
         RequestError::Overflow(overflow) => (400, "invalid_request_error", overflow.anthropic_text()),
-        RequestError::KvRoom(text) | RequestError::Client(text) => (400, "invalid_request_error", text),
-        RequestError::Engine(text) => (500, "server_error", text),
+        RequestError::KvRoom(text) | RequestError::Client(text) => {
+            (400, "invalid_request_error", text.clone())
+        }
+        RequestError::Engine(text) => (500, "server_error", text.clone()),
     }
 }
 
-/// The engine's DONE as the emitter's done facts. `reused`, `reasoning_tokens`, `stop_sequence`
-/// and the retry reports ride the service pipeline's extended DONE parse, which the async
-/// engine's DONE does not keep yet; they read as none today.
-fn done_facts(info: &DoneInfo) -> DoneFacts {
-    DoneFacts {
-        finish: info.finish.clone(),
-        completion_tokens: info.generated as u64,
-        prompt_tokens: info.prompt_tokens as u64,
-        ..Default::default()
+/// The engine's death text with the restart hint, unless the server is stopping (Python's
+/// `_died`, handler.py:270-271): a death while stopping carries no hint.
+fn died_text(message: &str, stopping: bool) -> String {
+    if stopping {
+        message.to_string()
+    } else {
+        format!("{message}; the next request restarts it")
     }
+}
+
+/// A run's failure as the Messages API's answer (handler.py:846-875): the request's own fault a
+/// 400 — a context refusal in the Messages API's wording — the engine's own failure a 500, and an
+/// engine that died or went silent a 503 the client can retry against.
+fn run_failure_response(failure: &SoloFailure, stopping: bool) -> Response {
+    match failure {
+        SoloFailure::Request(request) => {
+            let (status, kind, message) = request_error_failure(request);
+            anthropic_error(status, kind, &message)
+        }
+        SoloFailure::Died(message) | SoloFailure::Silent(message) => {
+            anthropic_error(503, "server_error", &died_text(message, stopping))
+        }
+    }
+}
+
+/// A run's failure as the mid-stream `error` event's message (handler_chat.py:308-314): the
+/// engine's death with the restart hint, or the request's refusal worded as the route words one.
+fn run_failure_message(failure: &SoloFailure, stopping: bool) -> String {
+    match failure {
+        SoloFailure::Died(message) | SoloFailure::Silent(message) => died_text(message, stopping),
+        SoloFailure::Request(request) => request_error_failure(request).2,
+    }
+}
+
+/// A router turn's or load's failure as the Messages API's answer (handler.py:846-875): the queue
+/// refusals in the Messages API's error-event shape with their Retry-After, a busy model a 409,
+/// and the rest a 503 — an engine death carrying the restart hint unless the server is stopping.
+fn anthropic_server_failure(failure: &ServerFailure, stopping: bool) -> Response {
+    let message = failure.message();
+    match failure {
+        ServerFailure::ModelBusy(_) => anthropic_error(409, "model_busy", message),
+        ServerFailure::QueueFull(_) => retry_after_response(
+            429,
+            json!({ "type": "error", "error": { "type": "rate_limit_error", "message": message } }),
+        ),
+        ServerFailure::QueueTimeout(_) => retry_after_response(
+            503,
+            json!({ "type": "error", "error": { "type": "overloaded_error", "message": message } }),
+        ),
+        ServerFailure::ServerStarting(_) | ServerFailure::ServerPaused(_) => retry_after_response(
+            503,
+            json!({ "error": { "type": "server_error", "message": message } }),
+        ),
+        other if other.is_engine_death() => {
+            anthropic_error(503, "server_error", &died_text(message, stopping))
+        }
+        // `GpuBusy`, `EngineStarting`, `ModelUnavailable`, `EngineStuck` and `WakeBlocked` read as
+        // a plain 503 server_error, as Python's matching except clauses do.
+        _ => anthropic_error(503, "server_error", message),
+    }
+}
+
+/// A 4xx/5xx with its JSON body and the Retry-After the starting and queue refusals carry
+/// (Python's `_starting` / `_queue_refused`).
+fn retry_after_response(status: u16, body: Value) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let mut response = (status, Json(body)).into_response();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from_str(&crate::startup::RETRY_AFTER_S.to_string())
+            .expect("a Retry-After number"),
+    );
+    response
 }
 
 /// One SSE event of the Messages API: `event: <name>` plus the JSON object — Python's `send` in
@@ -1138,200 +1206,258 @@ fn error_event(message: &str) -> AnthropicEvent {
     )
 }
 
-/// Everything the generation driver needs, resolved and validated by the prepare phase.
-struct PreparedAnthropic {
-    /// The engine's GENT request line, payload included.
-    payload: String,
-    thinking_enabled: bool,
-    /// The forced call's tools, for the parser to read their markup as calls.
-    tools: Vec<Value>,
-    /// The forced call's opening, for the parser to read as if the model had written it.
-    parser_force: Option<String>,
+/// Everything the prepare phase validates and resolves, for the handler to take the model's turn,
+/// prepare and run. The rendering and the thinking settle ride the service's `prepare`.
+struct AnthropicPrep {
+    /// The converted template messages.
+    messages: Vec<Value>,
+    /// The forced call's tools, for the run's parser to read their markup as calls.
+    forced_tools: Option<Vec<Value>>,
+    /// The forced call's opening, for the run to read as if the model had written it.
+    force: Option<String>,
+    /// The template kwargs the converter resolved, with the model's dialect's format kwargs.
+    kw: Map<String, Value>,
+    /// The asked answer cap; `<= 0` is unset, the rest of the context.
+    requested: i64,
+    /// The grammar the request's tools and response format ask for, or the request's own.
+    grammar: Option<Value>,
+    /// The sampling map: the request's sampler keys, checked, with the logprobs and the stops.
+    sampling: Map<String, Value>,
+    /// Whether the request asked for logprobs.
     want_logprobs: bool,
+    /// Whether the client streams.
     stream: bool,
 }
 
 /// `POST /v1/messages` — mirrors `ChatRoutes._anthropic` in `serve/handler_chat.py`.
-pub async fn messages(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
+pub async fn messages(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let req: Value = match serde_json::from_slice(&body) {
         Ok(request) => request,
         Err(error) => return client_error(&format!("invalid request body: {error}")),
     };
 
-    // The model resolves through the router exactly as handler.py:793-807's shared dispatch does: an
-    // unknown name is a 404 in the Anthropic shape, and with one model loaded an unknown non-blank name
-    // is still served by the only one (#456).
+    // The model resolves through the router exactly as the OpenAI route does: the index for the
+    // state's facts, then the unit the router serves it under. An unknown name is a 404 in the
+    // Anthropic shape, and with one model loaded an unknown non-blank name is still served by the
+    // only one (#456) — `resolve_model` carries that.
     let index = match resolve_model(&state, "/v1/messages", req.get("model")) {
         Ok(index) => index,
         Err(response) => return response,
     };
-    let model = state.models[index].clone();
-    let engine = state.engines[index].clone();
-    let tokenizer = Arc::clone(&state.tokenizers[index]);
+    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+        Ok(Some(unit)) => unit,
+        Ok(None) | Err(_) => return unknown_model_response("/v1/messages", req.get("model")),
+    };
 
-    let prepared = match prepare_anthropic(&state, &model, engine.max_context(), &req) {
-        Ok(prepared) => prepared,
+    // The prepare phase — the port of `_anthropic`'s validation half, resolved on the model's unit.
+    let prep = match prepare_anthropic(&state, &unit, &req) {
+        Ok(prep) => prep,
         Err(response) => return response,
     };
-    let PreparedAnthropic {
-        payload,
-        thinking_enabled,
-        tools,
-        parser_force,
+    let AnthropicPrep {
+        messages,
+        forced_tools,
+        force,
+        kw,
+        requested,
+        grammar,
+        mut sampling,
         want_logprobs,
         stream,
-    } = prepared;
+    } = prep;
 
-    let mut events = engine.generate(&payload);
+    // Register the request under its response id (Python's `_open_live`), take the model's turn —
+    // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
+    // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
+    let id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
+    let session = session_id_from(&headers, &req);
+    let live = state.router.live_open(
+        &id,
+        session.as_deref(),
+        client_request_id_from(&headers).as_deref(),
+    );
+    let mut guard = TurnGuard {
+        router: Arc::clone(&state.router),
+        turn: None,
+        live: Arc::clone(&live),
+    };
+    let turn = state.router.join(
+        &unit,
+        &JoinOpts {
+            // Python's `generation=live is not None`; the live entry is always open here.
+            generation: true,
+            session: live.session(),
+            prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
+            forced: force.is_some(),
+            request_id: Some(live.id()),
+        },
+    );
+    guard.turn = Some(Arc::clone(&turn));
+    if let Err(failure) = wait_for_turn(&state.router, &turn) {
+        return anthropic_server_failure(&failure, state.router.stopping());
+    }
+    // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
+    // the service the model resolved to.
+    let unit = turn.replica();
+    if let Err(failure) = unit.load() {
+        return anthropic_server_failure(&failure, state.router.stopping());
+    }
+    // The grammar rides the sampling map, where the run reads it (Python's `req[GRAMMAR_KEY]`).
+    if let Some(spec) = grammar {
+        sampling.insert(grammar::REQUEST_KEY.to_string(), spec);
+    }
 
-    if !stream {
-        // The blocking path (handler_chat.py lines 292-293): the whole generation through the
-        // parser into the emitter, collected into the single message a non-streaming client gets.
-        let mut tail = Utf8Tail::new();
-        let mut parser = OutputParser::new(thinking_enabled, &tools, true);
-        let mut em = Emitter::new(&model.name, 0, false, want_logprobs, false, None);
-        let mut collected: Vec<AnthropicEvent> = Vec::new();
-        // The forced opening feeds the parser as if the model had written it, as the service's
-        // run does with `force`.
-        if let Some(opening) = parser_force.as_deref() {
-            for event in parser.feed(opening, false) {
-                collected.extend(em.feed(&ServiceItem::Event(event)));
-            }
+    // `ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force, ...)`:
+    // render and settle the prompt on the granted replica — the service renders the model's own
+    // chat template (the old handler's hardcoded `qwen4::render_spans` is gone). Python's
+    // `EngineStarting` is a 503 the client can retry; the request's own refusals are the 400s, and
+    // the engine's own failure the 500, as [`RequestError`] classifies them. Python's
+    // ContextOverflow (serve/prompt.py:17) is a ValueError — a client error, a 400.
+    let prepare_tools = forced_tools
+        .as_ref()
+        .map(|tools| Value::Array(tools.clone()));
+    let prepared = match unit.prepare(&ChatPrepareArgs {
+        messages: &messages,
+        tools: prepare_tools.as_ref(),
+        kwargs: &kw,
+        max_new: requested,
+        force: force.as_deref(),
+    }) {
+        Ok(prepared) => prepared,
+        Err(PrepareFailure::Starting(message)) => {
+            return anthropic_error(503, "server_error", &message)
         }
-        let mut done: Option<DoneInfo> = None;
-        let mut error: Option<String> = None;
-        while let Some(event) = events.recv().await {
-            match event {
-                GenEvent::Token(id) => {
-                    let text = tail.push(tokenizer.token_bytes(id));
-                    if text.is_empty() {
-                        continue;
-                    }
-                    for event in parser.feed(&text, false) {
-                        collected.extend(em.feed(&ServiceItem::Event(event)));
-                    }
-                }
-                GenEvent::Done(info) => {
-                    done = Some(info);
-                    break;
-                }
-                GenEvent::Err(message) => {
-                    error = Some(message);
-                    break;
-                }
-            }
-        }
-        let trailing = tail.flush();
-        if !trailing.is_empty() {
-            for event in parser.feed(&trailing, false) {
-                collected.extend(em.feed(&ServiceItem::Event(event)));
-            }
-        }
-        if let Some(message) = error {
-            let (status, kind, message) = engine_error(&message);
+        Err(PrepareFailure::Request(request_error)) => {
+            let (status, kind, message) = request_error_failure(&request_error);
             return anthropic_error(status, kind, &message);
         }
-        if done.is_none() {
-            // The engine ended the stream without a DONE: it died mid-request. Python's
-            // `EngineDied` maps to a 503 with the death text (`self._died(e)`); the async
-            // engine's channel close carries none yet, so the text is the server's own.
-            return anthropic_error(503, "server_error", "the engine closed the stream");
-        }
-        let capped = done.as_ref().map(|info| info.finish == "length").unwrap_or(false);
-        for event in parser.finish(capped) {
-            collected.extend(em.feed(&ServiceItem::Event(event)));
-        }
-        if let Some(info) = done {
-            collected.extend(em.feed(&ServiceItem::Done(done_facts(&info))));
+    };
+
+    // Python's `_debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))`
+    // (handler_chat.py:286). The text prompt's count is the engine's to report — it reads as the
+    // display estimate Python's uncounted `PromptText` gives until the engine counts it.
+    let prompt_tokens = match &prepared.prompt {
+        ChatPrompt::Ids(ids) => ids.len() as i64,
+        ChatPrompt::Text { text, .. } => (text.chars().count() / 4).max(1) as i64,
+    };
+    debug_req(
+        "anthropic",
+        &req,
+        &messages,
+        forced_tools.as_deref(),
+        prepared.max_new,
+        prepared.thinking,
+        prompt_tokens,
+    );
+
+    // The prompt's token count for the emitter: the ids path knows it; the text path defers the
+    // `message_start` to the engine's count, which the run reports with its DONE facts.
+    let (input_tokens, tokens_known) = match &prepared.prompt {
+        ChatPrompt::Ids(ids) => (ids.len(), true),
+        ChatPrompt::Text { .. } => (0, false),
+    };
+
+    // `cancel = self._client_cancel()`: the run's wake event. The client-disconnect wiring is
+    // deferred with the raw path's.
+    let cancel = Arc::new(WakeEvent::new());
+    let args = ChatRunArgs {
+        prompt: prepared.prompt,
+        thinking: prepared.thinking,
+        // Python passes the forced tools to the run; the parser reads them off it.
+        tools: forced_tools,
+        max_new: prepared.max_new,
+        sampling: Some(sampling),
+        cancel,
+        force,
+        session,
+        live: Some(Arc::clone(&live)),
+        // Python's `stream_tools=bool(req.get("stream"))`.
+        stream_tools: stream,
+        pin_session: pin_session_from(&headers),
+    };
+
+    if stream {
+        messages_stream(
+            unit,
+            guard,
+            args,
+            id,
+            state.models[index].name.clone(),
+            input_tokens,
+            tokens_known,
+            want_logprobs,
+            state.router.stopping(),
+        )
+    } else {
+        // The blocking path (handler_chat.py lines 292-293): the whole generation through the
+        // emitter, collected into the single message a non-streaming client gets.
+        let mut emitter = Emitter::new(
+            &state.models[index].name,
+            input_tokens,
+            tokens_known,
+            want_logprobs,
+            false,
+            Some(&id),
+        );
+        let mut collected: Vec<AnthropicEvent> = Vec::new();
+        let result = unit.run(args, &mut |item| {
+            collected.extend(emitter.feed(&item));
+            ServiceFlow::Continue
+        });
+        if let Err(failure) = result {
+            return run_failure_response(&failure, state.router.stopping());
         }
         (StatusCode::OK, Json(collect(&collected))).into_response()
-    } else {
-        messages_stream(
-            events,
-            tokenizer,
-            thinking_enabled,
-            tools,
-            parser_force,
-            want_logprobs,
-            model.name.clone(),
-        )
     }
 }
 
-/// The streaming path (handler_chat.py lines 294-315): the emitter's events go out as SSE
-/// `event:` frames as the engine produces them, and a mid-stream failure becomes an `error`
-/// event. The SSE keep-alive comment and the engine's death text ride the service wiring.
+/// The streaming path (handler_chat.py lines 294-315): the run goes to a worker thread — the unit
+/// is `Send + Sync` — forwarding the emitter's events as SSE `event:` frames as they are made,
+/// Python's `anthropic_events` generator feeding the SSE loop. A ping that opens no event is the
+/// keep-alive comment (Python's `yield None`, which the handler writes as `b": keep-alive\n\n"`);
+/// a mid-stream failure becomes an `error` event. The turn guard rides the thread: the turn is left
+/// and the live entry closed when the run ends, as Python's `_end_request` runs when the SSE loop
+/// completes. A client that leaves winds the run down (`ServiceFlow::Stop`, Python's
+/// `GeneratorExit`).
 fn messages_stream(
-    mut events: mpsc::UnboundedReceiver<GenEvent>,
-    tokenizer: Arc<Tokenizer>,
-    thinking_enabled: bool,
-    tools: Vec<Value>,
-    parser_force: Option<String>,
-    want_logprobs: bool,
+    unit: Arc<dyn RouterUnit>,
+    guard: TurnGuard,
+    args: ChatRunArgs,
+    id: String,
     model: String,
+    input_tokens: usize,
+    tokens_known: bool,
+    want_logprobs: bool,
+    stopping: bool,
 ) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
-    tokio::spawn(async move {
-        let mut tail = Utf8Tail::new();
-        let mut parser = OutputParser::new(thinking_enabled, &tools, true);
-        let mut em = Emitter::new(&model, 0, false, want_logprobs, true, None);
-        if let Some(opening) = parser_force.as_ref() {
-            for event in parser.feed(opening, false) {
-                for event in em.feed(&ServiceItem::Event(event)) {
-                    let _ = sender.send(Ok(sse_event(&event)));
+    let tx = sender.clone();
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let mut emitter =
+            Emitter::new(&model, input_tokens, tokens_known, want_logprobs, true, Some(&id));
+        let result = unit.run(args, &mut |item| {
+            let events = emitter.feed(&item);
+            if events.is_empty() && matches!(item, ServiceItem::Ping) {
+                // A heartbeat that opens no event is the keep-alive (Python's `yield None`).
+                let _ = tx.send(Ok(SseEvent::default().comment("keep-alive")));
+            }
+            for event in events {
+                if tx.send(Ok(sse_event(&event))).is_err() {
+                    return ServiceFlow::Stop;
                 }
             }
-        }
-        let mut done: Option<DoneInfo> = None;
-        let mut error: Option<String> = None;
-        while let Some(event) = events.recv().await {
-            match event {
-                GenEvent::Token(id) => {
-                    let text = tail.push(tokenizer.token_bytes(id));
-                    if text.is_empty() {
-                        continue;
-                    }
-                    for event in parser.feed(&text, false) {
-                        for event in em.feed(&ServiceItem::Event(event)) {
-                            let _ = sender.send(Ok(sse_event(&event)));
-                        }
-                    }
-                }
-                GenEvent::Done(info) => {
-                    done = Some(info);
-                    break;
-                }
-                GenEvent::Err(message) => {
-                    error = Some(message);
-                    break;
-                }
-            }
-        }
-        let trailing = tail.flush();
-        if !trailing.is_empty() {
-            for event in parser.feed(&trailing, false) {
-                for event in em.feed(&ServiceItem::Event(event)) {
-                    let _ = sender.send(Ok(sse_event(&event)));
-                }
-            }
-        }
-        if let Some(message) = error {
+            ServiceFlow::Continue
+        });
+        if let Err(failure) = result {
             // A mid-stream failure: an `error` event, worded as the route words one
-            // (handler_chat.py:311-315 — a context refusal carries `anthropic_text`).
-            let message = engine_error(&message).2;
-            let _ = sender.send(Ok(sse_event(&error_event(&message))));
-            return;
-        }
-        let capped = done.as_ref().map(|info| info.finish == "length").unwrap_or(false);
-        for event in parser.finish(capped) {
-            for event in em.feed(&ServiceItem::Event(event)) {
-                let _ = sender.send(Ok(sse_event(&event)));
-            }
-        }
-        if let Some(info) = done {
-            for event in em.feed(&ServiceItem::Done(done_facts(&info))) {
-                let _ = sender.send(Ok(sse_event(&event)));
-            }
+            // (handler_chat.py:308-314 — a context refusal carries `anthropic_text`).
+            let message = run_failure_message(&failure, stopping);
+            let _ = tx.send(Ok(sse_event(&error_event(&message))));
         }
     });
 
@@ -1339,30 +1465,31 @@ fn messages_stream(
 }
 
 /// The prepare phase — the port of `_anthropic`'s validation half (handler_chat.py lines
-/// 265-286) with the service's `prepare` resolved inline, as the other chat routes do.
+/// 265-286). The rendering and the thinking settle ride the service's `prepare`, which the handler
+/// calls on the granted replica; this resolves the request's messages, tools, kwargs, cap, grammar,
+/// sampling, logprobs and stops on the model's unit.
 fn prepare_anthropic(
     state: &AppState,
-    _model: &ModelInfo,
-    max_context: u64,
+    unit: &Arc<dyn RouterUnit>,
     req: &Value,
-) -> Result<PreparedAnthropic, Response> {
+) -> Result<AnthropicPrep, Response> {
     // The request's messages, tools and template kwargs (line 265). The service's
     // `anthropic_think_unasked` setting (service_core.py:396, default True: a request that asks
     // nothing about thinking gets the template default) has no AppState counterpart yet, so it
     // reads as its default, true. The Qwen4 dialect's `late_system` is false, as
     // `qwen4::LATE_SYSTEM` reads.
-    let (raw_messages, tools, kw) = match anthropic_to_messages(req, true, LATE_SYSTEM) {
+    let (messages, tools, kw) = match anthropic_to_messages(req, true, LATE_SYSTEM) {
         Ok(result) => result,
         Err(message) => return Err(client_error(&message)),
     };
     let tool_list: Option<Vec<Value>> = tools.list.as_ref().and_then(|list| list.as_array().cloned());
 
-    // The forced call (line 266): a bad choice is a 400 with the plain message. The Qwen4
-    // dialect's `forced_opening` is `forced_call`'s default opening.
+    // The forced call (line 266): a bad choice is a 400 with the plain message, resolved through
+    // the model's own forced opening.
     let (forced_tools, force) = match forced_call(
         req.get("tool_choice").unwrap_or(&Value::Null),
         tool_list.as_ref(),
-        None,
+        Some(&|name: &str| unit.forced_opening(if name.is_empty() { None } else { Some(name) })),
     ) {
         Ok(result) => result,
         Err(message) => return Err(client_error(&message)),
@@ -1370,17 +1497,21 @@ fn prepare_anthropic(
 
     // The token cap (line 267): 0 or -1 leaves it to the server, which answers with the rest of
     // the context.
-    let asked = match checked_max_tokens(req, &["max_tokens"]) {
+    let requested = match checked_max_tokens(req, &["max_tokens"]) {
         Ok(asked) => asked,
         Err(error) => return Err(bad_body_error(&error)),
     };
 
-    // The structured output (lines 268-269). The Qwen4 dialect's `format_kwargs` is empty, so
-    // the kwargs the render path resolves (below) are all there is.
+    // The structured output (lines 268-269).
     let response_format = match structured::anthropic_format(req) {
         Ok(format) => format,
         Err(message) => return Err(client_error(&message)),
     };
+
+    // `kw.update(self.svc.dialect.format_kwargs(response_format))` (line 269): the format kwargs
+    // the model's dialect adds to the request's template kwargs.
+    let mut kw: Map<String, Value> = kw.as_object().cloned().unwrap_or_default();
+    kw.extend(unit.format_kwargs(response_format.as_ref()));
 
     // `require_grammar` (lines 270-273): the refusal worded for the Messages API.
     if grammar::unenforced(state.grammar.enabled, response_format.as_ref()) {
@@ -1423,146 +1554,92 @@ fn prepare_anthropic(
     };
 
     // The budget and the sampling checks (lines 276-278). The server's own `--reasoning-budget`
-    // default and `--more-samplers` flag have no AppState counterpart yet, so the budget
-    // defaults to none and the samplers check rides the service wiring.
+    // default and `--more-samplers` flag have no AppState counterpart yet, so the budget defaults
+    // to none and the samplers check reads as off, as the raw routes' `sampling_from_raw` does.
     if let Err(message) = service_core::reasoning_budget(req, 0, true) {
         return Err(client_error(&message));
     }
-    if let Some(map) = req.as_object() {
-        if let Err(message) = checked_sampling(map) {
-            return Err(client_error(&message));
-        }
-    }
+    let mut sampling = match crate::handler_raw::sampling_from_raw(req, false, false) {
+        Ok(sampling) => sampling,
+        Err(message) => return Err(client_error(&message)),
+    };
 
     // The logprobs ask (line 279) and the stop strings (line 280).
     let want_lp = match logprobs::checked(req.get("logprobs"), req.get("top_logprobs")) {
         Ok(value) => value,
         Err(message) => return Err(client_error(&message)),
     };
-    let mut req = req.clone();
-    req[logprobs::REQUEST_KEY] = want_lp.map_or(Value::Null, Value::from);
-    if let Err(message) = stop_strings(Some(&req)) {
+    if let Some(count) = want_lp {
+        sampling.insert(logprobs::REQUEST_KEY.to_string(), json!(count));
+    }
+    if let Err(message) = stop_strings(Some(req)) {
         return Err(client_error(&message));
     }
-
-    // The template kwargs the converter resolved, with the service's `minimal_off`
-    // (service_prompt.py:154-158 — Qwen4 has no `minimal` level, so minimal is thinking off),
-    // the first half of `Service.thinking_kwargs`. Its second half (the server's default effort
-    // when the request names neither an effort nor a thinking switch) has no AppState
-    // counterpart yet and reads as none.
-    let mut kwargs = qwen4::ThinkingKwargs {
-        enable_thinking: kw.get("enable_thinking").and_then(Value::as_bool),
-        reasoning_effort: kw.get("reasoning_effort").cloned(),
-        preserve_reasoning: kw.get("preserve_reasoning").and_then(Value::as_bool),
-    };
-    if matches!(&kwargs.reasoning_effort, Some(Value::String(tier)) if tier == "minimal") {
-        kwargs.reasoning_effort = None;
-        kwargs.enable_thinking = Some(false);
+    // The valid stops ride the sampling, where the run's StopMatcher cuts the answer at them
+    // (serve/service.py:98).
+    if let Some(stop) = req.get("stop").filter(|value| !value.is_null()) {
+        sampling.insert("stop".to_string(), stop.clone());
+    } else if let Some(seq) = req.get("stop_sequences").filter(|value| !value.is_null()) {
+        sampling.insert("stop_sequences".to_string(), seq.clone());
     }
-    let effort = match qwen4::thinking_effort(&kwargs) {
-        Ok(effort) => effort,
-        Err(message) => return Err(client_error(&message)),
-    };
-
-    // `thinking_on` (service_prompt.py:143-152): a request's thinking off bans the block,
-    // except on a template with its own `none` level; a forced call prefilled with thinking off
-    // starts the reply inside that call. The Qwen4 dialect's `none_effort` is false (the trait
-    // default), so a request's thinking off bans the block whether forced or not — the same
-    // `effort != Off` the sibling /v1/responses route resolves it to.
-    let thinking_enabled = effort != ReasoningEffort::Off;
-
-    let mut messages: Vec<Message> = Vec::with_capacity(raw_messages.len());
-    for value in &raw_messages {
-        match Message::from_value(value) {
-            Ok(message) => messages.push(message),
-            Err(message) => return Err(client_error(&message)),
-        }
-    }
-    // `preserve_reasoning: false` empties the thinking of the assistant turns before the last
-    // user turn, as the render path does.
-    if kwargs.preserve_reasoning == Some(false) {
-        qwen4::drop_history_reasoning(&mut messages);
-    }
-
-    let (mut prompt, plain, cuts) = match qwen4::render_spans(
-        &messages,
-        forced_tools.as_deref(),
-        true,
-        kwargs.enable_thinking,
-        Some(effort),
-    ) {
-        Ok(rendered) => rendered,
-        Err(message) => return Err(client_error(&message)),
-    };
-
-    // Without thinking the reply cannot open a thinking block, so the forced opening ends the
-    // prompt and the parser reads it as if the model had written it (service_prompt.py:264).
-    // The Qwen4 dialect's `nothink_lead` is empty.
-    let forced_now = force.is_some() && !thinking_enabled;
-    if forced_now {
-        if let Some(opening) = force.as_deref() {
-            prompt.push_str(opening);
-        }
-    }
-
-    // The cap settles against the context (service_prompt.py:272-275): an unset cap is the rest
-    // of the context, and `clip` cuts to the room it leaves. The server's `--fit-max-tokens`
-    // setting has no AppState counterpart yet, so an asked cap rides as asked.
-    let unset = asked <= 0;
-    let max_new = if unset {
-        max_context.saturating_sub(CTX_SLACK) as u32
-    } else {
-        asked as u32
-    };
-
-    // Python's `_debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))`
-    // (line 286). The prompt's token count is the engine's to report — the tokenizer's encode
-    // side is not ported yet (p3) — so it reads as none here.
-    debug_req(
-        "anthropic",
-        &req,
-        &raw_messages,
-        forced_tools.as_deref(),
-        max_new as i64,
-        thinking_enabled,
-        0,
-    );
-
-    // The sampling, as the other chat routes build it. The Messages path checks no logit bias,
-    // so none rides.
-    let sampling = Sampling {
-        temperature: req.get("temperature").and_then(Value::as_f64),
-        top_p: req.get("top_p").and_then(Value::as_f64),
-        top_k: req.get("top_k").and_then(Value::as_i64),
-        min_p: req.get("min_p").and_then(Value::as_f64),
-        repetition_penalty: req.get("repetition_penalty").and_then(Value::as_f64),
-        frequency_penalty: req.get("frequency_penalty").and_then(Value::as_f64),
-        presence_penalty: req.get("presence_penalty").and_then(Value::as_f64),
-        seed: req.get("seed").and_then(Value::as_i64),
-        grammar: grammar_spec,
-        // `gprompt` — the prompt's token count before a forced opening — needs the tokenizer's
-        // encode side, which is not ported yet (p3); the forced-opening + grammar case runs
-        // without it, as the other chat paths do.
-        gprompt: None,
-        logit_bias: None,
-        logprobs: want_lp,
-        ..Default::default()
-    };
-    let payload = match build_gent_payload(max_new, &sampling, &prompt, &plain, &cuts, unset) {
-        Ok(payload) => payload,
-        Err(message) => return Err(client_error(&message)),
-    };
 
     let stream = req.get("stream").map_or(false, |value| is_truthy(value));
 
-    Ok(PreparedAnthropic {
-        payload,
-        thinking_enabled,
-        tools: forced_tools.unwrap_or_default(),
-        parser_force: if forced_now { force } else { None },
+    Ok(AnthropicPrep {
+        messages,
+        forced_tools,
+        force,
+        kw,
+        requested,
+        grammar: grammar_spec,
+        sampling,
         want_logprobs: want_lp.is_some(),
         stream,
     })
+}
+
+/// The prompt head a pooled model's chat turn carries (Python's `_take_turn`'s messages branch,
+/// handler.py:258-267): `"chat\n"` then each message's JSON — sorted keys, as Python's
+/// `json.dumps(message, sort_keys=True)` — up to `POOL_PREFIX_CHARS`, each message on its own line
+/// so adding turns preserves the earlier prefix. Only for a pooled model whose request names no
+/// session.
+fn chat_pool_prefix(
+    router: &Router,
+    unit: &Arc<dyn RouterUnit>,
+    live: &LiveRequest,
+    messages: &[Value],
+) -> String {
+    if live.session().is_some() || !router.is_pooled(unit) {
+        return String::new();
+    }
+    let mut chunks: Vec<String> = vec!["chat\n".to_string()];
+    let mut remaining =
+        crate::router::POOL_PREFIX_CHARS as isize - chunks[0].chars().count() as isize;
+    for message in messages {
+        let text = serde_json::to_string(&sort_keys(message)).unwrap_or_default();
+        let head: String = text.chars().take(remaining.max(0) as usize).collect();
+        let chunk = format!("{head}\n");
+        remaining -= chunk.chars().count() as isize;
+        chunks.push(chunk);
+        if remaining <= 0 {
+            break;
+        }
+    }
+    chunks.concat()
+}
+
+/// A value with its object keys sorted, as Python's `json.dumps(..., sort_keys=True)` does (the
+/// crate's `Map` keeps insertion order).
+fn sort_keys(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), sort_keys(value)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(sort_keys).collect()),
+        other => other.clone(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,6 +1685,42 @@ mod route_tests {
         (status, serde_json::from_slice(&bytes).unwrap())
     }
 
+    /// A minimal unit for the prepare-phase tests: the validation half reads the model's forced
+    /// opening and format kwargs off it, both of which default to empty, so the defaults carry it.
+    struct TestUnit;
+
+    impl RouterUnit for TestUnit {
+        fn model(&self) -> String {
+            "m".to_string()
+        }
+        fn gpu_indices(&self) -> Option<Vec<i64>> {
+            None
+        }
+        fn gpu_index(&self) -> Option<i64> {
+            None
+        }
+        fn vision_card(&self) -> Option<i64> {
+            None
+        }
+        fn reading(&self) -> usize {
+            0
+        }
+        fn expected_slots(&self) -> Option<usize> {
+            None
+        }
+        fn batch(&self) -> usize {
+            0
+        }
+        fn load(&self) -> Result<(), ServerFailure> {
+            Ok(())
+        }
+        fn stop(&self) {}
+    }
+
+    fn test_unit() -> Arc<dyn RouterUnit> {
+        Arc::new(TestUnit)
+    }
+
     #[tokio::test]
     async fn the_anthropic_error_body_has_the_handler_shape() {
         // handler.py answers /v1/messages failures with {"error": {"type", "message"}}.
@@ -1618,36 +1731,32 @@ mod route_tests {
     }
 
     #[test]
-    fn the_prepare_phase_builds_a_payload() {
+    fn the_prepare_phase_validates_the_request() {
         let state = state();
-        let model = state.models[0].clone();
-        // An explicit cap rides the GENT line as the request's own.
+        let unit = test_unit();
+        // An explicit cap rides as the request's own.
         let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 7});
-        let prepared = prepare_anthropic(&state, &model, 4096, &req).expect("prepare");
-        assert!(
-            prepared.payload.starts_with("GENT 7 "),
-            "payload: {}",
-            prepared.payload
-        );
-        assert!(!prepared.stream);
-        // Without a cap the request leaves it to the server: the rest of the context, clipped.
+        let prep = prepare_anthropic(&state, &unit, &req).expect("prepare");
+        assert_eq!(prep.requested, 7);
+        assert!(!prep.stream);
+        // Without a cap the request leaves it to the server: the rest of the context.
         let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
-        let prepared = prepare_anthropic(&state, &model, 4096, &req).expect("prepare");
-        assert!(
-            prepared.payload.starts_with("GENT 4088 clip=1 "),
-            "payload: {}",
-            prepared.payload
-        );
+        let prep = prepare_anthropic(&state, &unit, &req).expect("prepare");
+        assert_eq!(prep.requested, 0);
+        // The valid stops ride the sampling, where the run's StopMatcher cuts the answer.
+        let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stop": ["END"]});
+        let prep = prepare_anthropic(&state, &unit, &req).expect("prepare");
+        assert_eq!(prep.sampling.get("stop"), Some(&json!(["END"])));
     }
 
     #[tokio::test]
     async fn a_bad_tool_choice_is_a_400() {
         let state = state();
-        let model = state.models[0].clone();
+        let unit = test_unit();
         let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
                          "tools": [{"type": "function", "name": "lookup", "parameters": {}}],
                          "tool_choice": {"type": "function", "name": "missing"}});
-        let response = match prepare_anthropic(&state, &model, 4096, &req) {
+        let response = match prepare_anthropic(&state, &unit, &req) {
             Ok(_) => panic!("an unknown tool_choice should be refused"),
             Err(response) => response,
         };
@@ -1658,18 +1767,19 @@ mod route_tests {
     }
 
     #[test]
-    fn thinking_follows_the_thinking_switch() {
+    fn the_thinking_switch_rides_the_template_kwargs() {
         let state = state();
-        let model = state.models[0].clone();
-        // A request that turns thinking on thinks; one that turns it off does not.
-        let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-                         "thinking": {"type": "enabled"}});
-        let prepared = prepare_anthropic(&state, &model, 4096, &req).expect("prepare");
-        assert!(prepared.thinking_enabled);
+        let unit = test_unit();
+        // A request that turns thinking off carries the switch into the template kwargs, where the
+        // service's prepare resolves it; one that turns it on leaves the template default to stand.
         let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
                          "thinking": {"type": "disabled"}});
-        let prepared = prepare_anthropic(&state, &model, 4096, &req).expect("prepare");
-        assert!(!prepared.thinking_enabled);
+        let prep = prepare_anthropic(&state, &unit, &req).expect("prepare");
+        assert_eq!(prep.kw.get("enable_thinking"), Some(&Value::Bool(false)));
+        let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                         "thinking": {"type": "enabled"}});
+        let prep = prepare_anthropic(&state, &unit, &req).expect("prepare");
+        assert_ne!(prep.kw.get("enable_thinking"), Some(&Value::Bool(false)));
     }
 
     #[tokio::test]
@@ -1681,10 +1791,10 @@ mod route_tests {
             gbnf: false,
             engine: true,
         });
-        let model = state.models[0].clone();
+        let unit = test_unit();
         let req = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
                          "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}});
-        let response = match prepare_anthropic(&state, &model, 4096, &req) {
+        let response = match prepare_anthropic(&state, &unit, &req) {
             Ok(_) => panic!("a JSON format without grammar should be refused"),
             Err(response) => response,
         };
@@ -1705,12 +1815,16 @@ mod route_tests {
     fn engine_errors_map_to_their_status() {
         // A coded context refusal is a 400 in the Messages API's wording; the engine's own
         // failure a 500 (handler.py:857-875).
-        let (status, kind, message) =
-            engine_error("context_overflow prompt=100 context=4096 max_new=200: the prompt is too long");
+        let overflow = crate::engine_lines::request_err(
+            "context_overflow prompt=100 context=4096 max_new=200: the prompt is too long",
+            None,
+        );
+        let (status, kind, message) = request_error_failure(&overflow);
         assert_eq!(status, 400);
         assert_eq!(kind, "invalid_request_error");
         assert!(message.contains("exceed context limit"), "{message}");
-        let (status, kind, message) = engine_error("the engine died unexpectedly");
+        let (status, kind, message) =
+            request_error_failure(&RequestError::Engine("the engine died unexpectedly".into()));
         assert_eq!(status, 500);
         assert_eq!(kind, "server_error");
         assert_eq!(message, "the engine died unexpectedly");
