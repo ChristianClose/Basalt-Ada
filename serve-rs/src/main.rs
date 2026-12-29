@@ -102,7 +102,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -528,6 +528,12 @@ async fn main() {
     .expect("server error");
 }
 
+/// The most a request body may hold, in bytes — Python's `shared.max_payload` (startup.py:30's
+/// `256 << 20`, overridable there by `--max-payload-mib`). A body larger than this is a 413 before a
+/// handler reads it further: the HTTP stack's body limit, as handler_body.rs's module note documents
+/// production handlers riding.
+const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
 /// The server's route table. A request no route — or no method on a route — claimed is answered by
 /// [`unrouted_fallback`], which mirrors handler.py's `do_GET`/`do_POST` tails (405/501/404). Each
 /// route carries it as its method fallback so a wrong method on a known path gets the same JSON
@@ -678,6 +684,10 @@ fn build_router(state: Arc<AppState>) -> Router {
     Router::<()>::new()
         .fallback_service(routed)
         .layer(middleware::from_fn_with_state(state, gate))
+        // The stack's body limit: a request body past Python's `max_payload` is a 413 at extraction,
+        // before a handler reads it (handler_body.rs's module note). Python enforces the same cap in
+        // `handler_body.py`'s `_body` and refuses with a 413 there.
+        .layer(DefaultBodyLimit::max(MAX_PAYLOAD_BYTES))
 }
 
 /// The answer to a request no route (or no method on a route) claimed, mirroring the tails of
@@ -3640,6 +3650,45 @@ mod tests {
             };
             assert_eq!(resp, want, "{path}");
         }
+    }
+
+    /// The body limit `build_router` sets, reproduced. Python's `max_payload` is 256 MiB, but the
+    /// HTTP stack's default body limit is 2 MiB, so before the fix a body between the two was a 413
+    /// that Python would have accepted. This one is 3 MiB of non-JSON: within the 256 MiB cap the
+    /// limit must not refuse it, so the handler answers (400 for the bad JSON), not the limit's 413.
+    /// Mirrors test_chunked_body.py's oversized-body refusals at the production limit.
+    #[tokio::test]
+    async fn a_body_past_the_stacks_default_but_within_the_cap_reaches_the_handler() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let body = vec![b'x'; 3 * 1024 * 1024]; // 3 MiB: past the stack's 2 MiB default, within 256 MiB.
+        let (status, _, _) = routed_post_raw(
+            state,
+            "/v1/chat/completions",
+            body,
+            &[("Content-Type", "application/json")],
+        )
+        .await;
+        assert_ne!(
+            status,
+            413,
+            "a 3 MiB body is within Python's 256 MiB cap, so the body limit must not refuse it"
+        );
+    }
+
+    /// The cap itself: a body past Python's `max_payload` (256 MiB) is a 413 at extraction, before a
+    /// handler reads it — the stack's body limit standing in for handler_body.py's `_body` cap.
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_a_413() {
+        let state = state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let body = vec![b'x'; MAX_PAYLOAD_BYTES + 1]; // One byte past 256 MiB.
+        let (status, _, _) = routed_post_raw(
+            state,
+            "/v1/chat/completions",
+            body,
+            &[("Content-Type", "application/json")],
+        )
+        .await;
+        assert_eq!(status, 413, "a body past the 256 MiB cap is a 413");
     }
 
     #[test]
