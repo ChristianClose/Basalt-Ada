@@ -284,6 +284,61 @@ pub fn byte_to_unicode(b: u8) -> char {
     }
 }
 
+/// The merge-rank table the BPE functions look pairs up in — Python's `self.ranks`, a
+/// `{(left, right): rank}` dict. Interned: every symbol that occurs as a merge-pair component
+/// gets a u32 id and a pair is keyed by the two ids packed into a u64, so a lookup is two hash
+/// reads and zero allocations. The `HashMap<(String, String), usize>` form this replaced
+/// allocated two Strings per lookup, which `bpe_scan`'s O(n^2) scan turned into ~2n^2 per word.
+///
+/// Interning only the pair components is sufficient: a merge names both of its symbols, so a
+/// pair whose symbol never occurs in the table cannot be a merge either, and a failed lookup is
+/// exactly Python's `dict.get` miss.
+#[derive(Clone)]
+pub struct MergeRanks {
+    /// symbol -> interned id.
+    sym_ids: HashMap<String, u32>,
+    /// (left_id << 32 | right_id) -> rank.
+    pairs: HashMap<u64, usize>,
+}
+
+impl MergeRanks {
+    /// Interns `pairs` — each `(left, right)` — in rank order: a pair's rank is its position in
+    /// the iterator. The merge table is read in order and ranked by line, as Python's is.
+    pub fn interned(pairs: impl IntoIterator<Item = (String, String)>) -> Self {
+        let mut sym_ids: HashMap<String, u32> = HashMap::new();
+        let mut pair_ranks: HashMap<u64, usize> = HashMap::new();
+        let mut next_id: u32 = 0;
+        for (rank, (left, right)) in pairs.into_iter().enumerate() {
+            let left_id = *sym_ids.entry(left).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            let right_id = *sym_ids.entry(right).or_insert_with(|| {
+                let id = next_id;
+                next_id += 1;
+                id
+            });
+            pair_ranks.insert((left_id as u64) << 32 | right_id as u64, rank);
+        }
+        Self {
+            sym_ids,
+            pairs: pair_ranks,
+        }
+    }
+
+    /// The rank of the merge pair `(left, right)`, or `None` — Python's
+    /// `self.ranks.get((left, right))`.
+    #[inline]
+    pub fn rank(&self, left: &str, right: &str) -> Option<usize> {
+        let left_id = *self.sym_ids.get(left)?;
+        let right_id = *self.sym_ids.get(right)?;
+        self.pairs
+            .get(&((left_id as u64) << 32 | right_id as u64))
+            .copied()
+    }
+}
+
 /// A heap entry for `bpe_heap`: a candidate merge keyed (rank, position, left, right), ordered so the
 /// lowest rank (then position, then the strings) pops first — Python's `heapq` tuple order.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -297,13 +352,13 @@ struct HeapItem {
 /// The scan BPE: merge `word` (already byte-mapped to single-symbol characters) by lowest rank first, not
 /// left to right; a tie keeps the leftmost pair. Python's `Tokenizer._bpe` (the scan half; the real encoder
 /// sends long words to `bpe_heap` via `HEAP_MIN`).
-pub fn bpe_scan(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<String> {
+pub fn bpe_scan(word: &str, ranks: &MergeRanks) -> Vec<String> {
     let mut parts: Vec<String> = word.chars().map(|c| c.to_string()).collect();
     while parts.len() > 1 {
         let mut best: Option<usize> = None;
         let mut best_rank = usize::MAX;
         for i in 0..parts.len() - 1 {
-            if let Some(&r) = ranks.get(&(parts[i].clone(), parts[i + 1].clone())) {
+            if let Some(r) = ranks.rank(&parts[i], &parts[i + 1]) {
                 if r < best_rank {
                     best = Some(i);
                     best_rank = r;
@@ -324,7 +379,7 @@ pub fn bpe_scan(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
 /// `bpe_scan`'s result in O(n log n): a linked list of symbols (nxt/prv) and a heap of ranked pairs keyed
 /// (rank, position); stale pairs (a symbol has merged since) are skipped on pop. Python's
 /// `Tokenizer._bpe_heap`.
-pub fn bpe_heap(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<String> {
+pub fn bpe_heap(word: &str, ranks: &MergeRanks) -> Vec<String> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
@@ -341,7 +396,7 @@ pub fn bpe_heap(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
     let mut heap: BinaryHeap<Reverse<HeapItem>> = BinaryHeap::new();
     for i in 0..n - 1 {
         if let (Some(l), Some(r)) = (parts[i].as_deref(), parts[i + 1].as_deref()) {
-            if let Some(&rk) = ranks.get(&(l.to_string(), r.to_string())) {
+            if let Some(rk) = ranks.rank(l, r) {
                 heap.push(Reverse(HeapItem {
                     rank: rk,
                     pos: i,
@@ -368,7 +423,7 @@ pub fn bpe_heap(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
         if k >= 0 {
             prv[k as usize] = i as i64;
             if let Some(pk) = parts[k as usize].as_deref() {
-                if let Some(&rk) = ranks.get(&(merged.clone(), pk.to_string())) {
+                if let Some(rk) = ranks.rank(&merged, pk) {
                     heap.push(Reverse(HeapItem {
                         rank: rk,
                         pos: i,
@@ -381,7 +436,7 @@ pub fn bpe_heap(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
         let p = prv[i];
         if p >= 0 {
             if let Some(pp) = parts[p as usize].as_deref() {
-                if let Some(&rk) = ranks.get(&(pp.to_string(), merged.clone())) {
+                if let Some(rk) = ranks.rank(pp, &merged) {
                     heap.push(Reverse(HeapItem {
                         rank: rk,
                         pos: p as usize,
@@ -397,7 +452,7 @@ pub fn bpe_heap(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
 
 /// `_bpe`'s HEAP_MIN dispatch: a word longer than `HEAP_MIN` symbols merges via the heap, a shorter one via
 /// the scan. Python's `Tokenizer._bpe` entry point.
-pub fn bpe_word(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<String> {
+pub fn bpe_word(word: &str, ranks: &MergeRanks) -> Vec<String> {
     if word.chars().count() > HEAP_MIN {
         bpe_heap(word, ranks)
     } else {
@@ -409,13 +464,13 @@ pub fn bpe_word(word: &str, ranks: &HashMap<(String, String), usize>) -> Vec<Str
 /// byte-fallback tokens rather than single byte-alphabet characters. Scan-only: Python dispatches above
 /// `HEAP_MIN` to the heap, but the two produce the same symbols (`bpe_scan_and_heap_agree`), so this differs
 /// only in speed for very long pieces.
-pub fn bpe_symbols(symbols: &[String], ranks: &HashMap<(String, String), usize>) -> Vec<String> {
+pub fn bpe_symbols(symbols: &[String], ranks: &MergeRanks) -> Vec<String> {
     let mut parts: Vec<String> = symbols.to_vec();
     while parts.len() > 1 {
         let mut best: Option<usize> = None;
         let mut best_rank = usize::MAX;
         for i in 0..parts.len() - 1 {
-            if let Some(&r) = ranks.get(&(parts[i].clone(), parts[i + 1].clone())) {
+            if let Some(r) = ranks.rank(&parts[i], &parts[i + 1]) {
                 if r < best_rank {
                     best = Some(i);
                     best_rank = r;
@@ -600,8 +655,8 @@ impl PreTokenizer {
 pub struct Encoder {
     /// token -> id.
     ids: HashMap<String, u32>,
-    /// merge pair -> rank.
-    ranks: HashMap<(String, String), usize>,
+    /// merge pair -> rank, interned so the BPE hot path allocates nothing per lookup.
+    ranks: MergeRanks,
     /// type 3/4 token -> id.
     special_tokens: HashMap<String, u32>,
     /// The type-4 (USER_DEFINED) alternation — matches with or without parse_special.
@@ -654,7 +709,9 @@ impl Encoder {
         pre: &str,
     ) -> Result<Self, String> {
         let ids = vocab.clone();
-        let mut ranks: HashMap<(String, String), usize> = HashMap::new();
+        // The merge table in rank order (rank = line number), then interned: `MergeRanks` keys
+        // pairs by symbol ids so the BPE hot path allocates nothing per lookup.
+        let mut merge_pairs: Vec<(String, String)> = Vec::with_capacity(merges.len());
         for (i, m) in merges.iter().enumerate() {
             let mut parts = m.split(' ');
             let (left, right) = match (parts.next(), parts.next(), parts.next()) {
@@ -664,8 +721,9 @@ impl Encoder {
             if !ids.contains_key(left) || !ids.contains_key(right) {
                 return Err(format!("merge {i} names a token outside the vocabulary: {m:?}"));
             }
-            ranks.insert((left.to_string(), right.to_string()), i);
+            merge_pairs.push((left.to_string(), right.to_string()));
         }
+        let ranks = MergeRanks::interned(merge_pairs);
 
         let pre_tok = PreTokenizer::for_pre(pre)?;
         let ignore_merges = ignores_merges(pre);
@@ -993,6 +1051,66 @@ impl Utf8Tail {
     }
 }
 
+/// A `System` allocator wrapper that counts allocations on the current thread while enabled.
+/// Test-build only (`#[cfg(test)]`): the release binary keeps `System` untouched. It exists so
+/// `rank_lookups_do_not_allocate_strings` can prove the BPE hot path stopped allocating per
+/// rank lookup.
+#[cfg(test)]
+mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ENABLED: Cell<bool> = const { Cell::new(false) };
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub struct CountingAlloc;
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if ENABLED.with(|e| e.get()) {
+                COUNT.with(|c| c.set(c.get() + 1));
+            }
+            System.alloc(layout)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout);
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if ENABLED.with(|e| e.get()) {
+                COUNT.with(|c| c.set(c.get() + 1));
+            }
+            System.realloc(ptr, layout, new_size)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            if ENABLED.with(|e| e.get()) {
+                COUNT.with(|c| c.set(c.get() + 1));
+            }
+            System.alloc_zeroed(layout)
+        }
+    }
+
+    /// Starts counting on this thread, resetting the count to zero.
+    pub fn enable() {
+        ENABLED.with(|e| e.set(true));
+        COUNT.with(|c| c.set(0));
+    }
+
+    /// Stops counting and returns the allocations made since `enable`.
+    pub fn count_and_disable() -> usize {
+        ENABLED.with(|e| e.set(false));
+        COUNT.with(|c| c.get())
+    }
+}
+
+#[cfg(test)]
+#[global_allocator]
+static ALLOC: counting_alloc::CountingAlloc = counting_alloc::CountingAlloc;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,12 +1209,12 @@ mod tests {
         assert_eq!(byte_to_unicode(0xAD), '\u{143}');
     }
 
-    fn test_ranks() -> HashMap<(String, String), usize> {
-        let mut ranks = HashMap::new();
-        ranks.insert(("a".to_string(), "b".to_string()), 0usize);
-        ranks.insert(("ab".to_string(), "c".to_string()), 1usize);
-        ranks.insert(("x".to_string(), "y".to_string()), 2usize);
-        ranks
+    fn test_ranks() -> MergeRanks {
+        MergeRanks::interned([
+            ("a".to_string(), "b".to_string()),
+            ("ab".to_string(), "c".to_string()),
+            ("x".to_string(), "y".to_string()),
+        ])
     }
 
     #[test]
@@ -1122,12 +1240,82 @@ mod tests {
 
     #[test]
     fn bpe_ties_keep_the_leftmost_pair() {
-        let mut ranks = HashMap::new();
-        ranks.insert(("a".to_string(), "b".to_string()), 0usize);
-        ranks.insert(("c".to_string(), "d".to_string()), 0usize);
+        let ranks = MergeRanks::interned([
+            ("a".to_string(), "b".to_string()),
+            ("c".to_string(), "d".to_string()),
+        ]);
         // "abcd": both (a,b) and (c,d) have rank 0; the leftmost merges first, then (c,d).
         assert_eq!(bpe_scan("abcd", &ranks), vec!["ab".to_string(), "cd".to_string()]);
         assert_eq!(bpe_heap("abcd", &ranks), vec!["ab".to_string(), "cd".to_string()]);
+    }
+
+    /// The rank lookups in the BPE hot path must not allocate. The old
+    /// `HashMap<(String, String), usize>` table forced two `String`s per lookup, and
+    /// `bpe_scan`'s scan makes that O(n^2) per word: a 200-symbol word with no merges
+    /// allocated ~599 times (200 symbols + 2 per lookup). The interned rank table looks
+    /// pairs up by id, so the only allocations are the n symbol strings themselves.
+    #[test]
+    fn rank_lookups_do_not_allocate_strings() {
+        let ranks = test_ranks();
+        let word = "q".repeat(200); // 'q' is in no merge pair, so every lookup misses
+        counting_alloc::enable();
+        let out = bpe_scan(&word, &ranks);
+        let allocs = counting_alloc::count_and_disable();
+        assert_eq!(out.len(), 200);
+        // 200 symbol strings + the parts Vec and at most a few growth steps.
+        assert!(
+            allocs <= 208,
+            "bpe_scan allocated {allocs} times for a 200-symbol word with no merges; the per-lookup Strings alone used to add 398"
+        );
+    }
+
+    /// The same guarantee for the heap path, whose setup loop looks up every adjacent pair.
+    #[test]
+    fn rank_lookups_do_not_allocate_strings_on_the_heap_path() {
+        let ranks = test_ranks();
+        let word = "q".repeat(200); // above HEAP_MIN, so bpe_word takes the heap path
+        counting_alloc::enable();
+        let out = bpe_word(&word, &ranks);
+        let allocs = counting_alloc::count_and_disable();
+        assert_eq!(out.len(), 200);
+        // 200 symbol strings + the parts/nxt/prv vectors and their growth.
+        assert!(
+            allocs <= 216,
+            "bpe_heap allocated {allocs} times for a 200-symbol word with no merges; the per-lookup Strings alone used to add 398"
+        );
+    }
+
+    /// Throughput of the heap BPE over a 200-symbol chain where every intermediate merge is
+    /// ranked (199 merge steps collapse it to one symbol). Run:
+    /// `cargo test -- --ignored --nocapture bpe_heap_throughput`. Prints ns per merge step
+    /// so the interned rank table can be compared against the
+    /// `HashMap<(String, String), usize>` table it replaced.
+    #[test]
+    #[ignore]
+    fn bpe_heap_throughput() {
+        let alphabet: Vec<char> = (0x100..0x100 + 200).map(|c| char::from_u32(c).unwrap()).collect();
+        // rank i merges the i-symbol prefix with the next symbol: the chain collapses to one.
+        let mut merge_pairs: Vec<(String, String)> = Vec::new();
+        let mut prefix = alphabet[0].to_string();
+        for i in 1..alphabet.len() {
+            merge_pairs.push((prefix.clone(), alphabet[i].to_string()));
+            prefix.push(alphabet[i]);
+        }
+        let ranks = MergeRanks::interned(merge_pairs);
+        let word: String = alphabet.iter().collect();
+        let iters = 2_000;
+        let start = std::time::Instant::now();
+        let mut len = 0;
+        for _ in 0..iters {
+            len = bpe_heap(&word, &ranks).len();
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(len, 1);
+        let per_iter = elapsed.as_nanos() as f64 / iters as f64;
+        println!(
+            "bpe_heap: {per_iter:.0} ns/word, {:.1} ns per merge step ({iters} iters)",
+            per_iter / 199.0
+        );
     }
 }
 
