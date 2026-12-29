@@ -23,8 +23,9 @@ Then, in order: "have subagents help with implementation" (so fixes were made, n
 - Work branch (local only, never pushed on its own): `fix/serve-rs-review-findings`.
 - This handoff and the skill are on branch **`handoff/serve-rs-review-2026-12-29`**, which is the
   work branch plus one documentation commit, so every commit hash below resolves there.
-- Local, git-excluded helper scripts are in `_tools/` (see the skill; they must be recreated on a
-  new machine; `.git/info/exclude` already lists `_tools/`).
+- Helper scripts (WSL wrapper, test runner with the six-test baseline, toolchain setup, a mutation
+  example) are committed in `.agents/skills/serve-rs-dev/scripts/`; the skill's section 1.1 lists
+  them. They hard-code this machine's repo path and the WSL distro name `archlinux`.
 - `basalt-ada-fixes.patch` at the repo root is **not mine**: it was committed on `main` in
   `69bc902`. Leave it alone.
 
@@ -45,7 +46,7 @@ The one exception is documented in 5.3.
 ## 4. Verified state at `d4ca784` (what is proven and what is not)
 
 Proven, by running it:
-- `_tools\wslrun.cmd test.sh`: `2030 passed; 6 failed; 3 ignored`; "NEW failures vs baseline"
+- `.agents\skills\serve-rs-dev\scripts\wslrun.cmd test.sh`: `2030 passed; 6 failed; 3 ignored`; "NEW failures vs baseline"
   is empty; the six are exactly the baseline list in the skill (environment: root user, no CUDA
   driver, CRLF `models.cmake`).
 - The log shows `Compiling basalt-server` then `Finished test profile` (a real rebuild), and no
@@ -121,15 +122,15 @@ build the package; the WSL box here has no CUDA, but `serve-rs` alone builds the
 - `handler_raw.rs` is about 2100 lines; the helpers (`blocking`, `wait_for_turn_async`,
   `run_unless_dropped`, `CancelOnDrop`, `SetOnDrop`, their three test modules) are cohesive enough
   to move to a `handler_blocking.rs` module in one mechanical commit. Only if you will touch them again.
-- `_tools/mutate1.sh`, `mutate2.sh`, `mutate3.sh`, `probe*.sh`, `peek.sh`, `add_python.sh`,
-  `fix_python.sh` are scratch files from this session; they are git-excluded. Delete them once you
-  have the templates in the skill.
+- The session's scratch scripts (`_tools/mutate1.sh`, `mutate2.sh`, `probe*.sh`, `peek.sh`,
+  `add_python.sh`, `fix_python.sh`) stay in the original author's git-excluded `_tools/` and are
+  not needed: `scripts/mutate_example.sh` supersedes the mutation ones.
 
 ## 6. Do not
 
 - Do not amend or force-push; do not push `fix/serve-rs-review-findings` or open a PR without the
   user's go-ahead (AGENTS.md: "Don't push or publish anywhere without the user's approval").
-- Do not commit anything from `_tools/`, and do not add run scripts to the repo.
+- Do not add run scripts anywhere but `.agents/skills/serve-rs-dev/scripts/`, and not to `tools/` or CI (CONTRIBUTING: no run scripts are shipped).
 - Do not add a flag or an environment variable to make a fix optional; the repo has one fast path.
 - Do not "fix" the six baseline failures by editing tests: they are environment-specific.
 - Do not claim the disconnect behaviour works end to end: only the helpers are tested.
@@ -141,6 +142,6 @@ build the package; the WSL box here has no CUDA, but `serve-rs` alone builds the
 git fetch origin
 git log --oneline origin/handoff/serve-rs-review-2026-12-29 -8
 git diff --stat 69bc902..d4ca784 -- serve-rs     # 9 source files across the 5 commits
-_tools\wslrun.cmd test.sh                          # expect 2030 passed / 6 failed / no NEW failures
+.agents\skills\serve-rs-dev\scripts\wslrun.cmd test.sh   # expect 2030 passed / 6 failed / no NEW failures
 ```
 If the test numbers differ, trust the run, not this file, and update section 4.

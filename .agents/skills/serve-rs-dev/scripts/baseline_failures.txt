@@ -1,0 +1,6 @@
+    config_edit::file_tests::a_read_only_file_or_folder_gives_lines_to_paste
+    config_text::text_tests::no_file_and_read_only
+    engine::tests::the_production_engine_sleeps_and_wakes_over_its_command_channel
+    engine::tests::the_production_engine_unloads_over_its_command_channel
+    flag_table::tests::the_real_table_has_no_problems
+    start_checks::start_checks_tests::model_file_problems_names_what_is_missing

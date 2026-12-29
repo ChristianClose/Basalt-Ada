@@ -18,8 +18,10 @@ and cannot be built or run on the machine this was written on (no CUDA driver).
 - **No shims, no dead code.** A removed/renamed thing is simply gone; dead code is deleted in its
   own commit. So: do not leave `#[allow(dead_code)]` helpers "for later".
 - **No environment-variable knobs.** Settings are CLI flags or config entries.
-- **Don't write tools nobody asked for.** The `_tools/` scripts below are local, git-excluded
-  (`.git/info/exclude` lists `_tools/`) and must never be committed. "No run scripts are shipped".
+- **Don't write tools nobody asked for.** CONTRIBUTING says "no run scripts are shipped" (repo
+  checks live in `tools/`). The helper scripts here are developer-side aids the user explicitly asked
+  to keep with this skill, under `.agents/skills/serve-rs-dev/scripts/`. Do not copy them into `tools/`,
+  do not wire them into CI, do not add more unless asked.
 - **Logic exists once; read similar code first.** Reuse the existing helper before adding another.
 - **Flag odd numbers; read before answering.** Say "unverified" when it is.
 - Keep files under about 600 lines where practical. `handler_raw.rs` is already ~2100 lines; do
@@ -38,60 +40,29 @@ only edits files (they are shared via `/mnt/c/...`) and calls `wsl`.
 - The machine is behind the Walmart proxy; WSL has `NO_PROXY='*'` and proxies unset. Crates come
   from Artifactory (`~/.cargo/config.toml`, `sparse+https://generic.ci.artifacts.walmart.com/artifactory/api/cargo/rust-lang-cargo-release-remote/index/`).
   Requires VPN or Eagle WiFi.
-- The files in `_tools/` are CRLF on Windows. `wslrun.cmd` strips `\r` before piping to bash.
-  If you create a `.sh` with the editor, it is fine; if you ever run one directly in WSL, use
-  `tr -d '\r' < file | bash`.
+- If you ever run a script directly in WSL instead of via `wslrun.cmd`, use
+  `tr -d '\r' < file | bash` (a Windows checkout may have CRLF).
 
-### 1.1 Recreate the local helper scripts (they are NOT in git)
+### 1.1 The helper scripts (committed with this skill)
 
-Create `_tools/` in the repo root (git-excluded already) with these exact files.
+They live in `.agents/skills/serve-rs-dev/scripts/`. Run everything from the repo root.
 
-`_tools/wslrun.cmd` (usage: `_tools\wslrun.cmd test.sh` from the repo root):
-```
-@echo off
-rem usage: wslrun.cmd <script.sh>   (runs a bash script inside the archlinux WSL distro, stripping CRLF)
-wsl -d archlinux -- bash -c "tr -d '\r' < /mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/_tools/%1 | bash"
-```
+| File | What it is |
+|---|---|
+| `wslrun.cmd <script.sh>` | Windows entry point: runs a script from that folder inside the `archlinux` WSL distro (strips CRLF first). Usage: `.agents\skills\serve-rs-dev\scripts\wslrun.cmd test.sh` |
+| `env.sh` | Sourced by the others: no proxy, PATH to `~/toolchain` and `~/.cargo`, `CARGO_TARGET_DIR=$HOME/basalt-target`, `CC`/`CXX`, `cd serve-rs/`. |
+| `test.sh` | Full suite. Prints compile errors, the `test result` line, and **only failures that are not in `baseline_failures.txt`** under `--- NEW failures vs baseline:`. Log is `~/test.log` inside WSL. |
+| `baseline_failures.txt` | The six known environment failures, one per line (4-space indent, sorted). |
+| `mutate_example.sh` | A worked mutation check (section 3). Copy and edit it; do not run it as-is on a changed tree. |
+| `setup_toolchain.sh` | One-time, idempotent WSL setup (micromamba, conda-forge gcc/cmake/perl in `~/toolchain`, rustup + stable in `~/.cargo`, cargo pointed at the Artifactory mirror). Needs VPN or Eagle WiFi. Run only if `~/toolchain` or `~/.cargo/bin/cargo` is missing. |
 
-`_tools/env.sh` (sourced by every other script; sets PATH, target dir, cwd = `serve-rs/`):
-```
-export NO_PROXY='*' no_proxy='*'
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-export PATH=$HOME/toolchain/bin:$HOME/.cargo/bin:$PATH
-export CARGO_TARGET_DIR=$HOME/basalt-target
-export CC=$HOME/toolchain/bin/cc
-export CXX=$HOME/toolchain/bin/c++
-cd /mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/serve-rs
-```
+They hard-code this machine's repo path (`/mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada`)
+and the distro name `archlinux`. On another machine, edit those two things first (`grep -rn
+review-basalt-ada .agents/skills/serve-rs-dev/scripts`). `.sh` files are LF (`.gitattributes` has
+`*.sh text eol=lf`); `wslrun.cmd` still strips `\r` in case a checkout converted them.
 
-`_tools/test.sh` (full suite; prints only NEW failures versus the baseline):
-```
-source <(tr -d '\r' < /mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/_tools/env.sh)
-cargo test --no-fail-fast -- $TEST_FILTER > ~/test.log 2>&1
-grep -E '^(error(\[|:)|warning: unused)' ~/test.log | head -30
-grep -B2 -A12 -E '^error(\[E[0-9]+\])?:' ~/test.log | head -80
-grep -E '^test result' ~/test.log
-sed -n '/^failures:$/,$p' ~/test.log | grep -E '^    [a-z_:0-9]+$' | sort -u > ~/failures.txt
-echo "--- NEW failures vs baseline:"; comm -13 ~/baseline_failures.txt ~/failures.txt
-echo "--- end"
-```
-(`$TEST_FILTER` is empty when run through `wslrun.cmd`, so it runs everything.)
-
-The baseline file lives in WSL, not in the repo. Recreate it if `~/baseline_failures.txt` is
-missing (sorted, 4-space indent, exactly this):
-```
-    config_edit::file_tests::a_read_only_file_or_folder_gives_lines_to_paste
-    config_text::text_tests::no_file_and_read_only
-    engine::tests::the_production_engine_sleeps_and_wakes_over_its_command_channel
-    engine::tests::the_production_engine_unloads_over_its_command_channel
-    flag_table::tests::the_real_table_has_no_problems
-    start_checks::start_checks_tests::model_file_problems_names_what_is_missing
-```
-Create it with: `wsl -d archlinux -- bash -c "cat > ~/baseline_failures.txt"` (paste, Ctrl-D) or a
-small `.sh` using a here-doc.
-
-**Why those six fail here (environment, not bugs).** Established during the session; the first
-five are directly evidenced, the sixth is by elimination, so re-check if one ever changes:
+**Why those six baseline tests fail here (environment, not bugs).** The first five are directly
+evidenced in the session, the sixth is by elimination, so re-check if one ever changes:
 - three assume a non-root user (read-only file checks pass trivially for root): the two
   `config_*` read-only tests and `start_checks::model_file_problems_names_what_is_missing`;
 - two need a real CUDA driver (`CUresult 801`): the two `engine::tests::the_production_engine_*`;
@@ -99,53 +70,13 @@ five are directly evidenced, the sixth is by elimination, so re-check if one eve
   `flag_table::tests::the_real_table_has_no_problems`.
 A seventh failure, or any name not in that list, is yours until proven otherwise.
 
-`_tools/setup_toolchain.sh` (only if `~/toolchain` or `~/.cargo` is missing; it is idempotent):
-```
-set -e
-A=https://generic.ci.artifacts.walmart.com/artifactory
-export NO_PROXY='*' no_proxy='*'
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
-mkdir -p ~/.local/bin ~/tmp-dl
-cd ~/tmp-dl
-if [ ! -x ~/.local/bin/micromamba ]; then
-  curl -fsSL -o mm.tar.bz2 "$A/conda-forge-releases-conda-release-remote/linux-64/micromamba-2.3.3-0.tar.bz2"
-  tar -xjf mm.tar.bz2 bin/micromamba
-  mv bin/micromamba ~/.local/bin/micromamba
-fi
-export MAMBA_ROOT_PREFIX=~/mamba
-if [ ! -d ~/toolchain ]; then
-  ~/.local/bin/micromamba create -y -p ~/toolchain --override-channels \
-    -c "$A/api/conda/conda-forge-releases-conda-release-remote" \
-    gcc_linux-64 gxx_linux-64 cmake make binutils pkg-config perl
-fi
-ln -sf ~/toolchain/bin/x86_64-conda-linux-gnu-gcc ~/toolchain/bin/cc
-ln -sf ~/toolchain/bin/x86_64-conda-linux-gnu-gcc ~/toolchain/bin/gcc
-ln -sf ~/toolchain/bin/x86_64-conda-linux-gnu-g++ ~/toolchain/bin/c++
-export RUSTUP_DIST_SERVER="$A/static-rust-lang-generic-release-remote"
-export RUSTUP_UPDATE_ROOT="$A/static-rust-lang-generic-release-remote/rustup"
-if [ ! -x ~/.cargo/bin/rustup ]; then
-  curl -fsSL -o rustup-init "$A/static-rust-lang-generic-release-remote/rustup/dist/x86_64-unknown-linux-gnu/rustup-init"
-  chmod +x rustup-init
-  ./rustup-init -y --profile minimal --default-toolchain stable --no-modify-path
-fi
-mkdir -p ~/.cargo
-cat > ~/.cargo/config.toml <<EOF
-[source.crates-io]
-replace-with = "walmart"
-[source.walmart]
-registry = "sparse+$A/api/cargo/rust-lang-cargo-release-remote/index/"
-[net]
-git-fetch-with-cli = false
-EOF
-```
-
 ## 2. The inner loop
 
 1. Edit on the Windows side.
-2. Full check: `_tools\wslrun.cmd test.sh` from the repo root (about 45-50 s; the first build after a
+2. Full check: `.agents\skills\serve-rs-dev\scripts\wslrun.cmd test.sh` from the repo root (about 45-50 s; the first build after a
    cache loss is several minutes). Expected at commit `d4ca784`:
    `test result: FAILED. 2030 passed; 6 failed; 3 ignored` and **empty** "NEW failures vs baseline".
-3. A filtered run: write a throwaway script that sources `env.sh` and runs
+3. A filtered run: write a throwaway script (put it in the scripts folder, delete it afterwards) that sources `env.sh` and runs
    `cargo test -- <filter> 2>&1 | grep -E '^test |test result'`. `wslrun.cmd` cannot pass env vars
    or arguments, which is why filters live inside a script.
 4. Check the log really rebuilt: `wsl -d archlinux -- bash -c "grep -E 'Compiling|Finished' ~/test.log"`.
@@ -157,9 +88,9 @@ EOF
 ## 3. Mutation check: do this for every new test (non-negotiable)
 
 A test that passed the first time it compiled proves nothing yet. Break the production line the
-test exists for, run the test, expect FAILED, restore. Template (`_tools/mutate_template.sh`):
+test exists for, run the test, expect FAILED, restore. Template (a worked, runnable instance is `scripts/mutate_example.sh`):
 ```
-source <(tr -d '\r' < /mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/_tools/env.sh)
+source <(tr -d '\r' < /mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/.agents/skills/serve-rs-dev/scripts/env.sh)
 F=/mnt/c/Users/cclose2/Documents/puppy_workspace/review-basalt-ada/serve-rs/src/<FILE>.rs
 cp $F /tmp/backup.rs
 python3 - <<'EOF'
@@ -232,7 +163,7 @@ vanished client is noticed within a heartbeat once the run is active.
 
 ## 6. Done checklist for any serve-rs change
 
-1. `_tools\wslrun.cmd test.sh` shows an empty "NEW failures vs baseline" and no new warnings
+1. `scripts\wslrun.cmd test.sh` (see 1.1) shows an empty "NEW failures vs baseline" and no new warnings
    (`grep -c '^warning' ~/test.log` in WSL, compare with before).
 2. Every new test has been mutation-checked (section 3) and the file was restored.
 3. `git diff --stat` shows only intended files; `git status --short` shows no stray files.
