@@ -16,7 +16,7 @@
 //! `reasoning_content`, everything after is `content`, and the newlines immediately after the close are not
 //! part of the answer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,6 +32,7 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
+use crate::anthropic::ServiceItem;
 use crate::engine::{build_gent_payload, finish_reason, DoneInfo, GenEvent, Sampling};
 use crate::grammar;
 use crate::handler_raw::resolve_model;
@@ -1360,9 +1361,332 @@ pub(crate) fn error_response(status: StatusCode, message: &str) -> Response {
         .into_response()
 }
 
+// ---------------------------------------------------------------------------
+// The service-item emitter — the port of serve/api/openai.py's `openai_chunks` and
+// `openai_collect`, over the service's [`ServiceItem`]s. The chat route feeds the run's
+// items in; the non-streaming route collects the same chunks into one completion.
+// ---------------------------------------------------------------------------
+
+/// One wire output of the OpenAI emitter: an SSE `data:` payload (a `chat.completion.chunk`,
+/// or the usage-only chunk an `include_usage` stream ends with), or the SSE keep-alive comment
+/// `: keep-alive\n\n`.
+#[allow(dead_code)] // staged: the chat rewire wires the handler to these in the next commit.
+#[derive(Debug, PartialEq)]
+pub enum Wire {
+    /// An SSE `data:` payload — a `chat.completion.chunk`.
+    Data(Value),
+    /// The SSE keep-alive comment. Python's handler writes `b": keep-alive\n\n"` when the chunk
+    /// generator yields `None` — a quiet beat, every `KEEPALIVE_S` seconds of
+    /// serve/service_core.py; the service's [`ServiceItem::Ping`] is that beat. A non-streaming
+    /// collector drops it, as Python's `openai_collect` drops the `None` pings.
+    KeepAlive,
+}
+
+/// The OpenAI emitter: folds a chat run's [`ServiceItem`]s into OpenAI chunks while the run
+/// streams. [`collect_completion`] folds the same chunks into the non-streaming
+/// `chat.completion`. Mirrors `openai_chunks` in serve/api/openai.py: the intro chunk, the
+/// reasoning/content/tool-call deltas, the logprobs riding the next chunk that carries content
+/// or a finish reason, the finish chunk with the usage totals, and the usage-only chunk under
+/// `include_usage`.
+#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
+pub struct Emitter {
+    id: String,
+    created: i64,
+    model: String,
+    include_usage: bool,
+    want_logprobs: bool,
+    streamer: ToolStreamer,
+    /// Tokens' logprobs no chunk has taken yet: the answer's, the thinking's, and each tool
+    /// call's by index (Python's `lps`, `lps_reasoning`, `lps_tools`).
+    lps: Vec<logprobs::LpEntry>,
+    lps_reasoning: Vec<logprobs::LpEntry>,
+    lps_tools: BTreeMap<usize, Vec<logprobs::LpEntry>>,
+}
+
+#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
+impl Emitter {
+    /// The emitter of one reply: `model` the served name, `include_usage` the request's
+    /// `stream_options.include_usage`, `want_logprobs` the request's checked logprobs ask.
+    pub fn new(model: &str, include_usage: bool, want_logprobs: bool) -> Self {
+        Self {
+            id: completion_id(),
+            created: unix_now(),
+            model: model.to_string(),
+            include_usage,
+            want_logprobs,
+            streamer: ToolStreamer::new(),
+            lps: Vec::new(),
+            lps_reasoning: Vec::new(),
+            lps_tools: BTreeMap::new(),
+        }
+    }
+
+    /// The chunk that introduces the assistant turn. Python's `openai_chunks` yields it before
+    /// the run's first item, so the handler sends it before it starts the run.
+    pub fn start(&mut self) -> Wire {
+        Wire::Data(self.chunk(json!({ "role": "assistant", "content": "" }), None, false))
+    }
+
+    /// Fold one service item into the wire outputs — the body of Python's `openai_chunks` loop.
+    pub fn feed(&mut self, item: &ServiceItem) -> Vec<Wire> {
+        match item {
+            ServiceItem::Event(event) => match self.streamer.on_event(event) {
+                Some(StreamDelta::Reasoning(text)) => {
+                    vec![Wire::Data(self.chunk(json!({ "reasoning_content": text }), None, false))]
+                }
+                Some(StreamDelta::Content(text)) => {
+                    vec![Wire::Data(self.chunk(json!({ "content": text }), None, false))]
+                }
+                Some(StreamDelta::ToolCalls(calls)) => {
+                    vec![Wire::Data(self.chunk(json!({ "tool_calls": calls }), None, false))]
+                }
+                None => Vec::new(),
+            },
+            // Logprobs wait for the next chunk that carries content or a finish reason.
+            ServiceItem::Logprobs(channel, entry, index) => {
+                let slot = match index {
+                    Some(i) => *i,
+                    None => 0,
+                };
+                match channel {
+                    logprobs::Channel::Content => self.lps.push(entry.clone()),
+                    logprobs::Channel::Reasoning => self.lps_reasoning.push(entry.clone()),
+                    logprobs::Channel::Tool => self
+                        .lps_tools
+                        .entry(slot)
+                        .or_default()
+                        .push(entry.clone()),
+                }
+                Vec::new()
+            }
+            ServiceItem::Ping => vec![Wire::KeepAlive],
+            ServiceItem::Done(facts) => {
+                let mut out = Vec::new();
+                // Tokens whose text a stop string or the end held back ride an empty chunk
+                // first (Python's `if lps or lps_reasoning or lps_tools: yield chunk({})`).
+                if !self.lps.is_empty()
+                    || !self.lps_reasoning.is_empty()
+                    || !self.lps_tools.is_empty()
+                {
+                    out.push(Wire::Data(self.chunk(json!({}), None, false)));
+                }
+                let finish = self.streamer.finish_reason(&facts.finish);
+                let prompt = facts.prompt_tokens;
+                let completion = facts.completion_tokens;
+                let mut details = json!({ "reasoning_tokens": facts.reasoning_tokens });
+                if let Some(wrap_up) = &facts.reasoning_wrap_up {
+                    details["reasoning_wrap_up"] = wrap_up.clone();
+                }
+                // Python's usage dict, serve/api/openai.py's done branch: the counts, the cache
+                // reuse, and the reasoning tokens the completion spent thinking.
+                let usage = json!({
+                    "prompt_tokens": prompt,
+                    "completion_tokens": completion,
+                    "total_tokens": prompt.saturating_add(completion),
+                    "prompt_tokens_details": { "cached_tokens": facts.reused.unwrap_or(0).min(prompt) },
+                    "completion_tokens_details": details,
+                });
+                let mut last = self.chunk(json!({}), Some(finish.as_str()), false);
+                last["usage"] = if self.include_usage { Value::Null } else { usage.clone() };
+                if let Some(timings) = &facts.timings {
+                    // llama.cpp's field, verbatim: the speed its clients show.
+                    last["timings"] = timings.clone();
+                }
+                out.push(Wire::Data(last));
+                if self.include_usage {
+                    // OpenAI's shape: the counts in a chunk of their own.
+                    out.push(Wire::Data(usage_chunk_value(
+                        &self.id,
+                        self.created,
+                        &self.model,
+                        &usage,
+                    )));
+                }
+                out
+            }
+        }
+    }
+
+    /// One `chat.completion.chunk` — the port of Python's `chunk` closure: the logprobs no
+    /// chunk has taken ride this one when it carries content or a finish reason, unless it is a
+    /// heartbeat (Python's `if want_logprobs and not heartbeat and (lps or ... or delta content
+    /// or finish)`).
+    fn chunk(&mut self, delta: Value, finish: Option<&str>, heartbeat: bool) -> Value {
+        let mut choice = json!({ "index": 0, "delta": delta, "finish_reason": finish });
+        let pending = !self.lps.is_empty()
+            || !self.lps_reasoning.is_empty()
+            || !self.lps_tools.is_empty();
+        let has_content = delta
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if self.want_logprobs && !heartbeat && (pending || has_content || finish.is_some()) {
+            choice["logprobs"] = logprobs::logprobs_part(&self.lps, &self.lps_reasoning, &self.lps_tools);
+            self.lps.clear();
+            self.lps_reasoning.clear();
+            self.lps_tools.clear();
+        }
+        json!({
+            "id": self.id,
+            "object": "chat.completion.chunk",
+            "created": self.created,
+            "model": self.model,
+            "choices": [choice],
+        })
+    }
+}
+
+/// Collect the emitter's chunks into the non-streaming `chat.completion` — the port of
+/// `openai_collect` in serve/api/openai.py: keep-alives are dropped, the content and the
+/// thinking are joined, the tool-call pieces are merged by index, a call the output ended inside
+/// is dropped unless the reply finished on tool calls, and the usage rides the finish chunk's.
+#[allow(dead_code)] // staged: the chat rewire wires the handler to this in the next commit.
+pub fn collect_completion(wires: &[Wire]) -> Value {
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    // Each tool call's index: its id, the name pieces, the argument pieces, merged as they arrive.
+    let mut by_index: BTreeMap<usize, (Option<String>, Vec<String>, Vec<String>)> = BTreeMap::new();
+    let mut last: Option<&Value> = None;
+    let mut lps: Option<Vec<logprobs::LpEntry>> = None;
+    let mut lps_reasoning: Vec<logprobs::LpEntry> = Vec::new();
+    let mut lps_tools: BTreeMap<usize, Vec<logprobs::LpEntry>> = BTreeMap::new();
+    for wire in wires {
+        let Wire::Data(chunk) = wire else { continue };
+        let Some(ch) = chunk
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+        else {
+            // The usage-only chunk that ends an `include_usage` stream carries no delta.
+            last = Some(chunk);
+            continue;
+        };
+        if let Some(part) = ch.get("logprobs") {
+            if lps.is_none() {
+                lps = Some(Vec::new());
+            }
+            if let Some(entries) = part.get("content") {
+                lps.get_or_insert_with(Vec::new)
+                    .extend(logprobs::entries_from_json(Some(entries)));
+            }
+            if let Some(entries) = part.get("reasoning_content") {
+                lps_reasoning.extend(logprobs::entries_from_json(Some(entries)));
+            }
+            if let Some(tools) = part.get("tool_calls").and_then(Value::as_array) {
+                for t in tools {
+                    let index = t.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(entries) = t.get("content") {
+                        lps_tools
+                            .entry(index)
+                            .or_default()
+                            .extend(logprobs::entries_from_json(Some(entries)));
+                    }
+                }
+            }
+        }
+        if let Some(delta) = ch.get("delta") {
+            if let Some(text) = delta.get("content").and_then(Value::as_str) {
+                content.push_str(text);
+            }
+            if let Some(text) = delta.get("reasoning_content").and_then(Value::as_str) {
+                reasoning.push_str(text);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    // Streamed calls arrive in pieces: merge them by index.
+                    let idx = tc
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .map(|i| i as usize)
+                        .unwrap_or(by_index.len());
+                    let entry = by_index.entry(idx).or_insert((None, Vec::new(), Vec::new()));
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        entry.0 = Some(id.to_string());
+                    }
+                    if let Some(function) = tc.get("function") {
+                        if let Some(name) = function.get("name").and_then(Value::as_str) {
+                            entry.1.push(name.to_string());
+                        }
+                        if let Some(args) = function.get("arguments").and_then(Value::as_str) {
+                            entry.2.push(args.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        last = Some(chunk);
+    }
+    let mut calls: Vec<Value> = Vec::new();
+    for (_, (id, names, args)) in &by_index {
+        calls.push(json!({
+            "id": id,
+            "type": "function",
+            "function": { "name": names.concat(), "arguments": args.concat() },
+        }));
+    }
+    let finish = last
+        .and_then(|chunk| chunk.pointer("/choices/0/finish_reason"))
+        .and_then(Value::as_str)
+        .unwrap_or("stop")
+        .to_string();
+    if finish != "tool_calls" && !calls.is_empty() {
+        // A call the output ended inside: not a call the client can run.
+        calls.retain(|call| {
+            call.pointer("/function/arguments")
+                .and_then(Value::as_str)
+                .is_some_and(is_json)
+        });
+    }
+    let mut message = json!({
+        "role": "assistant",
+        "content": if content.is_empty() { Value::Null } else { Value::String(content) },
+    });
+    if !reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(reasoning);
+    }
+    if !calls.is_empty() {
+        message["tool_calls"] = Value::Array(calls);
+    }
+    let usage = last
+        .and_then(|chunk| chunk.get("usage"))
+        .cloned()
+        .unwrap_or_else(|| json!({ "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0 }));
+    let mut out = json!({
+        "id": last
+            .and_then(|chunk| chunk.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "object": "chat.completion",
+        "created": last
+            .and_then(|chunk| chunk.get("created"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        "model": last
+            .and_then(|chunk| chunk.get("model"))
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        "choices": [{ "index": 0, "message": message, "finish_reason": finish }],
+        "usage": usage,
+    });
+    if let Some(part) = lps.as_ref().map(|entries| {
+        logprobs::logprobs_part(entries, &lps_reasoning, &lps_tools)
+    }) {
+        out["choices"][0]["logprobs"] = part;
+    }
+    if let Some(timings) = last
+        .and_then(|chunk| chunk.get("timings"))
+        .filter(|t| !t.is_null())
+    {
+        out["timings"] = timings.clone();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The done line's facts: only the tests name the type (the emitter matches the item).
+    use crate::anthropic::DoneFacts;
 
     #[test]
     fn checked_max_tokens_picks_the_first_non_zero() {
@@ -2043,5 +2367,226 @@ mod tests {
         // is left as sent rather than restored to a forgotten order.
         let ab = vec![tool_named("b"), tool_named("a")];
         assert_eq!(tool_names(&stable_tool_order(&mut cache, &ab)), want(&["b", "a"]));
+    }
+
+    // -- the service-item emitter (the port of serve/api/openai.py) ----------
+
+    fn done_facts(finish: &str) -> DoneFacts {
+        DoneFacts {
+            finish: finish.to_string(),
+            completion_tokens: 7,
+            reasoning_tokens: 3,
+            reused: Some(2),
+            prompt_tokens: 11,
+            stop_sequence: None,
+            timings: None,
+            reasoning_wrap_up: None,
+            tool_markup_retry: None,
+            unread_tool_markup: None,
+        }
+    }
+
+    #[test]
+    fn the_emitter_folds_a_run_into_openai_chunks() {
+        let mut emitter = Emitter::new("m", false, false);
+        let intro = emitter.start();
+        let Wire::Data(chunk) = &intro else {
+            panic!("the intro is a chunk")
+        };
+        assert_eq!(chunk["object"], json!("chat.completion.chunk"));
+        assert_eq!(
+            chunk["choices"][0]["delta"],
+            json!({ "role": "assistant", "content": "" })
+        );
+        assert_eq!(chunk["choices"][0]["finish_reason"], Value::Null);
+
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::content("hello".to_string())));
+        assert_eq!(folded.len(), 1);
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("a content delta is a chunk")
+        };
+        assert_eq!(chunk["choices"][0]["delta"], json!({ "content": "hello" }));
+
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::reasoning("hmm".to_string())));
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("a reasoning delta is a chunk")
+        };
+        assert_eq!(
+            chunk["choices"][0]["delta"],
+            json!({ "reasoning_content": "hmm" })
+        );
+
+        // The ping is the keep-alive beat: Python's handler writes the SSE comment when the
+        // chunk generator goes quiet; the service's Ping is that quiet beat.
+        assert_eq!(emitter.feed(&ServiceItem::Ping), vec![Wire::KeepAlive]);
+
+        // The done line: the finish reason and the usage totals, the reasoning tokens included.
+        let folded = emitter.feed(&ServiceItem::Done(done_facts("stop")));
+        assert_eq!(folded.len(), 1);
+        let Wire::Data(last) = &folded[0] else {
+            panic!("the finish is a chunk")
+        };
+        assert_eq!(last["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(
+            last["usage"],
+            json!({
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "prompt_tokens_details": { "cached_tokens": 2 },
+                "completion_tokens_details": { "reasoning_tokens": 3 },
+            })
+        );
+        assert!(last.get("timings").is_none());
+    }
+
+    #[test]
+    fn include_usage_moves_the_counts_to_their_own_chunk() {
+        let mut emitter = Emitter::new("m", true, false);
+        emitter.start();
+        let folded = emitter.feed(&ServiceItem::Done(done_facts("length")));
+        // The finish chunk carries no counts; the counts ride a chunk of their own.
+        assert_eq!(folded.len(), 2);
+        let Wire::Data(last) = &folded[0] else {
+            panic!("the finish is a chunk")
+        };
+        assert_eq!(last["choices"][0]["finish_reason"], json!("length"));
+        assert_eq!(last["usage"], Value::Null);
+        let Wire::Data(usage) = &folded[1] else {
+            panic!("the counts ride a chunk")
+        };
+        assert_eq!(usage["object"], json!("chat.completion.chunk"));
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["completion_tokens"], json!(7));
+        assert_eq!(usage["usage"]["completion_tokens_details"]["reasoning_tokens"], json!(3));
+    }
+
+    #[test]
+    fn streamed_tool_calls_finish_on_tool_calls() {
+        let mut emitter = Emitter::new("m", false, false);
+        emitter.start();
+        // A streamed tool call: its opening, then an argument piece, then the whole call.
+        let opening = ToolCall {
+            name: "get_weather".to_string(),
+            arguments: Default::default(),
+            id: "call_1".to_string(),
+        };
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::with_call(
+            EventKind::ToolStart,
+            String::new(),
+            Some(opening),
+        )));
+        assert_eq!(folded.len(), 1);
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("a tool opening is a chunk")
+        };
+        assert_eq!(
+            chunk["choices"][0]["delta"]["tool_calls"][0]["id"],
+            json!("call_1")
+        );
+        assert_eq!(
+            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"],
+            json!("get_weather")
+        );
+
+        let piece = ToolCall {
+            name: String::new(),
+            arguments: Default::default(),
+            id: "call_1".to_string(),
+        };
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::with_call(
+            EventKind::ToolArgs,
+            "{\"q\":".to_string(),
+            Some(piece),
+        )));
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("an argument piece is a chunk")
+        };
+        assert_eq!(
+            chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            json!("{\"q\":")
+        );
+
+        // The whole call does not stream again: the streamer already emitted its pieces.
+        let whole = ToolCall {
+            name: "get_weather".to_string(),
+            arguments: serde_json::Map::from_iter([("q".to_string(), json!("Oslo"))]),
+            id: "call_1".to_string(),
+        };
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::with_call(
+            EventKind::ToolCall,
+            String::new(),
+            Some(whole),
+        )));
+        assert!(folded.is_empty());
+
+        // The finish: the streamer emitted tool calls and the engine stopped, so the reply
+        // finished on tool calls — ToolStreamer::finish_reason, as the old direct path did.
+        let folded = emitter.feed(&ServiceItem::Done(done_facts("stop")));
+        let Wire::Data(last) = &folded[0] else {
+            panic!("the finish is a chunk")
+        };
+        assert_eq!(last["choices"][0]["finish_reason"], json!("tool_calls"));
+    }
+
+    #[test]
+    fn collect_builds_the_non_streaming_reply() {
+        let mut emitter = Emitter::new("m", false, false);
+        let mut wires = vec![emitter.start()];
+        wires.extend(emitter.feed(&ServiceItem::Event(OutEvent::content("hel".to_string()))));
+        wires.extend(emitter.feed(&ServiceItem::Event(OutEvent::content("lo".to_string()))));
+        wires.extend(emitter.feed(&ServiceItem::Event(OutEvent::reasoning("th".to_string()))));
+        // A keep-alive on the way: the collector drops it, as Python's openai_collect does.
+        wires.push(Wire::KeepAlive);
+        wires.extend(emitter.feed(&ServiceItem::Done(done_facts("stop"))));
+        let out = collect_completion(&wires);
+        assert_eq!(out["object"], json!("chat.completion"));
+        assert_eq!(out["choices"][0]["message"]["content"], json!("hello"));
+        assert_eq!(out["choices"][0]["message"]["reasoning_content"], json!("th"));
+        assert_eq!(out["choices"][0]["finish_reason"], json!("stop"));
+        assert_eq!(out["usage"]["completion_tokens"], json!(7));
+        assert_eq!(out["usage"]["prompt_tokens"], json!(11));
+        assert_eq!(out["usage"]["total_tokens"], json!(18));
+    }
+
+    #[test]
+    fn collect_merges_tool_calls_and_drops_an_unfinished_one() {
+        let piece = |delta: Value| {
+            Wire::Data(json!({
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "m",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": null }],
+            }))
+        };
+        let wires = vec![
+            piece(json!({ "tool_calls": [{ "index": 0, "id": "c1", "type": "function",
+                "function": { "name": "f", "arguments": "" } }] })),
+            piece(json!({ "tool_calls": [{ "index": 0,
+                "function": { "arguments": "{\"a\": 1}" } }] })),
+            // A second call the output ends inside: its arguments never close.
+            piece(json!({ "tool_calls": [{ "index": 1, "id": "c2", "type": "function",
+                "function": { "name": "g", "arguments": "{\"b\":" } }] })),
+            Wire::Data(json!({
+                "id": "x",
+                "object": "chat.completion.chunk",
+                "created": 0,
+                "model": "m",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3 },
+            })),
+        ];
+        let out = collect_completion(&wires);
+        let calls = out["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        // The whole call survives; the one the output ended inside is dropped.
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], json!("c1"));
+        assert_eq!(calls[0]["function"]["name"], json!("f"));
+        assert_eq!(calls[0]["function"]["arguments"], json!("{\"a\": 1}"));
+        assert_eq!(out["usage"]["total_tokens"], json!(3));
     }
 }
