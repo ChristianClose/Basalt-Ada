@@ -1,0 +1,52 @@
+name: ci
+
+# Continuous integration for the Rust server — the ci that release.yml runs before a release
+# (`gh workflow run ci.yml --ref main`): builds and tests serve-rs on Linux for every push to
+# main, every pull request, and on demand.
+#
+# Scope: serve-rs only. The C++ engine and the Python server are not built here. serve-rs is pure
+# Rust (axum, clap, tokio, reqwest over rustls; no CUDA and no system libraries) and its test suite
+# runs against doubles, so neither the engine binary nor a GPU is needed. The two `#[ignore]`d tests
+# are the engine-timing ones (tokenizer.rs and engine_solo.rs); they stay ignored here and run with
+# `cargo test -- --ignored` where an engine exists.
+#
+# Windows is deliberately absent: the crate does not build there yet. config_text.rs and
+# config_edit.rs import std::os::unix unguarded, and logbuf.rs, engine.rs and security.rs reach for
+# unix APIs (FromRawFd, dup, isatty, ExitStatusExt). A Windows leg belongs with that sweep, not
+# before it.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  serve-rs:
+    name: serve-rs (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The repository pins no rust version (no rust-toolchain.toml), so CI tracks stable, as a
+      # developer's own toolchain does.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: serve-rs
+
+      - name: Build (release)
+        run: cargo build --release --manifest-path serve-rs/Cargo.toml
+
+      - name: Test
+        run: cargo test --manifest-path serve-rs/Cargo.toml
