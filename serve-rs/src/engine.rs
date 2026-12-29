@@ -36,10 +36,10 @@ use tokio::sync::{mpsc, Mutex};
 
 use crate::engine_control::{
     classify_encode_line, encode_images_command, encode_video_command, monotonic_secs, EncodeLine,
-    EncodeOutcome, ENC_TIMEOUT_S, ENC_WAIT_FLOOR_S,
+    EncodeOutcome, QueueEmpty, ENC_TIMEOUT_S, ENC_WAIT_FLOOR_S,
 };
 use crate::engine_lines::engine_line;
-use crate::engine_run::{route, EngineProc, EngineRun, Route};
+use crate::engine_run::{route, EngineProc, EngineRun, QueueItem, Route};
 use crate::engine_slots::SlotState;
 use crate::engine_solo::{
     generate_once, SoloEngine, SoloFlow, SoloRequest, SoloFailure, SoloYield,
@@ -1149,6 +1149,67 @@ impl Engine {
                 // The reply loop, as `_vram_command`'s: every line until this command's reply, an `ERR`
                 // refusal, the engine's end, or the deadline. Lines that are not the reply (a late
                 // progress line, console output) are skipped, as Python skips what is not its answer.
+                //
+                // A batched engine gives its stdout a single owner: `feed_run_batched` locks
+                // `stdout_rx` for the engine's whole life and routes each answer to its queue —
+                // TRACE to `trace_q`, CACHE to `cache_q`, and the VRAM/TRIM family to the shared
+                // `lines` queue (Python's `_vram_command` reads `self.lines`; `trace` and
+                // `clear_cache` read their own queue). This exchange holds `request_lock`, so it is
+                // the only reader on that queue. A solo engine (no batch slots) has no lifetime
+                // reader, so it reads `stdout_rx` directly, below.
+                if self.batch() > 0 {
+                    let run = self.batch_run();
+                    let queue = if reply_prefix == TRACE_REPLY_PREFIX {
+                        Arc::clone(&run.queues().trace_q)
+                    } else if reply_prefix == CACHE_REPLY_PREFIX {
+                        Arc::clone(&run.queues().cache_q)
+                    } else {
+                        Arc::clone(&run.queues().lines)
+                    };
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout_s);
+                    loop {
+                        let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match queue.get_timeout(wait) {
+                            Ok(QueueItem::Line(text)) => {
+                                let trimmed = text.trim();
+                                if trimmed.starts_with(reply_prefix) {
+                                    return Ok(trimmed.to_string());
+                                }
+                                if let Some(message) = trimmed.strip_prefix(ERR_KEYWORD) {
+                                    let message = message.trim();
+                                    return Err(ControlFailure::Refused(
+                                        if message.is_empty() {
+                                            format!("the engine refused the {what} command")
+                                        } else {
+                                            message.to_string()
+                                        },
+                                    ));
+                                }
+                                // Not this command's reply: skip it, as Python skips what is not its
+                                // answer.
+                            }
+                            // The wake sentinel carries no line: re-check and keep waiting.
+                            Ok(QueueItem::Wake) => continue,
+                            // The engine ended without answering: `_vram_command`'s `EngineDied("the engine ended")`.
+                            Ok(QueueItem::Eof) => {
+                                return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                                    "the engine ended".to_string(),
+                                )));
+                            }
+                            Err(QueueEmpty) => {
+                                if retire_on_timeout {
+                                    self.retire(&format!("the {what} command timed out")).await;
+                                    return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                                        format!("the engine did not answer the {what} command"),
+                                    )));
+                                }
+                                return Err(ControlFailure::Timeout(format!(
+                                    "the engine did not answer the {what} command"
+                                )));
+                            }
+                        }
+                    }
+                }
                 let mut stdout_rx = self.stdout_rx.lock().await;
                 let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout_s);
                 loop {
@@ -2559,6 +2620,7 @@ impl Engine {
     }
 
     /// Ask the engine to end, then leave it to be reaped. Best-effort; used on shutdown.
+    #[allow(dead_code)] // staged: the server-exit lifecycle calls this once the handler's shutdown path is wired.
     pub async fn shutdown(&self) {
         {
             let mut stdin = self.stdin.lock().await;
@@ -2851,8 +2913,79 @@ async fn run_request(engine: &Engine, payload: &str, sender: mpsc::UnboundedSend
         }
     }
 
+    // A batched engine gives its stdout a single owner: `feed_run_batched` (spawned by `batch_run`)
+    // locks `stdout_rx` for the engine's whole life and routes every line into the shared run's
+    // queues — the control lines into the run's `lines` queue. This request reads its reply off that
+    // queue instead of `stdout_rx`; it holds `request_lock` for the whole exchange, so it is the only
+    // reader on the shared queue, exactly as a solo request is the only reader on stdout. A solo
+    // engine (no batch slots) has no lifetime reader, so it reads `stdout_rx` directly, below.
+    if engine.batch() > 0 {
+        let run = engine.batch_run();
+        let lines = Arc::clone(run.lines());
+        let engine = engine.clone();
+        // The run's queue is a blocking Condvar queue (Python's `queue.Queue`): read it on this
+        // worker, declared blocking, the way the service pipeline's blocking bridge does. The
+        // lifetime reader wakes a blocked `get` the moment it routes the reply in.
+        tokio::task::block_in_place(move || {
+            // Set once the client leaves mid-generation: STOP the engine and drain it to DONE instead
+            // of abandoning the generation (Python's `gen.close()`), so the next request does not have
+            // to wait for the tokens nobody is reading anymore.
+            let mut client_gone = false;
+            loop {
+                match lines.get() {
+                    QueueItem::Line(line) => {
+                        if let Some(token) = line.strip_prefix(TOKEN_PREFIX) {
+                            match token.trim().parse::<u32>() {
+                                Ok(id) => {
+                                    if client_gone {
+                                        continue; // draining an abandoned generation: drop the token
+                                    }
+                                    if sender.send(GenEvent::Token(id)).is_err() {
+                                        // The client left mid-generation. Mirror Python's `gen.close()`:
+                                        // STOP the engine and drain it to DONE before releasing the
+                                        // locks, so the next request does not wait for the abandoned
+                                        // generation.
+                                        client_gone = true;
+                                        tokio::runtime::Handle::current().block_on(engine.stop());
+                                    }
+                                }
+                                Err(_) => {
+                                    let _ = sender
+                                        .send(GenEvent::Err(format!("malformed token line: {line}")));
+                                    return;
+                                }
+                            }
+                        } else if line == DONE_KEYWORD || line.starts_with(&format!("{DONE_KEYWORD} ")) {
+                            let _ = sender.send(GenEvent::Done(parse_done(&line)));
+                            return;
+                        } else if let Some(message) = line.strip_prefix(ERR_KEYWORD) {
+                            let _ = sender.send(GenEvent::Err(message.trim().to_string()));
+                            return;
+                        }
+                        // `PT`/`PP`/`PL`/`RESUME`/`P` lines carry progress and cache figures that M1
+                        // does not use yet.
+                    }
+                    // The wake sentinel carries no line: re-check and keep waiting.
+                    QueueItem::Wake => continue,
+                    QueueItem::Eof => {
+                        let _ = sender.send(GenEvent::Err(
+                            "the engine closed its output mid-request".to_string(),
+                        ));
+                        return;
+                    }
+                }
+            }
+        });
+        return;
+    }
+
+    // A solo engine: no lifetime reader, so this request reads the engine's stdout directly.
     // This request already holds `request_lock`, so nothing else reads the engine's stdout.
     let mut stdout_rx = engine.stdout_rx.lock().await;
+    // Set once the client leaves mid-generation: STOP the engine and drain it to DONE instead of
+    // abandoning the generation (Python's `gen.close()`), so the next request does not have to
+    // wait for the tokens nobody is reading anymore.
+    let mut client_gone = false;
     loop {
         let line = match stdout_rx.recv().await {
             Some(EngineLine::Other(text)) => text,
@@ -2869,8 +3002,15 @@ async fn run_request(engine: &Engine, payload: &str, sender: mpsc::UnboundedSend
         if let Some(token) = line.strip_prefix(TOKEN_PREFIX) {
             match token.trim().parse::<u32>() {
                 Ok(id) => {
+                    if client_gone {
+                        continue; // draining an abandoned generation: drop the token
+                    }
                     if sender.send(GenEvent::Token(id)).is_err() {
-                        return; // the handler went away
+                        // The client left mid-generation. Mirror Python's `gen.close()`: STOP the
+                        // engine and drain it to DONE before releasing the locks, so the next
+                        // request does not wait for the abandoned generation.
+                        client_gone = true;
+                        engine.stop().await;
                     }
                 }
                 Err(_) => {
@@ -4803,5 +4943,146 @@ while True:
         assert_eq!(finish_reason("stop"), "stop");
         assert_eq!(finish_reason("cancel"), "stop");
         assert_eq!(finish_reason("error"), "stop");
+    }
+
+    // -----------------------------------------------------------------------
+    // Hang suspects: reproduction tests.
+    //
+    // Each test drives the production `Engine` over a python3 engine double and
+    // asserts the behaviour the Python reference has. On the current code the
+    // suspect is real, so the test FAILS (it reproduces the hang); once the
+    // defect is fixed the same assertion passes. Timeouts keep a genuine hang
+    // from wedging the suite.
+    // -----------------------------------------------------------------------
+
+    /// Suspect 1: on a batched engine the first batched request calls `batch_run`
+    /// (`engine.rs:2291`), which spawns `feed_run_batched` — the lifetime reader that
+    /// locks `stdout_rx` (`engine.rs:1004`) and holds it for the engine's whole life.
+    /// The chat path (`Engine::generate` -> `run_request`) locks `stdout_rx` too
+    /// (`engine.rs:2855`), so it queues behind the lifetime reader and the chat request
+    /// never yields an event: "one /v1/completions, then any /v1/chat/completions hangs
+    /// forever." The design note at `engine.rs:623-625` ("no contention") holds only for
+    /// the solo path, where `feed_run_stdout` releases stdout after each request. This
+    /// needs `batch() > 0`; the deployment's engine reports no `batch_slots` word, so on
+    /// it this is latent — but it is live on any batched engine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_batched_lifetime_reader_holds_stdout_so_a_chat_request_waits() {
+        let (double, _log) = batch_double(1, 100, 257);
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the batch-capable engine double starts and reports READY");
+        assert!(
+            engine.batch() > 0,
+            "the engine reports batch slots, so a request takes the batched path"
+        );
+
+        // The first batched request's `batch_run()` spawns the lifetime reader, which locks
+        // `stdout_rx` and drains it into the shared run for the engine's whole life.
+        let _run = engine.batch_run();
+        // Let the spawned reader task acquire `stdout_rx` before the chat request asks.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // The chat path locks `stdout_rx` at `engine.rs:2855`. The lifetime reader holds it,
+        // so `run_request` blocks and the request never yields a single event.
+        let mut receiver = engine.generate("GENT 1 8\n");
+        let outcome = tokio::time::timeout(Duration::from_millis(800), receiver.recv()).await;
+        assert!(
+            outcome.is_ok(),
+            "REPRO suspect 1: the chat request should yield an event, but it hangs — \
+             run_request is blocked on stdout_rx (engine.rs:2855), which the batched engine's \
+             lifetime reader (feed_run_batched, engine.rs:1004) holds for the engine's whole life"
+        );
+
+        engine.shutdown().await;
+    }
+
+    /// Suspect 3: a client that leaves mid-generation does not stop the engine. `run_request`
+    /// returns on the first send failure (`engine.rs:2872-2873`) "without touching the engine
+    /// further" — it never calls `Engine::stop` (`engine.rs:2555`) — so the abandoned generation
+    /// keeps running and the next request waits for it. Python's `gen.close()` STOPs the engine
+    /// and drains it to the DONE (`service_core.rs:1114-1115`); the Rust port drops that step.
+    /// The double logs every line its stdin receives, so the test checks directly whether a STOP
+    /// was sent after the client left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_leaves_mid_generation_does_not_stop_the_engine() {
+        let stem = format!("basalt_stop_double_{}", std::process::id());
+        let script_path = std::env::temp_dir().join(format!("{stem}.py"));
+        let log_path = std::env::temp_dir().join(format!("{stem}.log"));
+        let _ = std::fs::write(&log_path, "");
+        // A solo engine that streams 200 tokens one every 50ms and logs every stdin line, so the
+        // test can see whether the client leaving put a STOP on the engine's stdin.
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import sys
+import threading
+import time
+
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+LOG = "{log}"
+
+
+def log_line(text):
+    with open(LOG, "a") as handle:
+        handle.write(text + "\n")
+
+
+def generate():
+    for i in range(200):
+        print("T " + str(65 + i), flush=True)
+        time.sleep(0.05)
+    print("DONE 200 1 1.0 1.0 length 0 0 99", flush=True)
+
+
+started = [False]
+for raw in sys.stdin:
+    line = raw.strip()
+    log_line(line)
+    if line == "QUIT":
+        break
+    if line and not started[0]:
+        started[0] = True
+        threading.Thread(target=generate, daemon=True).start()
+"#,
+            log = log_path.display()
+        );
+        std::fs::write(&script_path, script).expect("writes the stop double");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
+                .expect("makes the stop double executable");
+        }
+
+        let engine =
+            start(&script_path, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+                .await
+                .expect("the stop double starts and reports READY");
+
+        // Start a chat request, read its first token, then leave: drop the receiver.
+        let mut receiver = engine.generate("GENT 1 200\n");
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .expect("the first token arrives within the timeout")
+            .expect("the request yields an event");
+        assert!(
+            matches!(first, GenEvent::Token(_)),
+            "the request streams a token before the client leaves"
+        );
+        drop(receiver);
+
+        // The engine keeps generating; give run_request a moment to notice the closed channel.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let stdin_log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            stdin_log.lines().any(|line| line.trim() == "STOP"),
+            "REPRO suspect 3: the client leaving should STOP the engine (Python's gen.close()), \
+             but the engine's stdin never received a STOP — run_request returned without touching \
+             the engine, so the next request waits for the abandoned generation. stdin saw: \
+             {stdin_log:?}"
+        );
+
+        engine.shutdown().await;
     }
 }

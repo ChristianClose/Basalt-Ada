@@ -26,6 +26,7 @@ use crate::service_core::{CoreTokenizer, LoadKind, Outcome, ServiceCore};
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
 use crate::service_run::{ReqPrompt, ServiceFlow};
+use crate::service_turn::TurnWait;
 use crate::service_status::{KvCell, SlotStats};
 use crate::telemetry::Telemetry;
 use crate::text::{ControlSource, DetokSource};
@@ -541,21 +542,24 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         // fills the rest of the context, read off the engine the way the handler reads
         // `svc.engine.max_context` / `known_ctx`, and the cap is clipped to the room the context leaves
         // when it is unset or the server clamps (`svc.fit_max_tokens`).
-        let mut core = self.core.lock().unwrap();
-        let mut max_new = args.max_tokens;
-        let unset = max_new <= 0;
-        let mut ctx = core.engine.max_context();
-        if ctx == 0 {
-            ctx = core.engine.known_ctx();
-        }
-        if unset {
-            max_new = if ctx > 0 {
-                (ctx as i64 - crate::errors::CTX_SLACK).max(0)
-            } else {
-                4096
-            };
-        }
-        let clip = unset || core.fit_max_tokens;
+        let (max_new, clip, tok) = {
+            let core = self.core.lock().unwrap();
+            let mut max_new = args.max_tokens;
+            let unset = max_new <= 0;
+            let mut ctx = core.engine.max_context();
+            if ctx == 0 {
+                ctx = core.engine.known_ctx();
+            }
+            if unset {
+                max_new = if ctx > 0 {
+                    (ctx as i64 - crate::errors::CTX_SLACK).max(0)
+                } else {
+                    4096
+                };
+            }
+            let clip = unset || core.fit_max_tokens;
+            (max_new, clip, core.tok.clone())
+        };
         // Python's `PromptText(tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
         // clip=...)`: the raw prompt as the text, the suffix as the tail the engine reads after it.
         let text = if args.suffix.is_empty() {
@@ -564,7 +568,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
             format!("{}{}", args.prompt, args.suffix)
         };
         let mut prompt_text = PromptText::new(
-            Box::new(core.tok.clone()),
+            Box::new(tok),
             text,
             Vec::new(),
             args.suffix.clone(),
@@ -583,7 +587,57 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
             live: args.live,
             pin_session: args.pin_session,
         };
-        core.run_raw(req, emit)
+
+        // ── The phased raw run (hang suspect 2's fix): the core's mutex is held only for the
+        // phases that write its plain fields — the setup, the admission and the settle. The two
+        // blocking phases run without it: the turn wait (`wait_turn_shared`) and the engine
+        // generation (`RawRun::generate`). A status reader therefore never queues behind a
+        // running generation, and — the subtlety the naive release-around-the-generation would
+        // miss — a second request's turn wait can poll the FIFO while a first request generates,
+        // instead of holding the mutex the first request's settle needs to give the turn back.
+        let mut run = match self.core.lock().unwrap().run_raw_begin(req) {
+            Ok(run) => run,
+            Err(e) => return Err(e),
+        };
+
+        // The turn wait, without the lock: the Cancelled/Closed exits' `unqueue` re-locks the
+        // core briefly through this closure.
+        let core = Arc::clone(&self.core);
+        let turn = run.wait_turn_shared(&mut |key: usize| core.lock().unwrap().unqueue(key));
+        match turn {
+            TurnWait::Acquired(guard) => run.adopt_turn(guard),
+            TurnWait::Cancelled => {
+                // Cancelled while queued: a minimal cancel-done, no settle (service_raw.py:60-66).
+                let _ = emit(RawItem::Done(run.cancelled_done()));
+                // The outer `finally` (service_raw.py:251-253) unlinks on every exit path.
+                run.unlink_emb();
+                return Ok(());
+            }
+            TurnWait::Closed => {
+                // The consumer closed us at a ping: unqueued, the request ends (GeneratorExit).
+                run.unlink_emb();
+                return Ok(());
+            }
+        }
+
+        // The admission (dequeue + ensure_loaded + the status registration), under the lock.
+        self.core.lock().unwrap().run_raw_admit(&mut run);
+
+        // The generation, without the lock: status readers run while it blocks.
+        let gen = run.generate(emit);
+
+        // The settle, under the lock; the turn is given back there, after the settle has mirrored
+        // into the shared status, so the next request's registration lands after this one's.
+        let settle = self.core.lock().unwrap().run_raw_settle(&mut run, gen);
+        // The consumer left: wind down without emitting Done (service_raw.py:226-228).
+        if settle.disconnected {
+            return Ok(());
+        }
+        if let Some(e) = settle.body_err {
+            return Err(e);
+        }
+        run.emit_tail(emit);
+        Ok(())
     }
 }
 
@@ -847,5 +901,170 @@ mod tests {
         assert_eq!(v1["model"], "m");
         assert_eq!(v1["loaded"], true, "an awake engine is loaded");
         assert!(v1.get("concurrency").is_some());
+    }
+
+    // -----------------------------------------------------------------------
+    // Hang suspect 2: reproduction test.
+    // -----------------------------------------------------------------------
+
+    /// An engine whose generation blocks until the test releases it — stands in for a long
+    /// generation so a test can observe what `run_raw` holds while one is in flight.
+    struct GatedEngine {
+        gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+    impl EngineFacts for GatedEngine {
+        fn max_context(&self) -> u64 {
+            200000
+        }
+        fn generate(
+            &self,
+            _pass: &mut crate::service_core::EnginePass<'_>,
+            _emit: &mut dyn FnMut(crate::engine_solo::SoloYield) -> crate::engine_solo::SoloFlow,
+        ) -> Result<(), crate::engine_solo::SoloFailure> {
+            // Block until the test releases, standing in for a long generation.
+            let release = self.gate.lock().unwrap().take();
+            if let Some(release) = release {
+                let _ = release.recv();
+            }
+            Ok(())
+        }
+    }
+
+    /// Suspect 2: `ServiceUnit::run_raw` locks the core mutex (`service_unit.rs:544`) and holds
+    /// it across the whole generation (`core.run_raw` at `:586`), so a status read that needs the
+    /// core — a concurrent `/v1/models` or `/status` poll — blocks until the generation ends. With
+    /// more concurrent polls than the CPU count this queues the whole server. The test drives one
+    /// generation (blocked inside the engine) and checks whether a status read completes while it
+    /// runs. On the current code the read blocks, so the test FAILS (it reproduces the hang).
+    #[test]
+    fn a_running_generation_holds_the_core_mutex_so_status_reads_block() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let engine: Arc<dyn EngineFacts> = Arc::new(GatedEngine {
+            gate: Mutex::new(Some(release_rx)),
+        });
+        let unit = Arc::new(ServiceUnit::new(core_for(engine), None));
+
+        // Drive one raw generation on a background thread: it locks the core and blocks inside
+        // the engine's generate — the "long /v1/completions" of the suspect.
+        let runner = Arc::clone(&unit);
+        let generation = std::thread::spawn(move || {
+            let args = RawRunArgs {
+                prompt: "Tell me a story.".to_string(),
+                suffix: String::new(),
+                max_tokens: 8,
+                sampling: serde_json::Value::Null,
+                session: None,
+                pin_session: false,
+                cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+                live: None,
+            };
+            runner.run_raw(args, &mut |_item| ServiceFlow::Continue)
+        });
+
+        // Let the generation lock the core and block inside the engine.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // A status read needs the core (the "concurrent status poll"). Run it on a thread and
+        // give it a bounded wait: with the defect it blocks behind the core mutex.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&unit);
+        let status = std::thread::spawn(move || {
+            let _ = reader.status_body();
+            let _ = done_tx.send(());
+        });
+        let status_completed = done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+
+        // Clean up: release the generation, then reap both threads.
+        release_tx.send(()).expect("the test releases the generation");
+        let _ = generation.join().expect("the generation thread completes");
+        let _ = status.join().expect("the status thread completes");
+
+        assert!(
+            status_completed,
+            "REPRO suspect 2: a status read should not block behind a running generation, but \
+             run_raw holds the core mutex (service_unit.rs:544) across the whole generation \
+             (core.run_raw at :586), so the read waits for it"
+        );
+    }
+
+    /// Suspect 2's deadlock shape, two requests: a single-stream engine whose first request's
+    /// gated generation holds the FIFO turn, and a second request queued behind it. The second
+    /// request's turn wait must poll the FIFO WITHOUT the core's mutex — if it held the lock
+    /// (the naive release-around-the-generation fix), the first request's settle could never
+    /// re-take the lock to give the turn back, and the two would hang forever. The test releases
+    /// the first generation and checks the second request completes; a status read runs while
+    /// both are in flight, so the core's mutex must be free throughout.
+    #[test]
+    fn two_concurrent_requests_neither_turn_wait_nor_generation_holds_the_core_mutex() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let engine: Arc<dyn EngineFacts> = Arc::new(GatedEngine {
+            gate: Mutex::new(Some(release_rx)),
+        });
+        let unit = Arc::new(ServiceUnit::new(core_for(engine), None));
+
+        let raw_args = |prompt: &str| RawRunArgs {
+            prompt: prompt.to_string(),
+            suffix: String::new(),
+            max_tokens: 8,
+            sampling: serde_json::Value::Null,
+            session: None,
+            pin_session: false,
+            cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+            live: None,
+        };
+
+        // Request A: its gated generation holds the FIFO turn while it runs. The result rides a
+        // channel so a stuck A fails the test instead of hanging it.
+        let (a_done_tx, a_done_rx) = std::sync::mpsc::channel();
+        let runner = Arc::clone(&unit);
+        let a = std::thread::spawn(move || {
+            let result = runner.run_raw(raw_args("A."), &mut |_item| ServiceFlow::Continue);
+            let _ = a_done_tx.send(result.is_ok());
+        });
+        // Let A lock the core, queue, take the turn and block inside the engine.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // Request B: queued behind A's turn. Its turn wait must not hold the core's mutex, or A's
+        // settle (which needs the lock to give the turn back) would never run.
+        let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+        let runner = Arc::clone(&unit);
+        let b = std::thread::spawn(move || {
+            let result = runner.run_raw(raw_args("B."), &mut |_item| ServiceFlow::Continue);
+            let _ = b_done_tx.send(result.is_ok());
+        });
+        // Let B reach its turn wait, polling the FIFO A holds.
+        std::thread::sleep(Duration::from_millis(150));
+
+        // A status read while both are in flight: the core's mutex must be free.
+        let (status_done_tx, status_done_rx) = std::sync::mpsc::channel();
+        let reader = Arc::clone(&unit);
+        let status = std::thread::spawn(move || {
+            let _ = reader.status_body();
+            let _ = status_done_tx.send(());
+        });
+        let status_completed = status_done_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+
+        // Release A's generation; A settles and gives the turn back, B takes it and runs (the
+        // gate is already taken, so B's generation returns at once).
+        release_tx.send(()).expect("the test releases the generation");
+        let a_ok = a_done_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+        let b_ok = b_done_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+        let _ = status.join();
+        let _ = a.join();
+        let _ = b.join();
+
+        assert!(status_completed, "a status read must not block behind the queued pair");
+        assert!(
+            a_ok,
+            "REPRO suspect 2 (two-request shape): request A must complete once its generation \
+             is released — its settle needs the core's mutex, which request B's turn wait must \
+             not be holding while it polls the FIFO"
+        );
+        assert!(
+            b_ok,
+            "REPRO suspect 2 (two-request shape): request B's turn wait must complete once A \
+             gives the turn back — with the core's mutex held across the turn wait, B polls the \
+             FIFO while holding the lock and A's settle deadlocks against it"
+        );
     }
 }

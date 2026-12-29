@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
-use crate::service_core::{CoreTokenizer, ServiceCore, QUEUE_BEAT_S};
+use crate::service_core::{CoreTokenizer, EngineFacts, ServiceCore, QUEUE_BEAT_S};
 use crate::text::{ControlSource, DetokSource};
 
 /// Python's `self.fifo = threading.Lock()`: the single turn of a single-stream engine. The
@@ -294,23 +294,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         keepalive: &mut dyn FnMut() -> bool,
         beat: Duration,
     ) -> GateEnd {
-        loop {
-            // Python checks the queue under the condition, waits, then checks again; only between
-            // the checks does it read the cancel and send the keep-alive.
-            if self.vram_cv.queued().is_none() {
-                return GateEnd::Open;
-            }
-            let _ = self.vram_cv.wait(beat);
-            if self.vram_cv.queued().is_none() {
-                return GateEnd::Open;
-            }
-            if cancel() {
-                return GateEnd::Cancelled;
-            }
-            if !keepalive() {
-                return GateEnd::Closed;
-            }
-        }
+        vram_gate_on(&self.vram_cv, cancel, keepalive, beat)
     }
 
     /// Python's `ServiceTurn._unqueue`: the request is no longer waiting.
@@ -347,47 +331,107 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         keepalive: &mut dyn FnMut() -> bool,
         beat: Duration,
     ) -> TurnWait {
-        match self.vram_gate_beat(cancel, keepalive, beat) {
-            GateEnd::Open => {}
-            GateEnd::Cancelled => {
-                self.unqueue(wait_key);
-                return TurnWait::Cancelled;
-            }
-            GateEnd::Closed => {
-                self.unqueue(wait_key);
-                return TurnWait::Closed;
-            }
+        let vram_cv = Arc::clone(&self.vram_cv);
+        let fifo = Arc::clone(&self.fifo);
+        let engine = Arc::clone(&self.engine);
+        wait_turn_on(
+            &vram_cv,
+            &fifo,
+            &*engine,
+            wait_key,
+            cancel,
+            keepalive,
+            beat,
+            &mut |key: usize| self.unqueue(key),
+        )
+    }
+}
+
+/// Python's `ServiceTurn._vram_gate` over an explicit [`VramQueue`]: the lock-free shape the raw
+/// run's turn wait uses (hang suspect 2 — the turn wait must not hold the core's mutex, or a
+/// running generation's settle could never re-take it to give the FIFO turn back). The method's
+/// [`ServiceCore::vram_gate_beat`] delegates here.
+fn vram_gate_on(
+    vram_cv: &VramQueue,
+    cancel: &dyn Fn() -> bool,
+    keepalive: &mut dyn FnMut() -> bool,
+    beat: Duration,
+) -> GateEnd {
+    loop {
+        // Python checks the queue under the condition, waits, then checks again; only between
+        // the checks does it read the cancel and send the keep-alive.
+        if vram_cv.queued().is_none() {
+            return GateEnd::Open;
         }
-        // Batch slots run requests concurrently, so no FIFO.
-        if self.engine.batch() > 0 {
-            return TurnWait::Acquired(None);
+        let _ = vram_cv.wait(beat);
+        if vram_cv.queued().is_none() {
+            return GateEnd::Open;
         }
-        // A request waiting for the single turn sends a keep-alive now and then, so a client with
-        // a stream idle timeout does not abort a healthy queued request; one that left while
-        // queued gives its place up.
-        let mut got = false;
-        let mut guard: Option<FifoGuard> = None;
-        while !got && !cancel() {
-            if self.fifo.acquire_timeout(beat) {
-                got = true;
-                guard = Some(FifoGuard::new(self.fifo.clone()));
-            } else if cancel() {
-                break;
-            } else if !keepalive() {
-                // Python's GeneratorExit out of the ping: the consumer closed us; no longer queued.
-                self.unqueue(wait_key);
-                return TurnWait::Closed;
-            }
+        if cancel() {
+            return GateEnd::Cancelled;
         }
-        if !got || cancel() {
-            // Cancellation may win while the FIFO is acquired: the guard's drop releases it
-            // (Python's `turn.close()` running the registered release).
-            drop(guard);
-            self.unqueue(wait_key);
+        if !keepalive() {
+            return GateEnd::Closed;
+        }
+    }
+}
+
+/// Python's `ServiceTurn._wait_turn` over an explicit state: the lock-free shape the raw run
+/// uses to wait for its turn without holding the core's mutex (hang suspect 2 — a status reader
+/// must not queue behind a request waiting for the FIFO, and a second request's turn wait must
+/// be able to poll while a first request generates). `unqueue` is called on the
+/// Cancelled/Closed paths exactly where the method's `self.unqueue` was; its caller re-locks the
+/// core briefly for it. [`ServiceCore::wait_turn_beat`] delegates here.
+pub fn wait_turn_on(
+    vram_cv: &VramQueue,
+    fifo: &Arc<Fifo>,
+    engine: &dyn EngineFacts,
+    wait_key: usize,
+    cancel: &dyn Fn() -> bool,
+    keepalive: &mut dyn FnMut() -> bool,
+    beat: Duration,
+    unqueue: &mut dyn FnMut(usize),
+) -> TurnWait {
+    match vram_gate_on(vram_cv, cancel, keepalive, beat) {
+        GateEnd::Open => {}
+        GateEnd::Cancelled => {
+            unqueue(wait_key);
             return TurnWait::Cancelled;
         }
-        TurnWait::Acquired(guard)
+        GateEnd::Closed => {
+            unqueue(wait_key);
+            return TurnWait::Closed;
+        }
     }
+    // Batch slots run requests concurrently, so no FIFO.
+    if engine.batch() > 0 {
+        return TurnWait::Acquired(None);
+    }
+    // A request waiting for the single turn sends a keep-alive now and then, so a client with
+    // a stream idle timeout does not abort a healthy queued request; one that left while
+    // queued gives its place up.
+    let mut got = false;
+    let mut guard: Option<FifoGuard> = None;
+    while !got && !cancel() {
+        if fifo.acquire_timeout(beat) {
+            got = true;
+            guard = Some(FifoGuard::new(Arc::clone(fifo)));
+        } else if cancel() {
+            break;
+        } else if !keepalive() {
+            // Python's GeneratorExit out of the ping: the consumer closed us; no longer queued.
+            unqueue(wait_key);
+            return TurnWait::Closed;
+        }
+    }
+    if !got || cancel() {
+        // Cancellation may win while the FIFO is acquired: the guard's drop releases it
+        // (Python's `turn.close()` running the registered release).
+        drop(guard);
+        unqueue(wait_key);
+        return TurnWait::Cancelled;
+    }
+    TurnWait::Acquired(guard)
 }
 
 #[cfg(test)]
