@@ -967,6 +967,196 @@ mod queue_wait_tests {
     }
 }
 
+#[cfg(test)]
+mod disconnect_tests {
+    use super::*;
+    use crate::router::RouterConfig;
+    use std::time::Duration;
+
+    /// A unit whose raw run blocks until its cancel is set — the shape a real generation takes once
+    /// a reply is under way. It flags when it starts and when it ends, and records whether it saw
+    /// the cancel, so a handler test can drive it without channels: the unit must be `Send + Sync`,
+    /// and `std::sync::mpsc::Sender` is not `Sync`.
+    struct CancelUnit {
+        entered: Arc<AtomicBool>,
+        saw_cancel: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+    }
+
+    impl RouterUnit for CancelUnit {
+        fn model(&self) -> String {
+            "m".to_string()
+        }
+        fn gpu_indices(&self) -> Option<Vec<i64>> {
+            None
+        }
+        fn gpu_index(&self) -> Option<i64> {
+            None
+        }
+        fn vision_card(&self) -> Option<i64> {
+            None
+        }
+        fn reading(&self) -> usize {
+            0
+        }
+        fn expected_slots(&self) -> Option<usize> {
+            None
+        }
+        fn batch(&self) -> usize {
+            0
+        }
+        fn load(&self) -> Result<(), ServerFailure> {
+            Ok(())
+        }
+        fn stop(&self) {}
+        fn run_raw(
+            &self,
+            args: RawRunArgs,
+            emit: &mut dyn FnMut(RawItem) -> ServiceFlow,
+        ) -> Result<(), SoloFailure> {
+            self.entered.store(true, Ordering::SeqCst);
+            // A real generation ends at its next cancel check; this one checks every 10 ms and gives
+            // up after 400 beats (4 s) so a regression fails instead of hanging.
+            let mut beats = 0;
+            while !args.cancel.is_set() && beats < 400 {
+                std::thread::sleep(Duration::from_millis(10));
+                beats += 1;
+            }
+            self.saw_cancel.store(args.cancel.is_set(), Ordering::SeqCst);
+            let _ = emit(RawItem::Done(RawDone {
+                finish: if args.cancel.is_set() {
+                    "cancel".to_string()
+                } else {
+                    "length".to_string()
+                },
+                completion_tokens: 0,
+                reused: 0,
+                timings: None,
+                prompt_tokens: 0,
+                stop_sequence: None,
+            }));
+            self.done.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// The disconnect at the handler level. The `/completions` handler runs the generation on the
+    /// blocking pool through [`run_unless_dropped`]; a client that leaves drops the handler future,
+    /// which sets the run's cancel and ends it, and the run's [`TurnGuard`] then releases the model's
+    /// turn for the next request. Replace the `run_unless_dropped(...)` call with the old inline
+    /// `blocking(...)` and nothing sets the cancel on the drop: the run never sees it, and this test
+    /// fails. (The sibling `wait_for_turn_async` call sites are covered by `queue_wait_tests`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_the_completions_handler_cancels_the_run_and_releases_its_turn() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let unit: Arc<dyn RouterUnit> = Arc::new(CancelUnit {
+            entered: Arc::clone(&entered),
+            saw_cancel: Arc::clone(&saw_cancel),
+            done: Arc::clone(&done),
+        });
+
+        let config = RouterConfig {
+            max_queue: 8,
+            ..RouterConfig::default()
+        };
+        let router = Router::new(vec![Arc::clone(&unit)], config).expect("one model builds a router");
+        let state = Arc::new(AppState {
+            models: vec![crate::ModelInfo {
+                name: "m".into(),
+                max_context: 4096,
+            }],
+            engines: vec![],
+            tokenizers: vec![],
+            router: Arc::clone(&router),
+            grammar: crate::GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            logs: Arc::new(crate::logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            config_text: None,
+            settings_view: None,
+        });
+
+        // The handler, wrapped in the timeout that stands in for the client leaving: it drops the
+        // handler future 100 ms in, as a disconnecting client does.
+        let handle = tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                completions(
+                    State(state),
+                    HeaderMap::new(),
+                    Bytes::from(r#"{"model":"m","prompt":"hi"}"#),
+                ),
+            )
+            .await
+        });
+
+        // Wait for the handler to take the model's turn and enter the run.
+        let mut waited = 0;
+        while !entered.load(Ordering::SeqCst) && waited < 600 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the handler enters the run within 3 s"
+        );
+
+        // The next request's turn queues behind the one the handler holds.
+        let next_turn = router.join(
+            &unit,
+            &JoinOpts {
+                generation: true,
+                ..JoinOpts::default()
+            },
+        );
+        assert!(
+            matches!(router.wait(&next_turn, Some(0.0)), Ok(false)),
+            "the next turn queues behind the handler's turn"
+        );
+
+        // The client leaves: the timeout drops the handler, which must cancel the run.
+        let outcome = handle.await.expect("the handler task finishes");
+        assert!(
+            outcome.is_err(),
+            "the handler future was dropped by the timeout (the disconnect)"
+        );
+
+        // The run ends because the cancel was set, not because it ran out of beats.
+        let mut waited = 0;
+        while !done.load(Ordering::SeqCst) && waited < 600 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        assert!(done.load(Ordering::SeqCst), "the run ended after the drop");
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "the run ended because cancel was set, not because it ran out of beats"
+        );
+
+        // The cancelled run released the model's turn: the queued next turn got it.
+        let mut granted = false;
+        let mut waited = 0;
+        while waited < 600 {
+            if matches!(router.wait(&next_turn, Some(0.0)), Ok(true)) {
+                granted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        router.leave(&next_turn);
+        router.stop();
+        assert!(
+            granted,
+            "the cancelled run released the turn for the next request"
+        );
+    }
+}
+
 /// The status, the error body's `error` and whether the answer carries Retry-After that a lifecycle
 /// failure earns (Python's `do_POST`'s except clauses, handler.py:846-879, and `_queue_refused`):
 /// a full queue is a 429 with a `rate_limit_error`, a queue that ran out a 503, a busy model a 409,
