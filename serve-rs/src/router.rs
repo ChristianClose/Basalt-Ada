@@ -3950,7 +3950,14 @@ fn run_worker(this: &Arc<Router>) {
                 if state.stopping {
                     return;
                 }
-                if let Some((head, victims)) = state.next_swap() {
+                let step = state.next_swap();
+                // `next_swap` promotes the queued turns of already-loaded models through
+                // `grant_batch`, which sits on `RouterState` and cannot reach the condvar;
+                // Python's `_grant_batch` notifies inside itself (router.py:820). Wake those
+                // waiters here, where the condvar is, so a promoted turn is noticed at once
+                // instead of at the next poll beat (`TURN_POLL_S`).
+                this.cv.notify_all();
+                if let Some((head, victims)) = step {
                     let from = if victims.is_empty() {
                         None
                     } else {
@@ -5307,6 +5314,80 @@ mod tests {
         h.router.leave(&waiting);
         assert_eq!(queued_count(&h), 0);
         assert_eq!(waiting.live.lock().unwrap().state, TurnState::Left);
+    }
+
+    #[test]
+    fn a_promoted_waiter_is_woken_by_the_grant_itself() {
+        // 5.2: when a running turn leaves, the worker promotes the queued turn through
+        // `next_swap` -> `grant_batch`. Python's `_grant_batch` notifies inside itself
+        // (router.py:820), so the promoted request's waiter wakes at once. Rust's
+        // `grant_batch` sits on `RouterState`, which cannot reach the condvar, so its caller
+        // must notify; when the worker does not, the waiter only notices at its next poll
+        // beat. Whether the leaving turn's own notify happens to wake the waiter before the
+        // worker grants is scheduling-dependent, so one sample proves little: run several
+        // promote cycles and require every one to wake promptly.
+        let samples = 7usize;
+        let waiter_settle = std::time::Duration::from_millis(50);
+        let main_settle = std::time::Duration::from_millis(90);
+        let wait_poll = 0.6f64;
+        let prompt_latency = std::time::Duration::from_millis(300);
+
+        for cycle in 0..samples {
+            let a = fake("A");
+            let config = RouterConfig {
+                // A generation then waits for a slot instead of always finding one, so the
+                // second turn genuinely queues behind the first (Python's `max_queue`).
+                max_queue: 8,
+                ..RouterConfig::default()
+            };
+            let h = worker_harness(&[a.clone()], config);
+            let unit = as_unit(&a);
+
+            // The first generation takes the model's only slot; the second queues behind it.
+            let first = h.router.join(&unit, &generation_opts(None, ""));
+            assert!(
+                h.router.wait(&first, Some(0.0)).unwrap(),
+                "cycle {cycle}: the first turn is granted"
+            );
+            let second = h.router.join(&unit, &generation_opts(None, ""));
+            assert!(
+                !h.router.wait(&second, Some(0.0)).unwrap(),
+                "cycle {cycle}: the second turn queues behind the first"
+            );
+
+            // The waiter blocks the way the handler's does, on a poll it would otherwise sit on.
+            let t0 = std::time::Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let router = Arc::clone(&h.router);
+            let turn = Arc::clone(&second);
+            let waiter = std::thread::spawn(move || {
+                // Settle into the wait before the slot frees, so the grant is what wakes it.
+                std::thread::sleep(waiter_settle);
+                let granted = router.wait(&turn, Some(wait_poll));
+                tx.send((granted, t0.elapsed())).unwrap();
+            });
+
+            // The running turn ends; the worker must promote the queued turn and wake its waiter.
+            std::thread::sleep(main_settle);
+            let left_at = t0.elapsed();
+            h.router.leave(&first);
+
+            let (granted, returned_at) = rx.recv().expect("the waiter returns");
+            waiter.join().unwrap();
+            let latency = returned_at.saturating_sub(left_at);
+
+            assert!(
+                matches!(granted, Ok(true)),
+                "cycle {cycle}: the queued turn is granted"
+            );
+            assert!(
+                latency < prompt_latency,
+                "cycle {cycle}: the grant woke the waiter promptly ({latency:?}), not at the next poll beat"
+            );
+
+            h.router.leave(&second);
+            h.router.stop();
+        }
     }
 
     #[test]
