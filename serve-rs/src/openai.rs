@@ -52,6 +52,7 @@ use crate::{AppState, ModelInfo};
 
 /// The engine rejects `prompt + max_new + CTX_SLACK > context`; the slack leaves room for the engine's own
 /// bookkeeping. Mirrors `CTX_SLACK` in `serve/prompt.py`.
+#[allow(dead_code)] // duplicate of errors::CTX_SLACK; the old responses.rs was its last user.
 pub(crate) const CTX_SLACK: u64 = 8;
 /// How many hex characters of a UUIDv4 form the completion id (`chatcmpl-<24 hex>`), matching
 /// `uuid.uuid4().hex[:24]` in `serve/api/openai.py`.

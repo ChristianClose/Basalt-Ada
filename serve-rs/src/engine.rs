@@ -95,6 +95,7 @@ const STOP_TOKEN: &str = "stop";
 /// The command that asks the engine to end.
 const QUIT_COMMAND: &str = "QUIT\n";
 /// The command that asks the engine to end the request in flight.
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 const STOP_COMMAND: &str = "STOP\n";
 
 /// The silence allowance, seconds: how long a request waits for the engine's next line before the
@@ -110,6 +111,7 @@ const ENGINE_LINE_CHANNEL_CAPACITY: usize = 64;
 const PENALTY_LAST_N_DEFAULT: i64 = 64;
 
 /// Prefix of a token line (`T <id>`).
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 const TOKEN_PREFIX: &str = "T ";
 /// The keyword that ends a generation successfully (`DONE ...`).
 const DONE_KEYWORD: &str = "DONE";
@@ -483,6 +485,7 @@ pub fn build_ids_payload(
 /// What the engine reported on a `DONE` line. Mirrors the fields `ProcessEngine` reads out of the DONE
 /// line in `serve/engine/process.py` (the generation count, the prompt token count, and the two timings);
 /// `finish` is the engine's own stop reason, mapped to an OpenAI `finish_reason` by [`finish_reason`].
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DoneInfo {
     pub generated: u32,
@@ -497,6 +500,7 @@ pub struct DoneInfo {
 /// The trailing fields (draft acceptances, cache hits, file reads, offload and window figures) are
 /// monitoring-only and are not parsed here. A missing or unparseable field reads as zero/empty rather than
 /// failing the request, matching the defensive indexing in `_parse_done`.
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 pub fn parse_done(line: &str) -> DoneInfo {
     let fields: Vec<&str> = line.split_whitespace().collect();
     let number_at = |index: usize| -> Option<f64> { fields.get(index)?.parse().ok() };
@@ -523,6 +527,7 @@ pub fn finish_reason(finish: &str) -> &'static str {
 /// An event produced while the engine answers a GENT request. The handler consumes these: a blocking
 /// handler collects [`GenEvent::Token`]s until [`GenEvent::Done`]; a streaming handler forwards each token
 /// as it arrives.
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 #[derive(Debug)]
 pub enum GenEvent {
     /// One generated token id, in order.
@@ -2607,6 +2612,7 @@ impl Engine {
     /// [`GenEvent::Token`]s as they arrive, then exactly one [`GenEvent::Done`] or [`GenEvent::Err`].
     /// Dropping the receiver early (a client that left) stops the events but lets the engine finish; the
     /// lock is released as soon as the engine reports DONE or ERR.
+    #[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
     pub fn generate(&self, payload: &str) -> mpsc::UnboundedReceiver<GenEvent> {
         let engine = self.clone();
         let payload = payload.to_string();
@@ -2620,6 +2626,7 @@ impl Engine {
     /// Ask the engine to end the request in flight (best-effort; a no-op if the engine ignores STOP).
     ///
     /// Takes only the stdin lock, so it reaches the engine even while a generation holds the read loop.
+    #[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
     pub async fn stop(&self) {
         let mut stdin = self.stdin.lock().await;
         let _ = stdin.write_all(STOP_COMMAND.as_bytes()).await;
@@ -2901,6 +2908,7 @@ impl VisionEngine for Engine {
 /// stdin is locked only for the brief payload write, so [`Engine::stop`] and shutdown stay reachable while
 /// the read loop runs. The sender is the request's event channel; a send failure means the handler went
 /// away (the client left), and the exchange ends without touching the engine further.
+#[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
 async fn run_request(engine: &Engine, payload: &str, sender: mpsc::UnboundedSender<GenEvent>) {
     let _request_guard = engine.request_lock.lock().await;
 
