@@ -831,9 +831,19 @@ impl EngineProc for EngineChildProc {
             .block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) })
     }
 
+    /// Ends the child without ever blocking: `start_kill` is itself non-blocking, so the only thing
+    /// that could wait is the child lock. Unlike the sync-only queries around it, this is also
+    /// called from async tasks (the stdout feeders end a wedged engine on a fatal verifier line),
+    /// where `Handle::block_on` panics with "cannot start a runtime from within a runtime". If the
+    /// lock is held (e.g. by a `wait`), the kill is handed to a task that takes it when it frees up.
     fn terminate(&self) {
-        tokio::runtime::Handle::current().block_on(async {
-            let _ = self.child.lock().await.start_kill();
+        if let Ok(mut child) = self.child.try_lock() {
+            let _ = child.start_kill();
+            return;
+        }
+        let child = Arc::clone(&self.child);
+        tokio::runtime::Handle::current().spawn(async move {
+            let _ = child.lock().await.start_kill();
         });
     }
 
@@ -2364,7 +2374,13 @@ impl Engine {
     fn batch_run(&self) -> Arc<EngineRun> {
         let mut guard = self.shared_run.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = guard.as_ref() {
-            return Arc::clone(run);
+            // A run whose lifetime feeder has exited (the engine it fed died) is over: its queues
+            // carry the EOF sentinel and nothing feeds them again. `relaunch` swaps the child in
+            // behind the same handles, so a fresh run with a fresh feeder is all a restart needs.
+            let over = run.state().lock().unwrap_or_else(|e| e.into_inner()).ended;
+            if !over {
+                return Arc::clone(run);
+            }
         }
         let batch = self.batch();
         let mut run = EngineRun::new(false, batch);
@@ -3125,6 +3141,78 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel::<EngineLine>(8);
         sender.send(EngineLine::Eof).await.unwrap();
         assert!(wait_for_ready(&mut receiver).await.is_err());
+    }
+
+    // -- Review fixes: ending the engine from async code, and a shared run that outlives its engine --
+
+    /// A `sleep` child behind the same handle the production engine's `EngineChildProc` uses.
+    fn sleeper_proc() -> EngineChildProc {
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn a sleep to stand in for the engine");
+        EngineChildProc {
+            child: Arc::new(Mutex::new(child)),
+        }
+    }
+
+    /// Waits (bounded) until the child has exited, locking it only for the instant of each poll so a
+    /// pending kill task can take the lock in between.
+    async fn child_exits(proc: &EngineChildProc) -> bool {
+        for _ in 0..200 {
+            if proc.child.lock().await.try_wait().expect("poll the child").is_some() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// The feeders end a wedged engine from async tasks. `terminate` used to `Handle::block_on`,
+    /// which panics inside a runtime ("cannot start a runtime from within a runtime").
+    #[tokio::test]
+    async fn terminating_the_child_from_an_async_task_does_not_panic() {
+        let proc = sleeper_proc();
+        proc.terminate();
+        assert!(child_exits(&proc).await, "the child was ended");
+    }
+
+    /// A held child lock (a `wait` in flight) must not make `terminate` block or panic: the kill
+    /// lands as soon as the lock frees.
+    #[tokio::test]
+    async fn terminating_a_child_whose_lock_is_held_kills_it_once_free() {
+        let proc = sleeper_proc();
+        let held = proc.child.lock().await;
+        proc.terminate(); // returns at once even though the lock is taken
+        drop(held);
+        assert!(child_exits(&proc).await, "the deferred kill landed");
+    }
+
+    /// A batched engine's shared run dies with the engine's stdout (its feeder exits on EOF and the
+    /// run is marked ended). After a restart the next request must get a fresh run with a live
+    /// feeder, not the dead one, whose queues would only ever hand back EOF.
+    #[tokio::test]
+    async fn a_batched_engine_builds_a_fresh_shared_run_after_its_feeder_ended() {
+        let info = HashMap::from([("batch_slots".to_string(), "2".to_string())]);
+        let (engine, sender) = engine_with(info).await;
+        let first = engine.batch_run();
+        assert!(
+            Arc::ptr_eq(&first, &engine.batch_run()),
+            "a live run is shared, not rebuilt"
+        );
+
+        sender.send(EngineLine::Eof).await.unwrap(); // the engine's stdout closes
+        for _ in 0..200 {
+            if first.state().lock().unwrap().ended {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(first.state().lock().unwrap().ended, "the feeder marked its run over");
+
+        let fresh = engine.batch_run();
+        assert!(!Arc::ptr_eq(&first, &fresh), "a dead run is replaced");
+        assert!(!fresh.state().lock().unwrap().ended);
     }
 
     // -- The vision encoder's view of the engine (p4-engine-control's IO half) --
