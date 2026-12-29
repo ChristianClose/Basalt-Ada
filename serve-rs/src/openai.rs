@@ -37,7 +37,7 @@ use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, render_raw_failure, resolve_model,
     server_failure_response, session_id_from, unknown_model_response, blocking, TurnGuard,
-    wait_for_turn,
+    wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logit_bias;
@@ -992,7 +992,7 @@ pub async fn chat_completions(
     guard.turn = Some(Arc::clone(&turn));
     // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
     // block for a long time: `blocking` keeps them from pinning a tokio worker.
-    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace

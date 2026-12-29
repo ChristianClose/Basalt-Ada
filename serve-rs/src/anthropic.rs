@@ -38,7 +38,7 @@ use crate::grammar;
 use crate::handler_body::{checked_max_tokens, BadBody};
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, session_id_from,
-    unknown_model_response, blocking, TurnGuard, wait_for_turn,
+    unknown_model_response, blocking, TurnGuard, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, Channel, LpEntry};
@@ -1299,7 +1299,7 @@ pub async fn messages(
     guard.turn = Some(Arc::clone(&turn));
     // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
     // block for a long time: `blocking` keeps them from pinning a tokio worker.
-    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return anthropic_server_failure(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace

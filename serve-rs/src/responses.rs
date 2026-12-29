@@ -35,7 +35,7 @@ use crate::errors::{RequestError, ServerFailure};
 use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, sampling_from_raw, session_id_from,
-    TurnGuard, blocking, unknown_model_response, wait_for_turn,
+    TurnGuard, blocking, unknown_model_response, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, MAX_TOP, REQUEST_KEY as LOGPROBS_KEY};
@@ -2757,7 +2757,7 @@ pub async fn responses(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return responses_server_failure(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace

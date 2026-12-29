@@ -17,6 +17,7 @@
 //! clauses do. The validation and encode/decode live in the `*_core` functions, split from the
 //! handlers so they are testable without an HTTP stack.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -592,8 +593,26 @@ impl Drop for TurnGuard {
 /// so there is no socket to watch or write to while the request queues. The control routes' loads
 /// (handler.py's `/load`, `/v1/load`) take their turns through the same loop.
 pub(crate) fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), ServerFailure> {
+    wait_for_turn_until(router, turn, &AtomicBool::new(false))
+}
+
+/// [`wait_for_turn`] that also gives up, with `ClientGone`, once `gone` is set: the check runs on
+/// every poll beat, so an abandoned request leaves the queue within one beat instead of waiting
+/// out its whole turn.
+fn wait_for_turn_until(
+    router: &Router,
+    turn: &Arc<Turn>,
+    gone: &AtomicBool,
+) -> Result<(), ServerFailure> {
+    let left = || ServerFailure::ClientGone("the client left while the request waited".to_string());
+    if gone.load(Ordering::SeqCst) {
+        return Err(left());
+    }
     if !router.wait(turn, Some(0.0))? {
         loop {
+            if gone.load(Ordering::SeqCst) {
+                return Err(left());
+            }
             if router.wait(turn, Some(router.poll_s(turn, crate::handler_routes::TURN_POLL_S)))? {
                 break;
             }
@@ -601,6 +620,35 @@ pub(crate) fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), Ser
         }
     }
     Ok(())
+}
+
+/// Sets its flag when dropped: the handler future being dropped (the client disconnected) is how an
+/// async handler learns the client is gone.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The async handlers' queue wait: [`wait_for_turn_until`] on the blocking pool, awaited. Unlike
+/// running the wait inline (`blocking`), a client that disconnects drops this future, which sets
+/// the flag the wait polls; the request then leaves the queue instead of waiting for a turn, loading
+/// the model and generating a reply nobody will read.
+pub(crate) async fn wait_for_turn_async(
+    router: &Arc<Router>,
+    turn: &Arc<Turn>,
+) -> Result<(), ServerFailure> {
+    let gone = Arc::new(AtomicBool::new(false));
+    let _on_drop = SetOnDrop(Arc::clone(&gone));
+    let (router, turn) = (Arc::clone(router), Arc::clone(turn));
+    match tokio::task::spawn_blocking(move || wait_for_turn_until(&router, &turn, &gone)).await {
+        Ok(outcome) => outcome,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        // The runtime is shutting down and cancelled the task.
+        Err(_) => Err(ServerFailure::ClientGone("the server is shutting down".to_string())),
+    }
 }
 
 /// Runs synchronous, possibly long work (a queue wait, a model load, prompt preparation, a whole
@@ -656,6 +704,191 @@ mod blocking_tests {
     #[test]
     fn blocking_runs_with_no_runtime_at_all() {
         assert_eq!(blocking(|| 7), 7);
+    }
+}
+
+#[cfg(test)]
+mod queue_wait_tests {
+    use super::*;
+    use crate::router::RouterConfig;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// A minimal unit, as the other handler modules' tests carry: every seam at its default. A
+    /// lone unmanaged model is loaded from the start, so no swap is needed.
+    struct TestUnit;
+
+    impl RouterUnit for TestUnit {
+        fn model(&self) -> String {
+            "m".to_string()
+        }
+        fn gpu_indices(&self) -> Option<Vec<i64>> {
+            None
+        }
+        fn gpu_index(&self) -> Option<i64> {
+            None
+        }
+        fn vision_card(&self) -> Option<i64> {
+            None
+        }
+        fn reading(&self) -> usize {
+            0
+        }
+        fn expected_slots(&self) -> Option<usize> {
+            None
+        }
+        fn batch(&self) -> usize {
+            0
+        }
+        fn load(&self) -> Result<(), ServerFailure> {
+            Ok(())
+        }
+        fn stop(&self) {}
+    }
+
+    /// A router over one loaded model with one slot and a bounded queue (a bound is what makes a
+    /// second generation wait for the slot): the first turn is granted, the second is queued
+    /// behind it. Returns (router, granted turn, queued turn).
+    fn queued_behind_a_granted_turn() -> (Arc<Router>, Arc<Turn>, Arc<Turn>) {
+        let unit: Arc<dyn RouterUnit> = Arc::new(TestUnit);
+        let config = RouterConfig { max_queue: 8, ..RouterConfig::default() };
+        let router = Router::new(vec![unit.clone()], config).expect("one model builds a router");
+        let opts = JoinOpts { generation: true, ..JoinOpts::default() };
+        let first = router.join(&unit, &opts);
+        assert!(
+            matches!(router.wait(&first, Some(0.0)), Ok(true)),
+            "the first turn takes the free slot"
+        );
+        let queued = router.join(&unit, &opts);
+        assert!(
+            matches!(router.wait(&queued, Some(0.0)), Ok(false)),
+            "the second turn queues behind the first"
+        );
+        (router, first, queued)
+    }
+
+    /// `wait_for_turn_until` on its own thread; the outcome arrives on the channel.
+    fn wait_on_a_thread(
+        router: &Arc<Router>,
+        turn: &Arc<Turn>,
+        gone: &Arc<AtomicBool>,
+    ) -> mpsc::Receiver<Result<(), ServerFailure>> {
+        let (sender, receiver) = mpsc::channel();
+        let (router, turn, gone) = (Arc::clone(router), Arc::clone(turn), Arc::clone(gone));
+        std::thread::spawn(move || {
+            let outcome = wait_for_turn_until(&router, &turn, &gone);
+            let _ = sender.send(outcome);
+        });
+        receiver
+    }
+
+    #[test]
+    fn set_on_drop_sets_its_flag_only_when_dropped() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let guard = SetOnDrop(Arc::clone(&flag));
+        assert!(!flag.load(Ordering::SeqCst), "creating the guard leaves the flag alone");
+        let moved = guard; // a move is not a drop
+        assert!(!flag.load(Ordering::SeqCst), "moving the guard leaves the flag alone");
+        drop(moved);
+        assert!(flag.load(Ordering::SeqCst), "dropping the guard sets the flag");
+    }
+
+    #[test]
+    fn a_queued_turn_gives_up_with_client_gone_once_the_flag_is_set() {
+        // The flag set mid-wait: the queued turn leaves with ClientGone within a poll beat.
+        let (router, first, queued) = queued_behind_a_granted_turn();
+        let gone = Arc::new(AtomicBool::new(false));
+        let outcome = wait_on_a_thread(&router, &queued, &gone);
+        assert!(
+            outcome.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the queued turn is still waiting while the flag is clear"
+        );
+        gone.store(true, Ordering::SeqCst);
+        let outcome = outcome
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the wait ended within a poll beat of the flag being set");
+        assert!(
+            matches!(outcome, Err(ServerFailure::ClientGone(_))),
+            "the wait ends with ClientGone"
+        );
+        router.leave(&queued);
+        router.leave(&first);
+        router.stop();
+
+        // The flag set before the wait starts: it gives up at once, without waiting a beat.
+        let (router, first, queued) = queued_behind_a_granted_turn();
+        let gone = Arc::new(AtomicBool::new(true));
+        let outcome = wait_on_a_thread(&router, &queued, &gone)
+            .recv_timeout(Duration::from_millis(400))
+            .expect("a flag already set ends the wait before its first beat");
+        assert!(matches!(outcome, Err(ServerFailure::ClientGone(_))));
+        router.leave(&queued);
+        router.leave(&first);
+        router.stop();
+
+        // The flag never set: the turn waits until the first one leaves, then gets its turn.
+        let (router, first, queued) = queued_behind_a_granted_turn();
+        let gone = Arc::new(AtomicBool::new(false));
+        let outcome = wait_on_a_thread(&router, &queued, &gone);
+        assert!(outcome.recv_timeout(Duration::from_millis(100)).is_err());
+        router.leave(&first);
+        let outcome = outcome
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the queued turn is granted once the slot frees");
+        assert!(outcome.is_ok(), "a clear flag lets the queued turn through");
+        router.leave(&queued);
+        router.stop();
+    }
+
+    /// The blocking pool is capped at one thread, so the abandoned queue wait is the only thing
+    /// that can free it: a probe submitted behind the wait completes only when the wait ended.
+    /// The router has no queue timeout, so without the drop-sets-the-flag path it never would.
+    #[test]
+    fn dropping_the_async_wait_releases_its_blocking_thread() {
+        let (router, first, queued) = queued_behind_a_granted_turn();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime builds");
+        // A failed assertion must not unwind through the runtime's drop, which would wait forever on
+        // the very thread this test is about; catch it, shut the runtime down on a clock, re-raise.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            runtime.block_on(async {
+            let waiter = {
+                let (router, queued) = (Arc::clone(&router), Arc::clone(&queued));
+                tokio::spawn(async move {
+                    // The timeout drops the wait's future, as a disconnecting client does.
+                    tokio::time::timeout(
+                        Duration::from_millis(150),
+                        wait_for_turn_async(&router, &queued),
+                    )
+                    .await
+                    .is_err()
+                })
+            };
+            // The wait now holds the pool's only thread; the probe queues behind it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let probe = tokio::task::spawn_blocking(|| 7);
+            assert!(
+                waiter.await.expect("the waiter task finishes"),
+                "the wait, queued behind the granted turn, was dropped on the timeout"
+            );
+            let probed = tokio::time::timeout(Duration::from_secs(3), probe)
+                .await
+                .expect("the dropped wait freed the blocking thread within a few beats")
+                .expect("the probe ran");
+            assert_eq!(probed, 7);
+            })
+        }));
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        router.leave(&queued);
+        router.leave(&first);
+        router.stop();
+        if let Err(panic) = outcome {
+            std::panic::resume_unwind(panic);
+        }
     }
 }
 
@@ -878,7 +1111,7 @@ pub async fn completions(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`): a pool selection may replace
