@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use tokio::sync::watch;
 
 use crate::anthropic::ServiceItem;
 use crate::console::tagged;
@@ -1368,6 +1369,10 @@ pub struct Router {
     state: Mutex<RouterState>,
     /// Python's condition variable: the lock above plus the waiting requests' wakeup.
     cv: Condvar,
+    /// The async waiters' wakeup (handoff 5.2 option 2): every grant, leave and failure bumps
+    /// it, so the async queue wait wakes its task at the grant instead of parking a blocking
+    /// thread on `cv`. The condvar still serves the synchronous wait.
+    wake: watch::Sender<u64>,
     /// When a request arrived and how long it waited (Python's `clock`; tests set it).
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
     /// The model cache and its guard (Python's `park_lock` + `cache`).
@@ -1430,6 +1435,7 @@ impl Router {
         Ok(Arc::new_cyclic(|weak| Self {
             state: Mutex::new(state),
             cv: Condvar::new(),
+            wake: watch::channel(0).0,
             clock,
             park: Mutex::new(Park { cache }),
             registry: Mutex::new(None),
@@ -1684,7 +1690,7 @@ impl Router {
         } else {
             state.queue.push_back(turn.clone());
             self.start_worker();
-            self.cv.notify_all();
+            self.notify();
         }
         turn
     }
@@ -1704,7 +1710,7 @@ impl Router {
         }
         state.queue.push_back(Turn::new(svc.clone(), false, false, None, "", false, None));
         self.start_worker();
-        self.cv.notify_all();
+        self.notify();
         Ok(())
     }
 
@@ -1746,6 +1752,51 @@ impl Router {
         }
     }
 
+    /// Wakes both kinds of queue waiter at once: the condvar for the synchronous [`wait`] (the
+    /// control routes and kobold) and the watch for the async [`wait_async`] (the chat handlers).
+    /// Every site that wakes a waiter goes through here, or one kind of waiter sleeps past the
+    /// change it needs to see. (Handoff 5.2 option 2.)
+    fn notify(&self) {
+        self.cv.notify_all();
+        // The generation is only a token: `watch` wakes `changed()` on any new value, and the
+        // condvar notify above already carries the state. Bumping under a race is harmless — a
+        // waiter that missed a wake still sees the granted state, and the `poll_s` beat is the
+        // backstop either way.
+        self.wake
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    /// The chat handlers' queue wait as an async task (handoff 5.2 option 2): instead of parking a
+    /// blocking-pool thread on the condvar, it waits on `wake`, which every grant, leave and
+    /// failure bumps, so a granted turn is noticed at once. The `poll_s` beat is a backstop that
+    /// also carries the queue-timeout check. A client that disconnects drops this future, and the
+    /// handler's turn guard then leaves the queue — there is no flag to set, because a cancelled
+    /// task simply stops running.
+    pub async fn wait_async(&self, turn: &Arc<Turn>) -> Result<(), ServerFailure> {
+        let mut rx = self.wake.subscribe();
+        loop {
+            // A non-blocking check first: a turn already granted (or failed) returns at once.
+            if self.wait(turn, Some(0.0))? {
+                return Ok(());
+            }
+            let poll = Duration::from_secs_f64(
+                self.poll_s(turn, crate::handler_routes::TURN_POLL_S).max(0.0),
+            );
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        // The router is gone; nothing will ever wake this waiter again.
+                        return Err(ServerFailure::ClientGone(
+                            "the server is shutting down".to_string(),
+                        ));
+                    }
+                }
+                _ = tokio::time::sleep(poll) => {}
+            }
+            self.check_timeout(turn)?;
+        }
+    }
+
     /// How long a waiting request sleeps before it looks again: `poll_s`, or less when its queue
     /// time ends sooner. (Python's `poll_s`.)
     pub fn poll_s(&self, turn: &Turn, poll_s: f64) -> f64 {
@@ -1772,7 +1823,7 @@ impl Router {
             remove_queued_from(&mut state.queue, turn);
             turn.live.lock().unwrap().state = TurnState::Left;
             state.refused.timeout += 1;
-            self.cv.notify_all();
+            self.notify();
         }
         // Python prints and raises outside the lock.
         let model = turn.svc.model();
@@ -1808,7 +1859,7 @@ impl Router {
             }
         }
         turn.live.lock().unwrap().state = TurnState::Left;
-        self.cv.notify_all();
+        self.notify();
     }
 
     /// Register a running request under its response id (Python's `router.live.open`, which the
@@ -1864,7 +1915,7 @@ impl Router {
             }
             state.queue.clear();
             let engines = state.engines.clone();
-            self.cv.notify_all();
+            self.notify();
             (engines, loaded)
         };
         for engine in &engines {
@@ -3431,7 +3482,7 @@ impl Router {
                 if wake && state.paused {
                     // A pause unloaded everything; the next request can load its model.
                     state.paused = false;
-                    self.cv.notify_all();
+                    self.notify();
                     return Ok(plain("awake"));
                 }
                 return Ok(plain("not loaded"));
@@ -3493,7 +3544,7 @@ impl Router {
                         && (result.status == "awake" || result.status == "not loaded")
                     {
                         state.paused = false;
-                        self.cv.notify_all();
+                        self.notify();
                         Ok(plain("awake"))
                     } else {
                         Ok(result)
@@ -3564,7 +3615,7 @@ impl Router {
                 .collect();
             state.sleep_control = false;
             state.unloading = None;
-            self.cv.notify_all();
+            self.notify();
         }
         outcome
     }
@@ -3577,7 +3628,7 @@ impl Router {
             let mut state = self.state.lock().unwrap();
             state.paused = true;
             state.pause_generation += 1;
-            self.cv.notify_all();
+            self.notify();
             // Already admitted turns can load a model after the active set is sampled, even when
             // it is empty.
             let defers = !state.queue.is_empty()
@@ -3668,7 +3719,7 @@ impl Router {
         {
             let mut state = self.state.lock().unwrap();
             state.unloading = None;
-            self.cv.notify_all();
+            self.notify();
         }
         outcome
     }
@@ -3728,7 +3779,7 @@ impl Router {
                     }
                 }
                 state.unloading = None;
-                self.cv.notify_all();
+                self.notify();
             }
             return outcome;
         }
@@ -3843,7 +3894,7 @@ impl Router {
                 state.active.retain(|s| !unit_eq(s, primary));
             }
             state.unloading = None;
-            self.cv.notify_all();
+            self.notify();
         }
         outcome
     }
@@ -3956,7 +4007,7 @@ fn run_worker(this: &Arc<Router>) {
                 // Python's `_grant_batch` notifies inside itself (router.py:820). Wake those
                 // waiters here, where the condvar is, so a promoted turn is noticed at once
                 // instead of at the next poll beat (`TURN_POLL_S`).
-                this.cv.notify_all();
+                this.notify();
                 if let Some((head, victims)) = step {
                     let from = if victims.is_empty() {
                         None
@@ -4006,7 +4057,7 @@ fn run_worker(this: &Arc<Router>) {
             }
         }
         state.swap = None;
-        this.cv.notify_all();
+        this.notify();
     }
 }
 
@@ -4599,7 +4650,7 @@ mod tests {
                 state.active.push(unit.clone());
             }
             state.grant_batch(&unit);
-            self.router.cv.notify_all();
+            self.router.notify();
         }
     }
 
@@ -6185,7 +6236,7 @@ mod tests {
         assert_eq!(h.router.pause(true).unwrap().status, "busy");
         assert_eq!(h.router.pause(false).unwrap().status, "paused");
         h.router.state.lock().unwrap().unloading = None;
-        h.router.cv.notify_all();
+        h.router.notify();
         h.router.leave(&turn);
     }
 

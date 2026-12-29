@@ -623,32 +623,27 @@ fn wait_for_turn_until(
 }
 
 /// Sets its flag when dropped: the handler future being dropped (the client disconnected) is how an
-/// async handler learns the client is gone.
+/// async handler learns the client is gone. The async queue wait no longer needs it (a cancelled
+/// task simply stops), so this only backs [`wait_for_turn_until`]'s tests now.
+#[cfg(test)]
 struct SetOnDrop(Arc<AtomicBool>);
 
+#[cfg(test)]
 impl Drop for SetOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
     }
 }
 
-/// The async handlers' queue wait: [`wait_for_turn_until`] on the blocking pool, awaited. Unlike
-/// running the wait inline (`blocking`), a client that disconnects drops this future, which sets
-/// the flag the wait polls; the request then leaves the queue instead of waiting for a turn, loading
-/// the model and generating a reply nobody will read.
+/// The async handlers' queue wait: [`Router::wait_async`] — an async task, not a blocking-pool
+/// thread. A client that disconnects drops this future, which cancels the wait outright; the
+/// handler's turn guard then leaves the queue, so the request doesn't wait for a turn, load the
+/// model and generate a reply nobody will read.
 pub(crate) async fn wait_for_turn_async(
     router: &Arc<Router>,
     turn: &Arc<Turn>,
 ) -> Result<(), ServerFailure> {
-    let gone = Arc::new(AtomicBool::new(false));
-    let _on_drop = SetOnDrop(Arc::clone(&gone));
-    let (router, turn) = (Arc::clone(router), Arc::clone(turn));
-    match tokio::task::spawn_blocking(move || wait_for_turn_until(&router, &turn, &gone)).await {
-        Ok(outcome) => outcome,
-        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-        // The runtime is shutting down and cancelled the task.
-        Err(_) => Err(ServerFailure::ClientGone("the server is shutting down".to_string())),
-    }
+    router.wait_async(turn).await
 }
 
 /// Runs synchronous, possibly long work (a queue wait, a model load, prompt preparation, a whole
@@ -915,11 +910,12 @@ mod queue_wait_tests {
         router.stop();
     }
 
-    /// The blocking pool is capped at one thread, so the abandoned queue wait is the only thing
-    /// that can free it: a probe submitted behind the wait completes only when the wait ended.
-    /// The router has no queue timeout, so without the drop-sets-the-flag path it never would.
+    /// The blocking pool is capped at one thread. An async queue wait must not occupy it: a probe
+    /// submitted while the wait is still queued has to run, or waiters alone would exhaust the pool
+    /// (handoff 5.2 option 2). Under the old `spawn_blocking` design the wait held the pool's only
+    /// thread for its whole duration, so this probe would time out.
     #[test]
-    fn dropping_the_async_wait_releases_its_blocking_thread() {
+    fn an_async_queue_wait_does_not_occupy_a_blocking_thread() {
         let (router, first, queued) = queued_behind_a_granted_turn();
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -927,36 +923,37 @@ mod queue_wait_tests {
             .enable_all()
             .build()
             .expect("a runtime builds");
-        // A failed assertion must not unwind through the runtime's drop, which would wait forever on
-        // the very thread this test is about; catch it, shut the runtime down on a clock, re-raise.
+        // A failed assertion must not unwind through the runtime's drop, which would wait on the
+        // very thread this test is about; catch it, shut the runtime down on a clock, clean up,
+        // re-raise.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.block_on(async {
-            let waiter = {
-                let (router, queued) = (Arc::clone(&router), Arc::clone(&queued));
-                tokio::spawn(async move {
-                    // The timeout drops the wait's future, as a disconnecting client does.
-                    tokio::time::timeout(
-                        Duration::from_millis(150),
-                        wait_for_turn_async(&router, &queued),
-                    )
-                    .await
-                    .is_err()
-                })
-            };
-            // The wait now holds the pool's only thread; the probe queues behind it.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let probe = tokio::task::spawn_blocking(|| 7);
-            assert!(
-                waiter.await.expect("the waiter task finishes"),
-                "the wait, queued behind the granted turn, was dropped on the timeout"
-            );
-            let probed = tokio::time::timeout(Duration::from_secs(3), probe)
+                // The wait, queued behind the granted turn, kept alive while the probe runs.
+                let waiter = {
+                    let (router, queued) = (Arc::clone(&router), Arc::clone(&queued));
+                    tokio::spawn(async move { wait_for_turn_async(&router, &queued).await })
+                };
+                // Let the wait get going, so under the old design its thread hold is in place
+                // before the probe is submitted.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let probed = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::task::spawn_blocking(|| 7),
+                )
                 .await
-                .expect("the dropped wait freed the blocking thread within a few beats")
-                .expect("the probe ran");
-            assert_eq!(probed, 7);
+                .expect(
+                    "the probe ran while the async wait was still queued: the wait must not hold \
+                     the blocking pool's only thread",
+                )
+                .expect("the probe ran without panicking");
+                assert_eq!(probed, 7);
+                // Happy path: cancel the wait; the leaves below clear the queue.
+                waiter.abort();
+                let _ = waiter.await;
             })
         }));
+        // Under the old design this abort drops the wait's future, whose drop-guard frees the
+        // blocking thread; under the new one there was never a thread to free.
         runtime.shutdown_timeout(Duration::from_secs(2));
         router.leave(&queued);
         router.leave(&first);
