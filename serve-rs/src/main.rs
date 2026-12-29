@@ -334,6 +334,9 @@ async fn main() {
                 // seams, the model's dialect from its pack, and no sampling defaults yet (they land
                 // with the config's sampling port).
                 let dialect = load_dialect(&model);
+                // Python's server.py:464-470: the model's chat template — the pack's exported one,
+                // else the bundled one — which the service renders chat prompts through.
+                let template = load_chat_template(&model, dialect.uses_template_source());
                 // The model's encoder (server.py's Vision construction): the engine's own for
                 // --vision dynamic, a started basalt-vision sidecar for cpu or a GPU number, none
                 // when vision is off. `media-cache` is the entry's switch for reusing verified bytes.
@@ -357,7 +360,10 @@ async fn main() {
                     dialect,
                     &model.model_name,
                     None,
-                );
+                )
+                // Python's server.py:471-473: `Service(..., Lazy(lambda:
+                // dialect.template(template)))` — the service renders the model's chat template.
+                .with_template(template, EFFORT_END);
                 let core = match vision {
                     Some(v) => core.with_vision(Arc::new(std::sync::Mutex::new(v))),
                     None => core,
@@ -920,6 +926,69 @@ fn load_dialect(model: &config::ConfiguredModel) -> Box<dyn dialect::Dialect + S
     };
     match dialect::dialect_for_pack(&model_file) {
         Ok(dialect) => dialect,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    }
+}
+
+/// The `effort_end` every production service renders with: Python's `Service.__init__` sets
+/// `self.effort_end = False` (`serve/service_core.py:343`) and no configuration ever changes it,
+/// so the reasoning effort is always rendered where the model's own template puts it.
+const EFFORT_END: bool = false;
+
+/// The model's chat template (Python's server.py:464-466): the pack's exported
+/// `tokenizer/chat_template.jinja`, else the bundled `serve/chat_template.jinja` — the same source
+/// `dialect_for_pack` reads for the dialect. [`chat_template::ChatTemplate::new`] compiles it the
+/// way Python's `Lazy(lambda: dialect.template(template))` renders it at first use.
+fn load_chat_template(
+    model: &config::ConfiguredModel,
+    uses_template_source: bool,
+) -> chat_template::ChatTemplate {
+    let model_file = match model_file::ModelFile::open(&model.pack) {
+        Ok(model_file) => model_file,
+        Err(error) => {
+            eprintln!("[server] error: {}: {error}", model.model_name);
+            std::process::exit(2)
+        }
+    };
+    let source = match model_file.read_str(dialect::CHAT_TEMPLATE_SECTION) {
+        Ok(source) => source,
+        Err(_) => {
+            // Python's server.py:468-470: the bundled template's warning, for a dialect that
+            // renders through the template source. (Python additionally checks the pack declares
+            // a tokenizer; every pack that reaches here does — `load_tokenizer` has read it.)
+            if uses_template_source {
+                println!(
+                    "{}",
+                    console::tagged(
+                        "model",
+                        &format!(
+                            "{}: no chat template in pack; using bundled template",
+                            model.model_name
+                        ),
+                    )
+                );
+            }
+            match std::fs::read_to_string(
+                config::root()
+                    .join("serve")
+                    .join("chat_template.jinja"),
+            ) {
+                Ok(source) => source,
+                Err(error) => {
+                    eprintln!(
+                        "[server] error: {}: the pack carries no chat template and the bundled one will not read: {error}",
+                        model.model_name
+                    );
+                    std::process::exit(2)
+                }
+            }
+        }
+    };
+    match chat_template::ChatTemplate::new(&source) {
+        Ok(template) => template,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
             std::process::exit(2)
@@ -3069,6 +3138,41 @@ mod tests {
             config_text: None,
             settings_view: None,
         })
+    }
+
+    /// Python's server.py:464-470: the service's chat template is the pack's exported one when the
+    /// pack carries it, and the bundled `serve/chat_template.jinja` otherwise — the same section
+    /// `dialect_for_pack` reads, with the same fallback.
+    #[test]
+    fn the_chat_template_loads_from_the_pack_or_the_bundled_fallback() {
+        let configured = |pack: PathBuf| config::ConfiguredModel {
+            pack,
+            model_name: "m".to_string(),
+            gpu: None,
+            vision: None,
+            engine_entries: Map::new(),
+        };
+        // A pack carrying its own template: the service renders that one.
+        let dir = std::env::temp_dir().join("basalt_rs_main_chat_template_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = model_file::tests::write_pack(
+            &dir,
+            &[("tokenizer/chat_template.jinja", b"pack template".as_slice())],
+        );
+        let template = load_chat_template(&configured(pack), true);
+        assert_eq!(template.source(), "pack template");
+        // A pack carrying none: the bundled template, as the warning describes.
+        let dir = std::env::temp_dir().join("basalt_rs_main_chat_template_test_bare");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = model_file::tests::write_pack(&dir, &[("meta", b"{}".as_slice())]);
+        let template = load_chat_template(&configured(pack), true);
+        let bundled = std::fs::read_to_string(
+            config::root()
+                .join("serve")
+                .join("chat_template.jinja"),
+        )
+        .expect("the bundled template reads");
+        assert_eq!(template.source(), bundled);
     }
 
     /// POST /apply-template renders the request through the model's service: the prompt comes back

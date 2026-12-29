@@ -16,16 +16,17 @@ use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::anthropic::ServiceItem;
 use crate::dialect::Caps;
 use crate::engine_solo::SoloFailure;
 use crate::errors::{ControlFailure, ServerFailure, MODEL_BUSY_MESSAGE};
 use crate::monitor::{Monitor, MonitorHost};
 use crate::prompt::{PromptText, PromptTokenizer};
 use crate::router::{RouterUnit, TotalsResetError};
-use crate::service_core::{CoreTokenizer, LoadKind, Outcome, ServiceCore};
+use crate::service_core::{CoreTokenizer, LoadKind, Outcome, PassPrompt, ServiceCore};
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
-use crate::service_run::{ReqPrompt, ServiceFlow};
+use crate::service_run::{ChatPrompt, ChatRunArgs, ReqPrompt, RunRequest, ServiceFlow};
 use crate::service_turn::TurnWait;
 use crate::service_status::{KvCell, SlotStats};
 use crate::telemetry::Telemetry;
@@ -639,15 +640,91 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         run.emit_tail(emit);
         Ok(())
     }
+
+    /// Python's chat routes' `svc.run(...)`: run one chat request over the core — the owned
+    /// [`ChatRunArgs`] bundle becomes a [`RunRequest`] over the prompt the core borrows. The text
+    /// case builds the [`PromptText`] from the core's tokenizer, as [`RouterUnit::run_raw`] does
+    /// for a raw prompt (the engine settles its count through it); the ids case hands its ids over
+    /// as they are.
+    ///
+    /// Unlike the phased raw run above, the core's mutex is held across the whole run — the turn
+    /// wait and the generation included. That is the shape [`ServiceCore::run`] has (Python's
+    /// `Service.run` holds the service the same way); a status reader therefore queues behind a
+    /// running chat generation, which the phased raw run exists to avoid. Phasing the chat run is
+    /// a follow-up; nothing here deadlocks: a second request blocks on the mutex before its own
+    /// turn wait, so the running request's settle always finds the mutex free.
+    fn run(
+        &self,
+        args: ChatRunArgs,
+        emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
+    ) -> Result<(), SoloFailure> {
+        let mut core = self.core.lock().unwrap();
+        let ChatRunArgs {
+            prompt,
+            thinking,
+            tools,
+            max_new,
+            sampling,
+            cancel,
+            force,
+            session,
+            live,
+            stream_tools,
+            pin_session,
+        } = args;
+        // The owned prompt becomes what the core borrows: the text case a `PromptText` built from
+        // the core's tokenizer, the ids case an owned id list.
+        let mut text_prompt = None;
+        let mut ids_prompt = Vec::new();
+        match prompt {
+            ChatPrompt::Text {
+                text,
+                plain,
+                cuts,
+                tail,
+                clip,
+            } => {
+                text_prompt = Some(PromptText::new(
+                    Box::new(core.tok.clone()),
+                    text,
+                    plain,
+                    tail,
+                    clip,
+                    cuts,
+                ));
+            }
+            ChatPrompt::Ids(ids) => ids_prompt = ids,
+        }
+        let req = RunRequest {
+            ids: match text_prompt.as_mut() {
+                Some(text) => PassPrompt::Text(text),
+                None => PassPrompt::Ids(&ids_prompt),
+            },
+            thinking,
+            tools: tools.as_deref(),
+            max_new,
+            sampling: sampling.as_ref(),
+            cancel: &cancel,
+            force,
+            session: session.as_deref(),
+            live,
+            stream_tools,
+            pin_session,
+        };
+        core.run(req, emit)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine_solo::{SoloFlow, SoloYield};
+    use crate::logprobs::PickToken;
     use crate::qwen::Qwen;
-    use crate::service_core::EngineFacts;
+    use crate::service_core::{EngineFacts, EnginePass};
     use crate::service_finish::{HistoryRow, LiveEntry, RequestStatus};
     use crate::text::ByteTokenizer;
+    use crate::tool_calls::EventKind;
     use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -689,6 +766,136 @@ mod tests {
 
     fn unit_for(eng: Arc<dyn EngineFacts>, vision_card: Option<i64>) -> ServiceUnit<ByteTokenizer> {
         ServiceUnit::new(core_for(eng), vision_card)
+    }
+
+    // -- the chat run seam --------------------------------------------------
+
+    /// A scripted engine that replays one reply and records every prompt it is handed — the shape
+    /// `service_run.rs`'s `ReplayEngine` gives the service's own tests.
+    struct ChatReplayEngine {
+        reply: Vec<u32>,
+        prompts: Mutex<Vec<Vec<u32>>>,
+    }
+
+    impl EngineFacts for ChatReplayEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn generate(
+            &self,
+            pass: &mut EnginePass<'_>,
+            emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+        ) -> Result<(), SoloFailure> {
+            // Record the prompt (Python's `Rec.generate` appends `list(ids)`).
+            let ids: Vec<u32> = match &mut pass.prompt {
+                PassPrompt::Ids(v) => v.to_vec(),
+                PassPrompt::Text(pt) => pt.ids(),
+            };
+            self.prompts.lock().unwrap().push(ids);
+            for &token in self.reply.iter() {
+                let yielded = SoloYield::Token(PickToken {
+                    id: token as i64,
+                    lp: None,
+                });
+                if emit(yielded) == SoloFlow::Stop {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The reply's tokens: the script's text plus the turn's end, as `ReplayEngine` scripts them.
+    fn scripted_reply(text: &str) -> Vec<u32> {
+        let tok = ByteTokenizer;
+        let mut ids = tok.encode_simple(text, true);
+        ids.extend_from_slice(&tok.encode_simple(crate::qwen4::IM_END, true));
+        ids
+    }
+
+    fn chat_args(prompt: ChatPrompt) -> ChatRunArgs {
+        ChatRunArgs {
+            prompt,
+            thinking: false,
+            tools: None,
+            max_new: 100,
+            sampling: Some(Map::new()),
+            cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+            force: None,
+            session: None,
+            live: None,
+            stream_tools: false,
+            pin_session: false,
+        }
+    }
+
+    /// The chat `run` seam reaches `ServiceCore::run`: a chat request handed to the unit comes out
+    /// as the service's own items — the reply's events and the done line — over a scripted engine.
+    /// Python's chat routes drive `svc.run(...)` the same way (`handler_chat.py`).
+    #[test]
+    fn a_chat_request_reaches_the_service_run_through_the_seam() {
+        let tok = ByteTokenizer;
+        let prompt_ids = tok.encode_simple("hi", false);
+        let engine = Arc::new(ChatReplayEngine {
+            reply: scripted_reply("hello from the engine"),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let unit = unit_for(engine.clone(), None);
+        let mut texts = String::new();
+        let mut done = false;
+        let result = unit.run(chat_args(ChatPrompt::Ids(prompt_ids.clone())), &mut |item| {
+            match item {
+                ServiceItem::Event(ev) if ev.kind == EventKind::Content => {
+                    texts.push_str(&ev.text);
+                    ServiceFlow::Continue
+                }
+                ServiceItem::Done(_) => {
+                    done = true;
+                    ServiceFlow::Continue
+                }
+                _ => ServiceFlow::Continue,
+            }
+        });
+        assert!(result.is_ok(), "the run completed: {result:?}");
+        assert_eq!(
+            texts, "hello from the engine",
+            "the reply's events came through"
+        );
+        assert!(done, "the run emitted its done line");
+        let prompts = engine.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "the engine saw the prompt once");
+        assert_eq!(prompts[0], prompt_ids, "the ids prompt reached the engine");
+    }
+
+    /// The text case of the seam: a rendered text prompt reaches the engine as a `PromptText` —
+    /// the unit builds it from the core's tokenizer and the engine counts it (Python's text path,
+    /// `service_prompt.py`'s `_prepare_text`).
+    #[test]
+    fn a_text_chat_prompt_reaches_the_engine_through_the_seam() {
+        let tok = ByteTokenizer;
+        let engine = Arc::new(ChatReplayEngine {
+            reply: scripted_reply("hello"),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let unit = unit_for(engine.clone(), None);
+        let result = unit.run(
+            chat_args(ChatPrompt::Text {
+                text: "hi".to_string(),
+                plain: Vec::new(),
+                cuts: Vec::new(),
+                tail: String::new(),
+                clip: false,
+            }),
+            &mut |_| ServiceFlow::Continue,
+        );
+        assert!(result.is_ok(), "the run completed: {result:?}");
+        let prompts = engine.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1, "the engine saw the prompt once");
+        assert_eq!(
+            prompts[0],
+            <ByteTokenizer as PromptTokenizer>::encode(&tok, "hi", true, &[], &[]),
+            "the rendered text reached the engine, encoded through the core's tokenizer"
+        );
     }
 
     fn live(busy: bool, first_token: Option<f64>) -> LiveEntry {

@@ -26,6 +26,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
+use crate::anthropic::ServiceItem;
 use crate::console::tagged;
 use crate::dialect::Caps;
 use crate::engine_solo::SoloFailure;
@@ -36,7 +37,7 @@ use crate::pool_load::{parallel_loads_admitted, PoolReplica};
 use crate::prometheus::Peaks;
 use crate::service_core::{py_round, Outcome, REQUESTS_SHOWN};
 use crate::service_raw::{RawItem, RawRunArgs};
-use crate::service_run::ServiceFlow;
+use crate::service_run::{ChatRunArgs, ServiceFlow};
 use crate::service_status::{pool_kv, KvCell, SlotStats};
 use crate::telemetry::Telemetry;
 use crate::startup::{Registry, FAILED, READY, REGISTER_WAIT_S, STARTING, Served};
@@ -590,6 +591,24 @@ pub trait RouterUnit: Send + Sync {
         let _ = (args, emit);
         Err(SoloFailure::Request(RequestError::Client(
             "this model cannot run a raw request".to_string(),
+        )))
+    }
+
+    // The chat request operation: the chat routes run a prepared prompt through a model's service.
+
+    /// Python's chat routes' `svc.run(...)` (`handler_chat.py`): run one chat request through the
+    /// model's service, emitting its items through `emit` until the run ends or `emit` returns
+    /// [`ServiceFlow::Stop`] — the consumer leaving early (Python's `GeneratorExit`, which winds
+    /// the run down without a `Done`). The default refuses, worded as the Service's own refusals
+    /// are; a unit carrying a service runs it over its core.
+    fn run(
+        &self,
+        args: ChatRunArgs,
+        emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
+    ) -> Result<(), SoloFailure> {
+        let _ = (args, emit);
+        Err(SoloFailure::Request(RequestError::Client(
+            "this model cannot run a chat request".to_string(),
         )))
     }
 }
@@ -4027,6 +4046,34 @@ fn load_units_parallel(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// The chat `run` seam's default: a unit that carries no service refuses a chat request the
+    /// way the Service's own refusals are worded — a client error, not a crash.
+    #[test]
+    fn the_chat_run_seam_default_refuses() {
+        let unit = fake("no-service");
+        let args = ChatRunArgs {
+            prompt: crate::service_run::ChatPrompt::Ids(Vec::new()),
+            thinking: false,
+            tools: None,
+            max_new: 100,
+            sampling: None,
+            cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+            force: None,
+            session: None,
+            live: None,
+            stream_tools: false,
+            pin_session: false,
+        };
+        let result = unit.run(args, &mut |_| ServiceFlow::Continue);
+        match result {
+            Err(SoloFailure::Request(RequestError::Client(message))) => {
+                assert_eq!(message, "this model cannot run a chat request");
+            }
+            Ok(()) => panic!("the default refuses the chat request"),
+            Err(other) => panic!("the default refuses with a client error, got {other:?}"),
+        }
+    }
 
     // -- the fakes ---------------------------------------------------------
 

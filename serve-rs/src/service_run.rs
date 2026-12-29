@@ -138,6 +138,57 @@ pub struct RunRequest<'a> {
     pub pin_session: bool,
 }
 
+/// The chat prompt the [`RouterUnit::run`](crate::router::RouterUnit::run) seam carries: the owned
+/// form of [`PassPrompt`], so a handler holding an `Arc<dyn RouterUnit>` can hand the model's
+/// service its prompt without borrowing the handler's own state across the run. Python's chat
+/// handler owns its prompt the same way (`handler_chat.py` runs `svc.prepare(...)`'s result).
+pub enum ChatPrompt {
+    /// A rendered text prompt (Python's `_prepare_text`'s `PromptText` inputs): the unit builds the
+    /// [`PromptText`] from its core's tokenizer and the engine settles its count through it.
+    Text {
+        /// The rendered prompt with its tail (Python's `PromptText`'s `text`).
+        text: String,
+        /// Character spans of the body where special-token text stays text (Python's `plain`).
+        plain: Vec<(i64, i64)>,
+        /// Character offsets of the body where tokenizing starts afresh (Python's `cuts`).
+        cuts: Vec<i64>,
+        /// The forced opening, encoded on its own (Python's `tail`); empty when nothing is forced.
+        tail: String,
+        /// The answer cap is a cap: cut to the room the context leaves (Python's `clip`).
+        clip: bool,
+    },
+    /// Token ids (Python's `_prompt_ids`' result): the media path, encoded server-side already.
+    Ids(Vec<u32>),
+}
+
+/// The owned chat-request bundle: [`RunRequest`]'s fields owned, so a handler holding an
+/// `Arc<dyn RouterUnit>` can run one chat request through the model's service. Python's chat
+/// handler owns these the same way (`handler_chat.py`: `req`, `tools`, `max_new`, `cancel`, …).
+pub struct ChatRunArgs {
+    /// The prompt to run (Python's `ids`).
+    pub prompt: ChatPrompt,
+    /// Whether the reply may think (Python's `thinking`).
+    pub thinking: bool,
+    /// The tool schemas (Python's `tools`); `None` sends none.
+    pub tools: Option<Vec<Value>>,
+    /// The answer cap (Python's `max_new`).
+    pub max_new: i64,
+    /// The sampling overrides, `stop` included (Python's `sampling`); `None` sends none.
+    pub sampling: Option<Map<String, Value>>,
+    /// The request's cancel event (Python's `cancel`).
+    pub cancel: Arc<WakeEvent>,
+    /// The opening of the call the reply must make (Python's `force`); `None` forces nothing.
+    pub force: Option<String>,
+    /// The session key (Python's `session`).
+    pub session: Option<String>,
+    /// The live-request handle the run updates (Python's `live`).
+    pub live: Option<Arc<LiveRequest>>,
+    /// Whether tool calls stream as they are written (Python's `stream_tools`).
+    pub stream_tools: bool,
+    /// Pin the request to its session's slot (Python's `pin_session`).
+    pub pin_session: bool,
+}
+
 /// The original prompt (`ids`), owned so a continuation can turn it into a plain id list. The
 /// text case keeps the caller's [`PromptText`] by mutable reference (the engine settles `n`
 /// through it); the ids case is owned because the continuation appends to it.
