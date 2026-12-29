@@ -37,7 +37,7 @@ use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, render_raw_failure, resolve_model,
     server_failure_response, session_id_from, unknown_model_response, blocking, TurnGuard,
-    wait_for_turn_async,
+    run_unless_dropped, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logit_bias;
@@ -1058,7 +1058,7 @@ pub async fn chat_completions(
         tools: forced_tools,
         max_new: prepared.max_new,
         sampling: Some(sampling),
-        cancel,
+        cancel: Arc::clone(&cancel),
         force,
         session,
         live: Some(Arc::clone(&live)),
@@ -1086,12 +1086,22 @@ pub async fn chat_completions(
             logprobs.is_some(),
         );
         let mut wires = vec![emitter.start()];
-        let result = blocking(|| {
-            unit.run(args, &mut |item| {
+        // The run goes to the blocking pool and owns everything it touches, the turn guard
+        // included: a client that leaves drops this future, which sets `cancel` and ends the run,
+        // and the turn is held until the run has really ended.
+        let ran = run_unless_dropped(&cancel, move || {
+            let _guard = guard;
+            let result = unit.run(args, &mut |item| {
                 wires.extend(emitter.feed(&item));
                 ServiceFlow::Continue
-            })
-        });
+            });
+            (result, wires)
+        })
+        .await;
+        let (result, wires) = match ran {
+            Ok(outcome) => outcome,
+            Err(failure) => return server_failure_response(&failure, state.router.stopping()),
+        };
         if let Err(failure) = result {
             return render_raw_failure(&failure);
         }

@@ -35,7 +35,7 @@ use crate::errors::{RequestError, ServerFailure};
 use crate::grammar;
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, sampling_from_raw, session_id_from,
-    TurnGuard, blocking, unknown_model_response, wait_for_turn_async,
+    TurnGuard, blocking, run_unless_dropped, unknown_model_response, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, MAX_TOP, REQUEST_KEY as LOGPROBS_KEY};
@@ -2852,12 +2852,24 @@ pub async fn responses(
         // The blocking path (handler_chat.py lines 125-148): the whole generation through the
         // assembler, collected into the single response object a non-streaming client gets.
         let mut collected: Vec<Value> = asm.start();
-        let result = blocking(|| {
-            unit.run(args, &mut |item| {
+        // The run owns everything it touches, so a dropped handler future (the client left) can
+        // set the cancel event and end it early; the turn guard rides the closure so the turn is
+        // held until the run has really ended.
+        let cancel = Arc::clone(&args.cancel);
+        let (result, collected) = match run_unless_dropped(&cancel, move || {
+            let _guard = guard;
+            let mut asm = asm;
+            let result = unit.run(args, &mut |item| {
                 collected.extend(feed_item(&mut asm, &item));
                 ServiceFlow::Continue
-            })
-        });
+            });
+            (result, collected)
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(failure) => return responses_server_failure(&failure, state.router.stopping()),
+        };
         if let Err(failure) = result {
             return run_failure_response(&failure, state.router.stopping());
         }

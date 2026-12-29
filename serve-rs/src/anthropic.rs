@@ -38,7 +38,7 @@ use crate::grammar;
 use crate::handler_body::{checked_max_tokens, BadBody};
 use crate::handler_raw::{
     client_request_id_from, pin_session_from, resolve_model, session_id_from,
-    unknown_model_response, blocking, TurnGuard, wait_for_turn_async,
+    unknown_model_response, blocking, run_unless_dropped, TurnGuard, wait_for_turn_async,
 };
 use crate::live::LiveRequest;
 use crate::logprobs::{self, Channel, LpEntry};
@@ -1409,12 +1409,23 @@ pub async fn messages(
             Some(&id),
         );
         let mut collected: Vec<AnthropicEvent> = Vec::new();
-        let result = blocking(|| {
-            unit.run(args, &mut |item| {
+        // The run owns everything it touches (`'static`): the turn guard rides into it so the
+        // turn is held until the run has really ended, even when a client disconnect drops this
+        // future. `run_unless_dropped` sets `cancel` on that drop, which winds the run down.
+        let cancel = Arc::clone(&args.cancel);
+        let (result, collected) = match run_unless_dropped(&cancel, move || {
+            let _guard = guard;
+            let result = unit.run(args, &mut |item| {
                 collected.extend(emitter.feed(&item));
                 ServiceFlow::Continue
-            })
-        });
+            });
+            (result, collected)
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(failure) => return anthropic_server_failure(&failure, state.router.stopping()),
+        };
         if let Err(failure) = result {
             return run_failure_response(&failure, state.router.stopping());
         }

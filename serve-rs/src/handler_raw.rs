@@ -666,6 +666,81 @@ pub(crate) fn blocking<R>(work: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Sets a run's `cancel` event when dropped, unless disarmed: the handler future being dropped (the
+/// client disconnected mid-generation) is how a non-streaming handler learns the client is gone.
+struct CancelOnDrop {
+    cancel: Arc<crate::engine_control::WakeEvent>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.set();
+        }
+    }
+}
+
+/// A non-streaming handler's generation: `work` (which owns the run, and the [`TurnGuard`], so the
+/// turn is held until the run has really ended) on the blocking pool, awaited. Unlike running it
+/// inline, a client that disconnects drops this future, which sets `cancel`; the run winds down at
+/// its next check instead of generating a whole reply nobody will read. `Err` only when the runtime
+/// shut down under the job; a panic in `work` is re-raised.
+pub(crate) async fn run_unless_dropped<R: Send + 'static>(
+    cancel: &Arc<crate::engine_control::WakeEvent>,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, ServerFailure> {
+    let mut on_drop = CancelOnDrop { cancel: Arc::clone(cancel), armed: true };
+    let outcome = tokio::task::spawn_blocking(work).await;
+    on_drop.armed = false;
+    match outcome {
+        Ok(done) => Ok(done),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(ServerFailure::ClientGone("the server is shutting down".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::run_unless_dropped;
+    use crate::engine_control::WakeEvent;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_finished_run_returns_its_value_and_leaves_cancel_alone() {
+        let cancel = Arc::new(WakeEvent::new());
+        let value = run_unless_dropped(&cancel, || 7).await.expect("the run finishes");
+        assert_eq!(value, 7);
+        assert!(!cancel.is_set(), "a run that finished was not cancelled");
+    }
+
+    /// The run stands in for a generation that only ends when cancelled: dropping the awaiting
+    /// future (the disconnect) must set `cancel`, which ends it. The outcome goes over a channel
+    /// with a timeout so a regression fails instead of hanging.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_future_cancels_the_run() {
+        let cancel = Arc::new(WakeEvent::new());
+        let (done_tx, done_rx) = mpsc::channel();
+        let seen = Arc::clone(&cancel);
+        let waiting = run_unless_dropped(&cancel, move || {
+            let mut beats = 0;
+            while !seen.is_set() && beats < 400 {
+                std::thread::sleep(Duration::from_millis(10));
+                beats += 1;
+            }
+            let _ = done_tx.send(seen.is_set());
+        });
+        // The client leaves: the timeout drops the future mid-run.
+        assert!(tokio::time::timeout(Duration::from_millis(100), waiting).await.is_err());
+        let cancelled = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the run ended after the drop");
+        assert!(cancelled, "it ended because cancel was set, not because it ran out of beats");
+    }
+}
+
 #[cfg(test)]
 mod blocking_tests {
     use super::blocking;
@@ -1130,22 +1205,34 @@ pub async fn completions(
         cancel: Arc::new(WakeEvent::new()),
         live: Some(Arc::clone(&live)),
     };
-    let mut pieces: Vec<String> = Vec::new();
-    let mut done: Option<RawDone> = None;
-    let mut emit = |item: RawItem| -> ServiceFlow {
-        match item {
-            RawItem::Piece(piece) => {
-                pieces.push(piece);
-                ServiceFlow::Continue
+    // The run goes to the blocking pool and owns everything it touches, the turn guard included: a
+    // client that leaves drops this future, which sets `cancel` and ends the run, and the turn is
+    // held until the run has really ended.
+    let cancel = Arc::clone(&args.cancel);
+    let ran = run_unless_dropped(&cancel, move || {
+        let _guard = guard;
+        let mut pieces: Vec<String> = Vec::new();
+        let mut done: Option<RawDone> = None;
+        let result = unit.run_raw(args, &mut |item: RawItem| -> ServiceFlow {
+            match item {
+                RawItem::Piece(piece) => {
+                    pieces.push(piece);
+                    ServiceFlow::Continue
+                }
+                RawItem::Ping => ServiceFlow::Continue,
+                RawItem::Done(report) => {
+                    done = Some(report);
+                    ServiceFlow::Continue
+                }
             }
-            RawItem::Ping => ServiceFlow::Continue,
-            RawItem::Done(report) => {
-                done = Some(report);
-                ServiceFlow::Continue
-            }
-        }
+        });
+        (result, pieces, done)
+    })
+    .await;
+    let (result, pieces, done) = match ran {
+        Ok(outcome) => outcome,
+        Err(failure) => return server_failure_response(&failure, state.router.stopping()),
     };
-    let result = blocking(|| unit.run_raw(args, &mut emit));
     if let Err(failure) = result {
         return render_raw_failure(&failure);
     }
