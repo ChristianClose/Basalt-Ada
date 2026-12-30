@@ -1006,11 +1006,11 @@ pub async fn chat_completions(
         return server_failure_response(&failure, state.router.stopping());
     }
     // `req[BIAS_KEY] = checked_bias(req, self.svc.engine)`: after the load, as Python's order has
-    // it. The engine facts come from the state's engine for the resolved model, as the raw path's
-    // bias check does.
-    let engine = state.engines[index].clone();
-    let info = engine.info();
-    let bias = match logit_bias::checked(request.logit_bias.as_ref(), Some(&info), engine.batch()) {
+    // it. The facts come off the **granted replica** (`unit`, re-read above from `turn.replica()`),
+    // which is what Python's `self.svc.engine` is — not off the server's engine for the configured
+    // entry, which on a pool is a different card with its own vocab and batch.
+    let info = unit.engine_info();
+    let bias = match logit_bias::checked(request.logit_bias.as_ref(), info.as_ref(), unit.batch()) {
         Ok(bias) => bias,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
@@ -2727,5 +2727,273 @@ mod tests {
         assert_eq!(calls[0]["function"]["name"], json!("f"));
         assert_eq!(calls[0]["function"]["arguments"], json!("{\"a\": 1}"));
         assert_eq!(out["usage"]["total_tokens"], json!(3));
+    }
+
+    // -- the wired route, end to end -----------------------------------------
+
+    /// A scripted engine that replays one reply and records every prompt it is handed. Only
+    /// `max_context` and `generate` are stated; every other fact
+    /// [`crate::service_core::EngineFacts`] defaults. This is the double that lets the **route**
+    /// be driven without spawning an engine — the reason no test of `chat_completions` existed
+    /// until its engine facts moved off `AppState::engines` onto the granted replica.
+    struct RouteReplayEngine {
+        reply: Vec<u32>,
+        prompts: Mutex<Vec<Vec<u32>>>,
+        /// The start-up `INFO` facts the engine states, or `None` for an engine that states none.
+        /// The route's logit-bias check reads these off the granted replica.
+        info: Option<Map<String, Value>>,
+    }
+
+    impl crate::service_core::EngineFacts for RouteReplayEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn info(&self) -> Option<Map<String, Value>> {
+            self.info.clone()
+        }
+        fn generate(
+            &self,
+            pass: &mut crate::service_core::EnginePass<'_>,
+            emit: &mut dyn FnMut(crate::engine_solo::SoloYield) -> crate::engine_solo::SoloFlow,
+        ) -> Result<(), crate::engine_solo::SoloFailure> {
+            use crate::engine_solo::{SoloFlow, SoloYield};
+            // Record the prompt, as `service_unit.rs`'s double does.
+            let ids: Vec<u32> = match &mut pass.prompt {
+                crate::service_core::PassPrompt::Ids(v) => v.to_vec(),
+                crate::service_core::PassPrompt::Text(pt) => pt.ids(),
+            };
+            self.prompts.lock().unwrap().push(ids);
+            for &token in self.reply.iter() {
+                let yielded = SoloYield::Token(logprobs::PickToken {
+                    id: token as i64,
+                    lp: None,
+                });
+                if emit(yielded) == SoloFlow::Stop {
+                    return Ok(());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// The reply's tokens: the script's text plus the turn's end, as the service's doubles script
+    /// them (`IM_END` is what ends a turn).
+    fn scripted_reply(text: &str) -> Vec<u32> {
+        let tok = crate::text::ByteTokenizer;
+        let mut ids = tok.encode_simple(text, true);
+        ids.extend_from_slice(&tok.encode_simple(qwen4::IM_END, true));
+        ids
+    }
+
+    /// The route's state over one scripted model. The router serves a real
+    /// [`crate::service_unit::ServiceUnit`] whose engine replays a reply; `engines` and
+    /// `tokenizers` stay empty because the route reads its engine facts off the granted replica
+    /// and its tokenizer lives in the service.
+    fn routed_state(reply: Vec<u32>) -> Arc<AppState> {
+        routed_state_stating(None, reply)
+    }
+
+    /// [`routed_state`] with an engine that states the given start-up `INFO` facts.
+    fn routed_state_stating(
+        info: Option<Map<String, Value>>,
+        reply: Vec<u32>,
+    ) -> Arc<AppState> {
+        let engine = Arc::new(RouteReplayEngine {
+            reply,
+            prompts: Mutex::new(Vec::new()),
+            info,
+        });
+        let template = crate::chat_template::ChatTemplate::new(include_str!(
+            "../../serve/chat_template.jinja"
+        ))
+        .expect("the qwen template compiles");
+        let core = crate::service_core::ServiceCore::new(
+            engine,
+            crate::text::ByteTokenizer,
+            Box::new(crate::qwen::Qwen::new()),
+            "m",
+            None,
+        )
+        .with_template(template, false);
+        let unit = Arc::new(crate::service_unit::ServiceUnit::new(core, None))
+            as Arc<dyn RouterUnit>;
+        let router = Router::new(vec![unit], crate::router::RouterConfig::default())
+            .expect("a router over one service builds");
+        Arc::new(AppState {
+            logs: Arc::new(crate::logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo {
+                name: "m".to_string(),
+            }],
+            engines: Vec::new(),
+            tokenizers: Vec::new(),
+            router,
+            grammar: super::super::GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            config_text: None,
+            settings_view: None,
+        })
+    }
+
+    /// The route's answer as a JSON value, whatever its status.
+    async fn answer_json(response: Response) -> (u16, Value) {
+        let status = response.status().as_u16();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("the body reads");
+        let value: Value = serde_json::from_slice(&bytes).expect("the body is JSON");
+        (status, value)
+    }
+
+    /// **The chat route answers a real completion.** Every test in this module until now drove a
+    /// pure helper — a validator, a splitter, the emitter — so nothing proved the wired handler
+    /// turns a request into an OpenAI completion at all. This drives `chat_completions` itself:
+    /// the model resolves through the router, the turn is joined and granted, the prompt is
+    /// prepared on the replica, the run replays a reply, and the answer is a 200 carrying the
+    /// reply's text and its usage.
+    #[tokio::test]
+    async fn the_chat_route_answers_a_completion_end_to_end() {
+        let state = routed_state(scripted_reply("hello from the engine"));
+        let body = json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+        });
+        let (status, out) = answer_json(
+            chat_completions(
+                State(state.clone()),
+                HeaderMap::new(),
+                Bytes::from(body.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK.as_u16(),
+            "a well-formed request over a live model is a 200; got {out}"
+        );
+        let choice = &out["choices"][0];
+        assert_eq!(
+            choice["message"]["content"],
+            json!("hello from the engine"),
+            "the reply's text reached the client; got {out}"
+        );
+        assert_eq!(choice["finish_reason"], json!("stop"));
+        assert_eq!(out["model"], json!("m"));
+        // The usage counts the prompt and the reply, as Python's `usage` does.
+        assert!(
+            out["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0,
+            "the reply's tokens are counted; got {out}"
+        );
+        assert!(
+            out["usage"]["prompt_tokens"].as_u64().unwrap_or(0) > 0,
+            "the prompt is counted; got {out}"
+        );
+        assert_eq!(
+            out["usage"]["total_tokens"],
+            json!(
+                out["usage"]["prompt_tokens"].as_u64().unwrap_or(0)
+                    + out["usage"]["completion_tokens"].as_u64().unwrap_or(0)
+            )
+        );
+    }
+
+    /// The same route over a **streaming** request: the reply goes out as `content` deltas and
+    /// the stream ends with the done frame. The non-streaming test above cannot cover this — the
+    /// two paths build their answer separately (`stream_chat` versus the collected emitter).
+    #[tokio::test]
+    async fn the_chat_route_streams_a_completion_end_to_end() {
+        let state = routed_state(scripted_reply("streamed from the engine"));
+        let body = json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+        });
+        let response = chat_completions(
+            State(state.clone()),
+            HeaderMap::new(),
+            Bytes::from(body.to_string()),
+        )
+        .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "a streaming request is a 200 SSE answer"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("the stream reads");
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(
+            text.contains("data: [DONE]"),
+            "the stream ends with its done frame; got {text:?}"
+        );
+        // The reply goes out one token per frame, so the text is only visible joined: every
+        // `content` delta concatenated is the answer (the `reasoning_content` deltas before it are
+        // the model's thinking, which Python's stream carries the same way).
+        let mut answer = String::new();
+        let mut saw_finish = false;
+        for line in text.lines() {
+            let Some(payload) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if payload == "[DONE]" {
+                continue;
+            }
+            let frame: Value = serde_json::from_str(payload).expect("a frame is JSON");
+            if let Some(content) = frame["choices"][0]["delta"]["content"].as_str() {
+                answer.push_str(content);
+            }
+            if frame["choices"][0]["finish_reason"].is_string() {
+                saw_finish = true;
+            }
+        }
+        assert_eq!(
+            answer, "streamed from the engine",
+            "the content deltas join into the reply"
+        );
+        assert!(saw_finish, "a frame carries the finish reason");
+    }
+
+    /// **The logit-bias check reads the granted replica's engine.** Python is
+    /// `checked(req, self.svc.engine)` — the replica the turn resolved to. This asks for a bias
+    /// from an engine that states `context` (so the check runs) but no `logit_bias` vocab (so this
+    /// build cannot apply it), which is the one refusal that can only happen when the replica's
+    /// own facts are consulted: an engine stating nothing at all leaves the check unstarted, and
+    /// the same request would be a 200. Reading the server's engine list instead — or nothing —
+    /// turns this into a 200.
+    #[tokio::test]
+    async fn the_chat_route_checks_a_logit_bias_against_the_granted_replica() {
+        let mut facts = Map::new();
+        facts.insert("context".to_string(), json!("4096"));
+        let state = routed_state_stating(Some(facts), scripted_reply("checked"));
+        let body = json!({
+            "model": "m",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "logit_bias": { "7": -1.5 },
+        });
+        let (status, out) = answer_json(
+            chat_completions(
+                State(state),
+                HeaderMap::new(),
+                Bytes::from(body.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST.as_u16(),
+            "a bias this engine build cannot apply is refused; got {out}"
+        );
+        assert!(
+            out["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("logit_bias"),
+            "the refusal names the bias; got {out}"
+        );
     }
 }

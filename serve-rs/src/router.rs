@@ -521,6 +521,16 @@ pub trait RouterUnit: Send + Sync {
         false
     }
 
+    /// The engine's start-up `INFO` facts, in the string form [`crate::logit_bias::checked`]
+    /// reads: Python's `checked(req, self.svc.engine)` (`handler_chat.py:54`,
+    /// `handler_raw.py:129`) takes the **granted replica's** engine, so the facts have to come
+    /// off the replica a turn resolved to and not off the server's own list of engines — a pool
+    /// grants a replica whose vocab and batch are the card's, not the configured entry's. An
+    /// engine that states no facts reads as none, and the check passes a bias through unchecked.
+    fn engine_info(&self) -> Option<std::collections::HashMap<String, String>> {
+        None
+    }
+
     /// Python's `svc.sampling_defaults` (`service_core.py`): the model's generation defaults.
     fn sampling_defaults(&self) -> Map<String, Value> {
         Map::new()

@@ -506,6 +506,26 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         self.core.lock().unwrap().engine.unloaded()
     }
 
+    /// The engine's start-up `INFO` facts as strings. [`EngineFacts::info`] hands them on as JSON
+    /// strings (the start-up parses every fact into one), so this unwraps them back — the shape
+    /// `logit_bias::checked` reads. Read off the unit, so a pool's granted replica states its own
+    /// card's facts (Python's `checked(req, self.svc.engine)`).
+    fn engine_info(&self) -> Option<std::collections::HashMap<String, String>> {
+        let facts = self.core.lock().unwrap().engine.info()?;
+        Some(
+            facts
+                .into_iter()
+                .map(|(key, value)| {
+                    let text = match &value {
+                        serde_json::Value::String(text) => text.clone(),
+                        other => other.to_string(),
+                    };
+                    (key, text)
+                })
+                .collect(),
+        )
+    }
+
     /// Python's `svc.sampling_defaults` (`service_core.py`): the model's generation defaults.
     fn sampling_defaults(&self) -> Map<String, Value> {
         self.core.lock().unwrap().sampling_defaults.clone()
