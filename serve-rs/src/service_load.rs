@@ -126,6 +126,30 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     }
 }
 
+fn run_before_load_hook(cmd: &str, timeout: Duration) -> Result<(), String> {
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => return Ok(()),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("timed out after {:.0} s", timeout.as_secs_f64()));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// The model lifecycle: the load/wake/ensure cluster and its helpers — the rest of
 /// `serve/service_load.py` (`ServiceLoad`) that the request gates above only precede. The engine's
 /// lifecycle commands are defaulted seams on [`EngineFacts`](crate::service_core::EngineFacts); the
@@ -133,12 +157,21 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
 ///
 /// Python's tests are the authority; the mirrors are in this module's test block.
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
-    /// Python's `_vision_down`: the vision encoder is attached but its process died. The vision
-    /// encoder lands with p3-vision-engine (EngineVision); until then nothing is down, so a load
-    /// never restarts it.
+    /// Python's `_vision_down`: the vision encoder is attached but its process died.
     pub fn vision_down(&self) -> bool {
-        // Python's `self.vision is not None and hasattr(self.vision, "alive") and not self.vision.alive()`.
-        false
+        let Some(vision) = self.vision.as_ref() else {
+            return false;
+        };
+        !vision.lock().unwrap_or_else(|e| e.into_inner()).alive()
+    }
+
+    fn restart_vision_if_down(&self) {
+        if self.vision_down() {
+            println!("[server] restarting the vision encoder");
+            if let Some(vision) = self.vision.as_ref() {
+                vision.lock().unwrap_or_else(|e| e.into_inner()).restart();
+            }
+        }
     }
 
     /// Python's `free_vram_mib`: free VRAM on the first GPU from NVML; None when unreadable (nothing
@@ -293,23 +326,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             self.wake_engine()?
         };
         if self.loaded() {
-            if self.vision_down() {
-                println!("[server] restarting the vision encoder");
-                // Python's `self.vision.restart()`; the vision encoder lands with p3-vision-engine.
-            }
+            self.restart_vision_if_down();
             return Ok(());
         }
         if let Some(cmd) = &self.before_load {
             println!("[server] before_load: {cmd}");
-            // Python's `subprocess.run(cmd, shell=True, timeout=120, stdin=DEVNULL)`; only an OSError
-            // or a timeout warns (a non-zero exit is not an exception there), and it loads anyway. The
-            // 120s timeout is not enforced (a deviation).
-            let run = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(cmd)
-                .stdin(std::process::Stdio::null())
-                .status();
-            if let Err(e) = run {
+            if let Err(e) = run_before_load_hook(cmd, Duration::from_secs(120)) {
                 println!("[server] warning: before_load command failed ({e}), loading anyway");
             }
         }
@@ -336,10 +358,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
                 )));
             }
         }
-        if self.vision_down() {
-            // first: a GPU encoder takes its VRAM before the engine sizes its cache
-            println!("[server] restarting the vision encoder");
-        }
+        // first: a GPU encoder takes its VRAM before the engine sizes its cache
+        self.restart_vision_if_down();
         if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             // shutdown began while the hook or the VRAM wait ran
             return Err(ServerFailure::EngineDied("the server is stopping".into()));

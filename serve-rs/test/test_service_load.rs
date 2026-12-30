@@ -877,3 +877,11 @@ fn a_vram_resize_during_a_request_is_queued() {
     assert!(starts_worker, "the queued resize needs the worker");
     assert_eq!(core.vram_reserve, None, "the queued resize is not applied yet");
 }
+
+#[test]
+fn before_load_hook_times_out_and_kills_hung_command() {
+    let started = std::time::Instant::now();
+    let err = run_before_load_hook("sleep 10", Duration::from_millis(60)).unwrap_err();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2), "hook timed out promptly: {:?}", started.elapsed());
+}
