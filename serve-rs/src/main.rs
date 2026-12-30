@@ -272,6 +272,23 @@ fn log_filter() -> tracing_subscriber::EnvFilter {
     log_filter_from(std::env::var("RUST_LOG").ok().as_deref())
 }
 
+/// server.py:776-782: where this model's lifetime counters live. Alone, the server keeps them in
+/// `<config>.totals.json`; with several models sharing a config, each keeps its own. `None` when no
+/// totals file is configured. A model name with nothing to slug raises, as Python's
+/// `totals_path_for_model` does.
+fn startup_totals_path(
+    base: Option<&str>,
+    multi: bool,
+    model: &str,
+) -> Result<Option<String>, String> {
+    let Some(base) = base else { return Ok(None); };
+    if multi {
+        Ok(Some(totals::totals_path_for_model(base, model)?))
+    } else {
+        Ok(Some(base.to_string()))
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter(log_filter()).init();
@@ -343,6 +360,13 @@ async fn main() {
     let mut engines = Vec::with_capacity(planned.len());
     let mut tokenizers = Vec::with_capacity(planned.len());
     let mut services: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(planned.len());
+    // server.py:776: the base of the lifetime counters' file. `--totals-file` is not a flag yet (the
+    // launch-options item), so this is Python's default — `<config>.totals.json` beside the config,
+    // or None when neither is set. Several models each keep their own file (server.py:777-782), and
+    // `totals_owner` is the guard against two names slugging to the same file.
+    let totals_base = totals::totals_path_of(None, config_path.to_str());
+    let multi = planned.len() > 1;
+    let mut totals_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (model, args, vision_plan) in planned {
         tracing::info!("starting engine for {} …", model.model_name);
         match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
@@ -389,10 +413,37 @@ async fn main() {
                 // Python's server.py:471-473: `Service(..., Lazy(lambda:
                 // dialect.template(template)))` — the service renders the model's chat template.
                 .with_template(template, EFFORT_END);
-                let core = match vision {
+                let mut core = match vision {
                     Some(v) => core.with_vision(Arc::new(std::sync::Mutex::new(v))),
                     None => core,
                 };
+                // server.py:790-796 (review item 10): this model's totals file, and the saved
+                // lifetime counters + pricing read back at startup. `pricing_cli` stays empty until
+                // the --cost-* flags land, so a saved price is always restored here — exactly what
+                // Python does when no cost flag is given.
+                let totals_path =
+                    match startup_totals_path(totals_base.as_deref(), multi, &model.model_name) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            eprintln!("[server] error: {}: {e}", model.model_name);
+                            std::process::exit(2);
+                        }
+                    };
+                if let Some(path) = totals_path.as_deref() {
+                    if let Some(owner) =
+                        totals_owner.insert(path.to_string(), model.model_name.clone())
+                    {
+                        eprintln!(
+                            "[server] error: model '{}': models '{}' and '{}' would share the totals file {}; rename one of them",
+                            model.model_name, owner, model.model_name, path
+                        );
+                        std::process::exit(2);
+                    }
+                }
+                if let Some(path) = &totals_path {
+                    core.totals_path = Some(PathBuf::from(path));
+                    core.load_totals(None);
+                }
                 // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
                 let vision_card = config::vision_card_of(&model).map(|card| card as i64);
                 services.push(Arc::new(service_unit::ServiceUnit::new(core, vision_card)));
@@ -1695,6 +1746,24 @@ async fn v1_status_page(State(state): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_totals_file_is_shared_alone_and_per_model_when_several() {
+        // server.py:776-782: one model keeps '<config>.totals.json'; several sharing a config each
+        // keep their own. No totals file configured: none.
+        assert_eq!(startup_totals_path(None, false, "A").unwrap(), None);
+        assert_eq!(startup_totals_path(None, true, "A").unwrap(), None);
+        assert_eq!(
+            startup_totals_path(Some("/m/basalt_config.totals.json"), false, "A").unwrap(),
+            Some("/m/basalt_config.totals.json".to_string())
+        );
+        assert_eq!(
+            startup_totals_path(Some("/m/basalt_config.totals.json"), true, "Qwen 3.8 FN").unwrap(),
+            Some("/m/basalt_config.totals.qwen3.8fn.json".to_string())
+        );
+        // A name with nothing to slug raises, as Python's totals_path_for_model does.
+        assert!(startup_totals_path(Some("/m/c.totals.json"), true, " / ").is_err());
+    }
 
     /// A `MakeWriter` that collects everything written to it, so a test can assert on
     /// what the installed subscriber actually emitted.
