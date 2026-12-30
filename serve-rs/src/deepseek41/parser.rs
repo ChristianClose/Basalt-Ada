@@ -1,190 +1,27 @@
-//! The DeepSeek-V4.1 dialect: prompts from DeepSeek's own encoder, `<think>` reasoning and DSML tool calls.
-//!
-//! A faithful Rust port of `serve/models/deepseek41.py`. The call format follows the encoder
-//! (`deepseek41_encoding.rs`) and llama.cpp's parser: a reply is optional reasoning ending in `</think>` (or in
-//! the start of a call block), the answer, then `<｜DSML｜ calls>` holding `<｜DSML｜ invoke name="N">` elements
-//! whose `<｜DSML｜ parameter name="P" string="true|false">` values are text or JSON.
-//!
-//! There is no Jinja template: `DeepseekTemplate.render` delegates to the encoder, so `uses_template_source` is
-//! false. The streaming `DeepseekParser` mirrors the Python state machine exactly, including the ambiguous
-//! empty-close resolution in `after_empty`.
-#![allow(dead_code)] // TODO(p5-dialects + p4-router-service): no production caller until the service layer drives it.
-
-use std::sync::LazyLock;
-
-use regex::Regex;
-use serde_json::{json, Map, Value};
-
-use crate::deepseek41_encoding as enc;
-use crate::dialect::{Caps, Dialect};
-use crate::tool_calls::{hold_back, Event, EventKind, ToolCall};
-
-// ─── the DSML vocabulary (serve/models/deepseek41.py:19-35) ────────────────────────────────────────────────
-
-/// `enc.eos_token` — the end-of-sentence stop.
-const EOS: &str = enc::EOS_TOKEN;
-/// `enc.thinking_end_token`.
-const THINK_END: &str = enc::THINKING_END;
-/// `f"<{enc.dsml_token}{enc.tool_calls_block_name}>"` — `<｜DSML｜ calls>`.
-const CALLS_START: &str = "<\u{ff5c}DSML\u{ff5c} calls>";
-/// `f"</{enc.dsml_token}{enc.tool_calls_block_name}>"` — `</｜DSML｜ calls>`.
-const CALLS_END: &str = "</\u{ff5c}DSML\u{ff5c} calls>";
-/// `f"<{enc.dsml_token}{enc.tool_call_tag_name}"` — `<｜DSML｜ invoke`.
-const INVOKE_START: &str = "<\u{ff5c}DSML\u{ff5c} invoke";
-/// `f"</{enc.dsml_token}{enc.tool_call_tag_name}>"` — `</｜DSML｜ invoke>`.
-const INVOKE_END: &str = "</\u{ff5c}DSML\u{ff5c} invoke>";
-/// `f"<{enc.dsml_token}{enc.tool_parameter_tag_name}"` — `<｜DSML｜ parameter`.
-const PARAM_START: &str = "<\u{ff5c}DSML\u{ff5c} parameter";
-/// `f"</{enc.dsml_token}{enc.tool_parameter_tag_name}>"` — `</｜DSML｜ parameter>`.
-const PARAM_END: &str = "</\u{ff5c}DSML\u{ff5c} parameter>";
-/// Between the answer and the call block.
-const CALLS_GAP: &str = "\n\n";
-/// `CALLS_GAP + CALLS_START`.
-const CALLS_GAP_START: &str = "\n\n<\u{ff5c}DSML\u{ff5c} calls>";
-/// `INVOKE_START + ' name="'`.
-const INVOKE_PREFIX: &str = "<\u{ff5c}DSML\u{ff5c} invoke name=\"";
-/// `PARAM_START + ' name="'`.
-const PARAM_PREFIX: &str = "<\u{ff5c}DSML\u{ff5c} parameter name=\"";
-/// `"\U000F2000"` — stands in for the DSML marker while a message is rendered.
-const DSML_MARK: &str = "\u{f2000}";
-/// `_REASONING_HOLD`.
-const REASONING_HOLD: [&str; 3] = [THINK_END, CALLS_GAP_START, CALLS_START];
-/// `_CONTENT_HOLD`.
-const CONTENT_HOLD: [&str; 2] = [CALLS_GAP_START, CALLS_START];
-/// `_VALUE_HOLD`.
-const VALUE_HOLD: [&str; 1] = [PARAM_END];
-
-/// `INVOKE_HEAD = re.compile(r'^' + re.escape(INVOKE_START) + r' name="([^"]*)">')`.
-static INVOKE_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("^{} name=\"([^\"]*)\">", regex::escape(INVOKE_START))).expect("INVOKE_HEAD")
-});
-/// `PARAM_HEAD = re.compile(r'^' + re.escape(PARAM_START) + r' name="([^"]*)" string="(true|false)">')`.
-static PARAM_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(&format!("^{} name=\"([^\"]*)\" string=\"(true|false)\">", regex::escape(PARAM_START)))
-        .expect("PARAM_HEAD")
-});
-
-/// Python's `_value`: a string parameter's text as it is, else JSON-decoded (the raw text on a parse failure).
-fn value(text: &str, is_string: bool) -> Value {
-    if is_string {
-        Value::String(text.to_string())
-    } else {
-        serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string()))
-    }
-}
-
-/// Python's `_encode_str(x)[1:-1]`: `encode_basestring` without the surrounding quotes.
-fn encode_inner(s: &str) -> String {
-    let quoted = enc::encode_basestring(s);
-    quoted[1..quoted.len() - 1].to_string()
-}
-
-/// Python's `EFFORTS.get(reasoning_effort, reasoning_effort)`: the frontend's words map onto the encoder's scale
-/// and anything else passes through. A null and an absent effort are both the encoder's `None`.
-fn mapped_effort(reasoning_effort: Option<&Value>) -> Option<Value> {
-    match reasoning_effort {
-        None => None,
-        Some(v) if v.is_null() => None,
-        Some(Value::String(s)) if s.as_str() == "low" => Some(Value::String("low".into())),
-        Some(Value::String(s)) if s.as_str() == "medium" => None,
-        Some(Value::String(s)) if s.as_str() == "high" => Some(Value::String("high".into())),
-        Some(Value::String(s)) if s.as_str() == "max" => Some(Value::String("max".into())),
-        Some(other) => Some(other.clone()),
-    }
-}
-
-// ─── the template (serve/models/deepseek41.py:42-64) ───────────────────────────────────────────────────────
-
-/// Python's `DeepseekTemplate`: renders messages with DeepSeek's encoder, taking the same keyword arguments as
-/// the Jinja template. There is no Jinja source (`uses_template_source` is false).
-#[derive(Default)]
-pub struct DeepseekTemplate;
-
-impl DeepseekTemplate {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Python's `DeepseekTemplate.render`. The named keyword arguments (`add_generation_prompt`,
-    /// `enable_thinking`, `reasoning_effort`, `drop_thinking`) are read from `kwargs` with the Python defaults;
-    /// every other key is ignored (Python's `**_`).
-    pub fn render(
-        &self,
-        messages: &Value,
-        tools: Option<&Value>,
-        kwargs: &Map<String, Value>,
-    ) -> Result<String, String> {
-        let messages = messages
-            .as_array()
-            .ok_or_else(|| "messages must be a list".to_string())?;
-        let mut msgs: Vec<Value> = messages.to_vec();
-        if let Some(tools) = tools.and_then(|t| t.as_array()).filter(|t| !t.is_empty()) {
-            let wrapped: Vec<Value> = tools
-                .iter()
-                .map(|t| json!({"type": "function", "function": t}))
-                .collect();
-            let first_is_system =
-                msgs.first().and_then(|m| m.get("role")).and_then(Value::as_str) == Some("system");
-            if first_is_system {
-                if let Some(obj) = msgs[0].as_object_mut() {
-                    obj.insert("tools".to_string(), Value::Array(wrapped));
-                }
-            } else {
-                msgs.insert(0, json!({"role": "system", "content": "", "tools": wrapped}));
-            }
-        }
-        // `mode = "thinking" if enable_thinking is not False else "chat"`: only the exact boolean false turns it off.
-        let mode = if kwargs.get("enable_thinking") == Some(&Value::Bool(false)) {
-            "chat"
-        } else {
-            "thinking"
-        };
-        let effort = mapped_effort(kwargs.get("reasoning_effort"));
-        let drop_thinking = kwargs.get("drop_thinking").and_then(Value::as_bool).unwrap_or(true);
-        let add_generation_prompt =
-            kwargs.get("add_generation_prompt").and_then(Value::as_bool).unwrap_or(true);
-        let mut text = enc::encode_messages(&msgs, mode, &[], drop_thinking, effort.as_ref())?;
-        if !add_generation_prompt {
-            if let Some(last) = msgs.last() {
-                let role = last.get("role").and_then(Value::as_str);
-                if role == Some("user") || role == Some("tool") || role == Some("system") {
-                    let head = enc::ASSISTANT_SP;
-                    if let Some(cut) = text.rfind(head) {
-                        let tail = &text[cut + head.len()..];
-                        if tail == enc::THINKING_START || tail == THINK_END {
-                            text = text[..cut].to_string();
-                        }
-                    }
-                }
-            }
-        }
-        Ok(text)
-    }
-}
-
-// ─── the streaming parser (serve/models/deepseek41.py:76-360) ──────────────────────────────────────────────
+#[allow(unused_imports)]
+use super::*;
 
 /// Python's `DeepseekParser`: an incremental parser of the model's text. `state` is `"reasoning"`, `"content"` or
 /// `"call"`; text is held back while it may still be the start of a marker.
 pub struct DeepseekParser {
     /// `"reasoning"`, `"content"` or `"call"`.
     pub state: &'static str,
-    reasoned: bool,
+    pub(super) reasoned: bool,
     /// Text held while an empty close's ambiguity settles (`None`: not pending).
-    pending: Option<Vec<String>>,
-    buf: String,
-    tools_offered: bool,
-    stream_tools: bool,
+    pub(super) pending: Option<Vec<String>>,
+    pub(super) buf: String,
+    pub(super) tools_offered: bool,
+    pub(super) stream_tools: bool,
     /// Inside a call block: `"between"` | `"invoke"` | `"value"` | `"orphan"`.
-    sub: &'static str,
-    call: Option<ToolCall>,
-    args: Map<String, Value>,
+    pub(super) sub: &'static str,
+    pub(super) call: Option<ToolCall>,
+    pub(super) args: Map<String, Value>,
     /// No argument written yet.
-    first: bool,
-    pname: String,
-    pstring: bool,
-    pvalue_parts: Vec<String>,
-    block_called: bool,
+    pub(super) first: bool,
+    pub(super) pname: String,
+    pub(super) pstring: bool,
+    pub(super) pvalue_parts: Vec<String>,
+    pub(super) block_called: bool,
 }
 
 impl DeepseekParser {
@@ -208,14 +45,14 @@ impl DeepseekParser {
     }
 
     /// Python's `_args`: emit one streamed argument-text piece (only when there is one and tools stream).
-    fn emit_args(&mut self, out: &mut Vec<Event>, piece: &str) {
+    pub(super) fn emit_args(&mut self, out: &mut Vec<Event>, piece: &str) {
         if !piece.is_empty() && self.stream_tools {
             out.push(Event::with_call(EventKind::ToolArgs, piece.to_string(), self.call.clone()));
         }
     }
 
     /// Python's `_end_call`: close the streamed JSON and emit the completed tool call.
-    fn end_call(&mut self, out: &mut Vec<Event>) {
+    pub(super) fn end_call(&mut self, out: &mut Vec<Event>) {
         self.emit_args(out, "}");
         if let Some(call) = self.call.clone() {
             let tool_call = ToolCall {
@@ -231,7 +68,7 @@ impl DeepseekParser {
     // ---- text outside the call block ----
 
     /// Python's `_reasoning`: advance the reasoning channel; true when the state changed.
-    fn reasoning(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn reasoning(&mut self, out: &mut Vec<Event>) -> bool {
         let buf = self.buf.clone();
         if buf.is_empty() {
             return false;
@@ -290,7 +127,7 @@ impl DeepseekParser {
     ///   - a space or tab before it, and a space, tab, quote or punctuation after it: literal;
     ///   - anything else, including a space on one side only: a boundary.
     /// A second close that ends the reply after a space or quote waits for the next character.
-    fn after_empty(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn after_empty(&mut self, out: &mut Vec<Event>) -> bool {
         let buf = self.buf.clone();
         let end = buf.find(THINK_END);
         let calls = buf.find(CALLS_START);
@@ -335,7 +172,7 @@ impl DeepseekParser {
     }
 
     /// Python's `_content`: advance the answer channel; true when the state changed.
-    fn content(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn content(&mut self, out: &mut Vec<Event>) -> bool {
         if self.pending.is_some() {
             return self.after_empty(out);
         }
@@ -371,7 +208,7 @@ impl DeepseekParser {
     // ---- the call block ----
 
     /// Python's `_call`: advance inside the call block; true when more may follow in the buffer.
-    fn call_block(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn call_block(&mut self, out: &mut Vec<Event>) -> bool {
         let buf = self.buf.clone();
         if self.sub == "value" {
             if !buf.contains('<') {
@@ -632,155 +469,3 @@ impl DeepseekParser {
 }
 
 // ─── the dialect (serve/models/deepseek41.py:363-400) ──────────────────────────────────────────────────────
-
-/// The DeepSeek-V4.1 dialect.
-#[derive(Default)]
-pub struct DeepSeek41;
-
-impl DeepSeek41 {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Python's `DeepSeek41.template`: there is no Jinja source; the encoder renders.
-    pub fn template(&self, _source: &str) -> DeepseekTemplate {
-        DeepseekTemplate
-    }
-
-    /// Python's `DeepSeek41.parser`.
-    pub fn parser(&self, thinking: bool, tools: Option<&[Value]>, stream_tools: bool) -> DeepseekParser {
-        DeepseekParser::new(thinking, tools, stream_tools)
-    }
-}
-
-impl Dialect for DeepSeek41 {
-    /// Python's `DeepSeek41.parser`: the DeepSeek 4.1 reply parser.
-    fn parser(
-        &self,
-        thinking: bool,
-        tools: Option<&[Value]>,
-        stream_tools: bool,
-    ) -> Box<dyn crate::output_parser::Parser> {
-        Box::new(DeepseekParser::new(thinking, tools, stream_tools))
-    }
-
-    fn name(&self) -> &'static str {
-        "deepseek41"
-    }
-
-    fn uses_template_source(&self) -> bool {
-        false
-    }
-
-    fn stop_texts(&self) -> &'static [&'static str] {
-        &[EOS]
-    }
-
-    fn reasoning_close(&self) -> &'static str {
-        "\n</think>"
-    }
-
-    fn forced_call_ends_reply(&self) -> bool {
-        true
-    }
-
-    fn nothink_lead(&self) -> &'static str {
-        CALLS_GAP
-    }
-
-    fn image_pad(&self) -> &'static str {
-        enc::IMAGE_PLACEHOLDER
-    }
-
-    fn image_start(&self) -> &'static str {
-        ""
-    }
-
-    fn in_engine_vision(&self) -> bool {
-        true
-    }
-
-    fn caps(&self) -> Caps {
-        Caps {
-            supports_tool_calls: true,
-            supports_parallel_tool_calls: true,
-            supports_reasoning_effort: true,
-            supports_system_role: true,
-            supports_preserve_reasoning: true,
-        }
-    }
-
-    /// Python's `DeepSeek41.effort_level`: the encoder takes the frontend's level as it is.
-    fn effort_level(&self, level: &Value) -> Result<Value, String> {
-        Ok(level.clone())
-    }
-
-    /// Python's `DeepSeek41.template_kwargs`: `preserve_reasoning` becomes the encoder's `drop_thinking`.
-    fn template_kwargs(&self, kwargs: &Map<String, Value>) -> Map<String, Value> {
-        if !kwargs.contains_key("preserve_reasoning") {
-            return kwargs.clone();
-        }
-        let mut out = kwargs.clone();
-        if let Some(preserve) = out.shift_remove("preserve_reasoning") {
-            out.insert("drop_thinking".to_string(), Value::Bool(!enc::py_truthy(&preserve)));
-        }
-        out
-    }
-
-    /// Python's `DeepSeek41.literal_tags`: the frontend's literal tags plus the DSML marker, longest first.
-    fn literal_tags(&self, controls: &[String]) -> Vec<(String, String)> {
-        let mut tags = crate::dialect::literal_tags(controls);
-        tags.push((enc::DSML_TOKEN.to_string(), DSML_MARK.to_string()));
-        tags.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
-        tags
-    }
-
-    fn video_text(&self, _times: &[f64], _rows: usize) -> String {
-        // Python's DeepSeek41 does not override video_text: the base raises NotImplementedError.
-        unimplemented!("DeepSeek41 has no video protocol")
-    }
-
-    /// Python's `DeepSeek41.forced_opening`: the text that opens a call to a tool for a forced tool choice.
-    fn forced_opening(&self, name: Option<&str>) -> String {
-        let mut head = String::with_capacity(64);
-        head.push_str(CALLS_START);
-        head.push('\n');
-        head.push_str(INVOKE_START);
-        head.push_str(" name=\"");
-        if let Some(name) = name {
-            head.push_str(name);
-            head.push_str("\">\n");
-        }
-        head
-    }
-}
-
-/// Python's `DeepseekParser` keeps `state` as the strings "reasoning" / "content" / "call"; the
-/// Rust parser does the same, so this returns it directly.
-impl crate::output_parser::ReplyParserState for DeepseekParser {
-    fn state(&self) -> &'static str {
-        self.state
-    }
-}
-
-impl crate::output_parser::Parser for DeepseekParser {
-    fn feed(&mut self, delta: &str) -> Vec<Event> {
-        // Inherent methods shadow trait methods of the same name, so this is the inherent `feed`.
-        self.feed(delta)
-    }
-    fn finish(&mut self, _capped: bool) -> Vec<Event> {
-        // Python's `finish()` takes no capped flag; the trait's `capped` is ignored.
-        self.finish()
-    }
-    fn buf(&self) -> &str {
-        &self.buf
-    }
-    fn is_base(&self) -> bool {
-        // Python: `isinstance(DeepseekParser(...), OutputParser)` — a standalone parser.
-        false
-    }
-}
-
-#[cfg(test)]
-#[path = "../test/test_deepseek41.rs"]
-mod tests;

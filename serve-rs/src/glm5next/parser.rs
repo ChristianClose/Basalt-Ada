@@ -1,41 +1,5 @@
-//! The GLM-5.3-Flash dialect — a port of `serve/models/glm5next.py`.
-//!
-//! Two pieces, both faithful to the Python module:
-//!
-//! * [`GlmParser`] — the model's own incremental text parser. It is NOT an [`OutputParser`]
-//!   subclass (Python's `GlmParser` subclasses nothing): it is a standalone state machine over
-//!   `reasoning` / `content` / `call` that holds back any text that may still be the start of a
-//!   marker, so a tag split across two deltas is never read as the answer. It emits the same
-//!   [`Event`] / [`ToolCall`] vocabulary as the base parser (reasoning, content, tool_start,
-//!   tool_args, tool_call), decoding each argument per its JSON schema via
-//!   [`crate::tool_calls::decode_param`].
-//! * [`Glm5Next`] — the [`Dialect`]. Unlike `Qwen4`, which composes `Qwen`, `Glm5Next` implements
-//!   the trait directly (Python's `Glm5Next(Dialect)`), overriding only what differs from the base
-//!   class: its stop texts, thinking close, image/video tokens, capability flags, effort vocabulary
-//!   (`low`/`high` plus a numbered budget), `preserve_reasoning` → `clear_thinking`, its `video_text`
-//!   and its tight `forced_opening`.
-//!
-//! Python's `Glm5Next.template` returns the plain `frontend.ChatTemplate` (no tool wrapping, unlike
-//! Qwen's `_Renderer`), and `Glm5Next.parser` returns a [`GlmParser`]; both are inherent methods here
-//! because the [`Dialect`] trait does not carry `template`/`parser` yet (they land with the service
-//! layer, which needs one common type per family).
-//!
-//! Staged module: [`Glm5Next`] and [`crate::dialect::dialect_for`] are ahead of their consumer — the
-//! service layer (p4-router-service) picks a dialect and renders/parses through it — so the
-//! dead-code warnings they would raise are owned by that task.
-
-// TODO(p4-router-service): the service holds the dialect `dialect_for` selects and drives its parser.
-#![allow(dead_code)]
-
-use std::collections::HashMap;
-
-use serde_json::{Map, Value};
-
-use crate::chat_template::{ChatTemplate, TemplateRequestError};
-use crate::dialect::{Caps, Dialect};
-use crate::qwen4::{is_truthy, py_json_dump, py_repr};
-use crate::output_parser::{Parser, ReplyParserState};
-use crate::tool_calls::{decode_param, hold_back, tool_properties, Event, EventKind, ToolCall};
+#[allow(unused_imports)]
+use super::*;
 
 // ---------------------------------------------------------------- the marker spellings
 //
@@ -56,20 +20,20 @@ pub const RESPONSE_END: &str = "</tool_response>";
 
 /// The reply's end token and the two role tokens that open the next turn (the three eos ids of
 /// generation_config.json: 154820, 154827, 154829).
-const END_OF_TEXT: &str = "<|endoftext|>";
-const USER_TURN: &str = "<|user|>";
-const OBSERVATION_TURN: &str = "<|observation|>";
+pub(super) const END_OF_TEXT: &str = "<|endoftext|>";
+pub(super) const USER_TURN: &str = "<|user|>";
+pub(super) const OBSERVATION_TURN: &str = "<|observation|>";
 
 /// The image pad the template's `emit_image()` writes, between its own pair, and the pair's opener.
-const IMAGE_PAD: &str = "<|image|>";
-const IMAGE_START: &str = "<|begin_of_image|>";
+pub(super) const IMAGE_PAD: &str = "<|image|>";
+pub(super) const IMAGE_START: &str = "<|begin_of_image|>";
 /// The video pad and the whole marker the template's `emit_video()` writes.
-const VIDEO_PAD: &str = "<|video|>";
-const VIDEO_MARKER: &str = "<|begin_of_video|><|video|><|end_of_video|>";
+pub(super) const VIDEO_PAD: &str = "<|video|>";
+pub(super) const VIDEO_MARKER: &str = "<|begin_of_video|><|video|><|end_of_video|>";
 
 /// What a held tail is tested against: the parser's own markers, and the reply's end token and the
 /// two role tokens the server stops on (Python's `HOLD`).
-const HOLD: &[&str] = &[
+pub(super) const HOLD: &[&str] = &[
     CALL,
     CALL_END,
     KEY,
@@ -83,18 +47,18 @@ const HOLD: &[&str] = &[
     OBSERVATION_TURN,
 ];
 /// A held tail is only ever tested against the call's own end (Python's `_CALL_END_HOLD`).
-const CALL_END_HOLD: &[&str] = &[CALL_END];
+pub(super) const CALL_END_HOLD: &[&str] = &[CALL_END];
 /// A held argument value is only ever tested against its own end (Python's `_VALUE_HOLD`).
-const VALUE_HOLD: &[&str] = &[VALUE_END];
+pub(super) const VALUE_HOLD: &[&str] = &[VALUE_END];
 
 /// The numbered reasoning budget at or below which the effort is `low` (Python's `level <= 2048`).
-const EFFORT_LOW_BUDGET: i64 = 2048;
+pub(super) const EFFORT_LOW_BUDGET: i64 = 2048;
 
 // ---------------------------------------------------------------- the parser
 
 /// The parser's position: inside a reasoning block, inside the answer, or inside a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
+pub(super) enum State {
     Reasoning,
     Content,
     Call,
@@ -103,26 +67,26 @@ enum State {
 /// Incremental parser of the model's text. Text is held back while it may still be the start of a
 /// marker, so a tag split across deltas is never read as the answer. Python's `GlmParser`.
 pub struct GlmParser {
-    state: State,
-    buf: String,
-    stream_tools: bool,
+    pub(super) state: State,
+    pub(super) buf: String,
+    pub(super) stream_tools: bool,
     /// Each tool's name → its parameter schemas, so an argument can be decoded per its own type.
-    props: HashMap<String, Map<String, Value>>,
-    call: Option<ToolCall>,
-    args: Map<String, Value>,
+    pub(super) props: HashMap<String, Map<String, Value>>,
+    pub(super) call: Option<ToolCall>,
+    pub(super) args: Map<String, Value>,
     /// The parameter whose value is being read ("" when none is).
-    key: String,
+    pub(super) key: String,
     /// The current parameter's JSON schema, for decoding its value.
-    schema: Option<Value>,
+    pub(super) schema: Option<Value>,
     /// The raw pieces of the current argument's value, joined then decoded at its close.
-    raw_parts: Vec<String>,
+    pub(super) raw_parts: Vec<String>,
     /// No argument written yet: the next one opens the streamed JSON object with `{`.
-    first: bool,
+    pub(super) first: bool,
     /// Nothing of the answer written yet: its leading newlines are the format's, not text.
-    lead: bool,
+    pub(super) lead: bool,
     /// A call has been seen this turn.
     #[allow(dead_code)]
-    calls_seen: bool,
+    pub(super) calls_seen: bool,
 }
 
 impl GlmParser {
@@ -164,7 +128,7 @@ impl GlmParser {
     // -- outside a call ------------------------------------------------------------
 
     /// Python's `_text`: report `buf[:upto]` as `kind`, consuming it.
-    fn text_event(&mut self, out: &mut Vec<Event>, kind: EventKind, upto: usize) {
+    pub(super) fn text_event(&mut self, out: &mut Vec<Event>, kind: EventKind, upto: usize) {
         if upto > 0 {
             let text = self.buf[..upto].to_string();
             out.push(Event { kind, text, call: None });
@@ -174,7 +138,7 @@ impl GlmParser {
 
     /// Python's `_emit`: report `buf[:upto]` as the current state's text. Once the answer has begun
     /// (`content`), its leading-newline hold is released.
-    fn emit(&mut self, out: &mut Vec<Event>, upto: usize) {
+    pub(super) fn emit(&mut self, out: &mut Vec<Event>, upto: usize) {
         if upto > 0 && self.state == State::Content {
             self.lead = false;
         }
@@ -189,7 +153,7 @@ impl GlmParser {
     }
 
     /// Python's `_start`: the client gets the call's index before its argument pieces stream into it.
-    fn start_call(&mut self, out: &mut Vec<Event>) {
+    pub(super) fn start_call(&mut self, out: &mut Vec<Event>) {
         if self.stream_tools {
             out.push(Event::with_call(EventKind::ToolStart, String::new(), self.call.clone()));
         }
@@ -197,7 +161,7 @@ impl GlmParser {
 
     /// Python's `_frag`: one argument as a piece of the JSON object the client is streamed; the
     /// pieces of a call join into it.
-    fn frag(&mut self, out: &mut Vec<Event>, name: &str, value: &Value) {
+    pub(super) fn frag(&mut self, out: &mut Vec<Event>, name: &str, value: &Value) {
         if !self.stream_tools {
             return;
         }
@@ -211,7 +175,7 @@ impl GlmParser {
 
     /// Python's `_commit`: close the current argument — a string stays as written, anything else the
     /// schema's type reads it as.
-    fn commit(&mut self, out: &mut Vec<Event>) {
+    pub(super) fn commit(&mut self, out: &mut Vec<Event>) {
         let raw = self.raw_parts.concat();
         let text = raw.trim_matches('\n').to_string();
         let value = match &self.schema {
@@ -229,7 +193,7 @@ impl GlmParser {
     }
 
     /// Python's `_end_call`: close the current argument and report the call.
-    fn end_call(&mut self, out: &mut Vec<Event>) {
+    pub(super) fn end_call(&mut self, out: &mut Vec<Event>) {
         if let Some(call) = self.call.clone() {
             if self.stream_tools {
                 let text = if self.first { "{}" } else { "}" }.to_string();
@@ -249,7 +213,7 @@ impl GlmParser {
 
     /// Python's `_drop_open`: a model that writes the `<think>` the prompt already opened itself —
     /// that opener is not reasoning text.
-    fn drop_open(&mut self) {
+    pub(super) fn drop_open(&mut self) {
         if self.buf.starts_with(THINK) {
             self.buf.drain(..THINK.len());
         }
@@ -257,7 +221,7 @@ impl GlmParser {
 
     /// Python's `_reasoning`: advance the reasoning state; true when the state changed and the buffer
     /// is worth looking at again.
-    fn reasoning_step(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn reasoning_step(&mut self, out: &mut Vec<Event>) -> bool {
         if self.buf.is_empty() {
             return false;
         }
@@ -279,7 +243,7 @@ impl GlmParser {
     }
 
     /// Python's `_content`: advance the answer state; true when a `<think>` or a call was found.
-    fn content_step(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn content_step(&mut self, out: &mut Vec<Event>) -> bool {
         if self.lead {
             // the newlines the template puts after the thinking are not text
             let head = self.buf.trim_start_matches('\n').to_string();
@@ -335,7 +299,7 @@ impl GlmParser {
 
     /// Python's `_call`: advance inside a call — the name, then each parameter between its own pair
     /// of markers, then the call's own end. True when the buffer moved on.
-    fn call_step(&mut self, out: &mut Vec<Event>) -> bool {
+    pub(super) fn call_step(&mut self, out: &mut Vec<Event>) -> bool {
         // the argument's value, up to its own end marker
         if !self.key.is_empty() {
             if !self.buf.contains('<') {
@@ -525,200 +489,3 @@ impl GlmParser {
         out
     }
 }
-
-// ---------------------------------------------------------------- the dialect
-
-/// Python's `Glm5Next`: the GLM-5.3-Flash dialect. Implements [`Dialect`] directly (it composes
-/// nothing); every method below is the override the Python class makes, the rest are the base's.
-#[derive(Default)]
-pub struct Glm5Next;
-
-impl Glm5Next {
-    pub fn new() -> Self {
-        Self
-    }
-
-    /// Python's `Glm5Next.template`: the plain chat-template renderer — no tool wrapping, unlike
-    /// Qwen's `_Renderer`.
-    pub fn template(&self, source: &str) -> Result<ChatTemplate, TemplateRequestError> {
-        ChatTemplate::new(source)
-    }
-
-    /// Python's `Glm5Next.parser`: the model's own incremental parser.
-    pub fn parser(
-        &self,
-        thinking: bool,
-        tools: Option<&[Value]>,
-        stream_tools: bool,
-    ) -> GlmParser {
-        GlmParser::new(thinking, tools, stream_tools)
-    }
-}
-
-impl Dialect for Glm5Next {
-    /// Python's `Glm5Next.parser`: the GLM reply parser.
-    fn parser(
-        &self,
-        thinking: bool,
-        tools: Option<&[Value]>,
-        stream_tools: bool,
-    ) -> Box<dyn crate::output_parser::Parser> {
-        Box::new(GlmParser::new(thinking, tools, stream_tools))
-    }
-
-    fn name(&self) -> &'static str {
-        "glm5next"
-    }
-
-    fn stop_texts(&self) -> &'static [&'static str] {
-        // generation_config.json's eos ids: the end of a reply and the two role tokens that open
-        // the next turn when the model stops speaking
-        &[END_OF_TEXT, USER_TURN, OBSERVATION_TURN]
-    }
-
-    fn reasoning_close(&self) -> &'static str {
-        // closes a <think> the model left open
-        THINK_END
-    }
-
-    fn call_newlines(&self) -> usize {
-        // one newline between the answer and the first call, none inside
-        1
-    }
-
-    fn image_pad(&self) -> &'static str {
-        IMAGE_PAD
-    }
-
-    fn image_start(&self) -> &'static str {
-        IMAGE_START
-    }
-
-    fn video_pad(&self) -> &'static str {
-        VIDEO_PAD
-    }
-
-    fn video_marker(&self) -> &'static str {
-        VIDEO_MARKER
-    }
-
-    fn caps(&self) -> Caps {
-        // chat_template.jinja: tools and several calls per turn, a leading system turn, and a
-        // `reasoning_effort` of only `low` and `high`. Its `clear_thinking` switches the thinking of
-        // turns before the last user one; there is no thinking switch.
-        Caps {
-            supports_tool_calls: true,
-            supports_parallel_tool_calls: true,
-            supports_reasoning_effort: true,
-            supports_system_role: true,
-            supports_preserve_reasoning: true,
-        }
-    }
-
-    fn effort_level(&self, level: &Value) -> Result<Value, String> {
-        // The frontend's level as this template names it: it knows only `low` and `high`, `max` is
-        // its own default, and a numbered budget splits the way the frontend's automatic effort does.
-        // Python's `isinstance(level, int)` admits a bool too (isinstance(True, int)).
-        let as_int: Option<i64> = match level.as_bool() {
-            Some(b) => Some(b as i64),
-            None => level.as_i64().or_else(|| level.as_u64().map(|u| u as i64)),
-        };
-        if let Some(budget) = as_int {
-            return Ok(Value::String(if budget <= EFFORT_LOW_BUDGET {
-                "low".to_string()
-            } else {
-                "high".to_string()
-            }));
-        }
-        let mapped = match level.as_str() {
-            Some("minimal") | Some("low") => "low",
-            Some("medium") | Some("high") => "high",
-            Some("max") => "max",
-            _ => {
-                return Err(format!(
-                    "unknown reasoning effort {}",
-                    py_repr(level)
-                ))
-            }
-        };
-        Ok(Value::String(mapped.to_string()))
-    }
-
-    fn template_kwargs(&self, kwargs: &Map<String, Value>) -> Map<String, Value> {
-        // `preserve_reasoning` (keep earlier turns' thinking) is this template's `clear_thinking`,
-        // inverted; the renamed key is appended last, as Python's `out.pop` + re-insert does.
-        if !kwargs.contains_key("preserve_reasoning") {
-            return kwargs.clone();
-        }
-        let mut out = kwargs.clone();
-        if let Some(value) = out.shift_remove("preserve_reasoning") {
-            out.insert(
-                "clear_thinking".to_string(),
-                Value::Bool(!is_truthy(&value)),
-            );
-        }
-        out
-    }
-
-    fn literal_tags(&self, controls: &[String]) -> Vec<(String, String)> {
-        crate::dialect::literal_tags(controls)
-    }
-
-    fn video_text(&self, times: &[f64], _rows: usize) -> String {
-        // the template's emit_video() writes one group's marker; each group keeps its own time
-        // ahead of it (the row count is this model's own, not the marker's)
-        let marker = self.video_marker();
-        times
-            .iter()
-            .map(|t| format!("<{t:.1} seconds>{marker}"))
-            .collect()
-    }
-
-    fn forced_opening(&self, name: Option<&str>) -> String {
-        // The template's own form, tight: the engine replays its tool grammar over these tokens
-        // before the model is asked, and that grammar is built from the adapter's ToolForm, which
-        // puts nothing between the opening, the name and the first <arg_key>.
-        match name {
-            Some(name) if !name.is_empty() => format!("{CALL}{name}{KEY}"),
-            _ => CALL.to_string(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------- tests
-
-/// Python's `GlmParser` keeps its state as the strings "reasoning" / "content" / "call"; the Rust
-/// parser uses a `State` enum, so this maps it back to those exact names (what `run` compares
-/// against).
-impl ReplyParserState for GlmParser {
-    fn state(&self) -> &'static str {
-        match self.state {
-            State::Reasoning => "reasoning",
-            State::Content => "content",
-            State::Call => "call",
-        }
-    }
-}
-
-impl Parser for GlmParser {
-    fn feed(&mut self, delta: &str) -> Vec<Event> {
-        // Inherent methods shadow trait methods of the same name, so this is the inherent `feed`.
-        self.feed(delta)
-    }
-    fn finish(&mut self, _capped: bool) -> Vec<Event> {
-        // GlmParser's `finish` takes no `capped` flag (Python's `finish()`); the trait's `capped`
-        // is ignored, mirroring that the standalone parser has no capped finish.
-        self.finish()
-    }
-    fn buf(&self) -> &str {
-        &self.buf
-    }
-    fn is_base(&self) -> bool {
-        // Python: `isinstance(GlmParser(...), OutputParser)` — it is a standalone parser.
-        false
-    }
-}
-
-#[cfg(test)]
-#[path = "../test/test_glm5next.rs"]
-mod tests;
