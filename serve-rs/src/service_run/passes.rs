@@ -119,6 +119,7 @@ pub(super) fn run_one_pass<'a, T: ControlSource + DetokSource + CoreTokenizer>(
     } = state;
     let emb_ref: Option<&str> = emb.as_deref();
     let mut pass_res: Option<PassResult> = None;
+    #[allow(clippy::never_loop)]
     'passes: loop {
             let soft: Option<Arc<WakeEvent>> = if soft_stops {
                 Some(Arc::new(WakeEvent::new()))
