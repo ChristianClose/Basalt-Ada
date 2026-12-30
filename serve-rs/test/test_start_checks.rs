@@ -128,7 +128,7 @@ fn model_file_problems_names_what_is_missing() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o0)).unwrap();
     }
 
     let entry = |model: String, alias: Option<&str>, config: Option<&str>, mock: bool| -> Parsed {

@@ -50,9 +50,11 @@ impl Engine {
         let mut child = self.child.lock().await;
         if matches!(child.try_wait(), Ok(None)) {
             // Python: `not self.silent_note` — a death note already recorded stands.
-            let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
-            if note.is_none() {
-                *note = Some(format!("{why}; the engine was retired"));
+            {
+                let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
+                if note.is_none() {
+                    *note = Some(format!("{why}; the engine was retired"));
+                }
             }
             let _ = child.start_kill();
             let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;

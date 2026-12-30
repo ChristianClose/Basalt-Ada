@@ -201,6 +201,7 @@ fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
 
         let marks = core.marks().map_err(setup_failure)?;
         let stop_ids = core.stop_ids();
+        let emb_guard = emb_guard.or_else(|| core.emb_guard.take());
         let emb: Option<String> = emb_guard
             .as_ref()
             .map(|g| g.0.clone())

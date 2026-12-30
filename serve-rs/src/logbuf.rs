@@ -77,8 +77,9 @@ pub struct LogBuffer {
     /// The concurrent-stream slots. Python's `clients = BoundedSemaphore(8)`. Held in an `Arc`
     /// because `try_acquire_owned` consumes one, which the permit keeps alive.
     clients: Arc<Semaphore>,
-    /// Wakes `/api/logs/stream` tasks immediately whenever new lines arrive.
-    notify: Arc<tokio::sync::Notify>,
+    /// Wakes `/api/logs/stream` tasks immediately whenever new lines arrive (versioned watch
+    /// prevents lost wakeups between snapshot and await).
+    wake_tx: tokio::sync::watch::Sender<i64>,
 }
 
 impl LogBuffer {
@@ -89,6 +90,7 @@ impl LogBuffer {
 
     /// An empty buffer holding at most `capacity` lines.
     pub fn with_capacity(capacity: usize) -> Self {
+        let (wake_tx, _) = tokio::sync::watch::channel(0i64);
         Self {
             inner: Mutex::new(BufferInner {
                 lines: VecDeque::new(),
@@ -98,13 +100,13 @@ impl LogBuffer {
             }),
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             clients: Arc::new(Semaphore::new(LOG_STREAM_SLOTS)),
-            notify: Arc::new(tokio::sync::Notify::new()),
+            wake_tx,
         }
     }
 
-    /// A future that resolves on the next [`LogBuffer::add`] call.
-    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
+    /// A watch receiver that advances whenever [`LogBuffer::add`] appends lines.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<i64> {
+        self.wake_tx.subscribe()
     }
 
     /// Take one of the ring's stream slots, or `None` when all [`LOG_STREAM_SLOTS`] are busy. Python's
@@ -119,7 +121,7 @@ impl LogBuffer {
         let now = round3(now_secs());
         let cleaned = ANSI.replace_all(text, "");
         let mut added = false;
-        {
+        let last = {
             let mut inner = self.inner.lock().unwrap();
             for raw in cleaned.split('\n') {
                 let msg = take_chars(raw.trim_end(), MAX_LINE);
@@ -141,9 +143,10 @@ impl LogBuffer {
                 });
                 added = true;
             }
-        }
+            inner.last
+        };
         if added {
-            self.notify.notify_waiters();
+            let _ = self.wake_tx.send(last);
         }
     }
 

@@ -118,6 +118,7 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// whose `.path` the handler sets and [`ServiceCore::run`] reads, passing it to the engine and
     /// unlinking it after). `None`: the request names no embeddings.
     pub embeddings: RefCell<Option<String>>,
+    pub(crate) emb_guard: Option<Arc<crate::service_run::EmbeddingsGuard>>,
     // ─── the model lifecycle state (Python's `service_load.ServiceLoad.__init__`) ───
     /// Python's `external_sleep`: POST /sleep parked the model by hand; POST /wake before using it
     /// (`load`/`ensure_loaded` refuse while it is set).
@@ -260,6 +261,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             pool_gpu: None,
             request_ctx: RequestCtx::default(),
             embeddings: RefCell::new(None),
+            emb_guard: None,
             external_sleep: false,
             sleep_refused_at: None,
             idle_unload_s: 0.0,

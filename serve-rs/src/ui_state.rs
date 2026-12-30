@@ -36,6 +36,7 @@ pub struct Published {
     /// Bumped on every publish. Python's `version`.
     pub version: u64,
     /// The state frame. Python's `frame`.
+    #[allow(dead_code)] // read in unit tests; production SSE streams share `frame_json`.
     pub frame: Value,
     /// Pre-serialized JSON string of `frame`, shared across all connected UI SSE streams.
     pub frame_json: Arc<str>,

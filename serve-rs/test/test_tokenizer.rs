@@ -417,6 +417,16 @@ mod encode_tests {
     }
 
     #[test]
+    fn encode_plain_deduplicates_and_caches_repeated_cold_misses() {
+        let tk = test_tokenizer("qwen35");
+        let ids = tk.encode("ab<u>ab<u>ab", false, &[], &[]).unwrap();
+        assert_eq!(ids, vec![2, 7, 2, 7, 2]);
+        let ids2 = tk.encode("ab<u>ab<u>ab", false, &[], &[]).unwrap();
+        assert_eq!(ids, ids2);
+        assert_eq!(tk.decode(&ids), "ab<u>ab<u>ab");
+    }
+
+    #[test]
     fn ignore_merges_uses_a_whole_entry() {
         // "abc" is a whole vocabulary entry that no merge produces: qwen4 (ignore_merges) takes it directly...
         let q4 = test_tokenizer("qwen4");

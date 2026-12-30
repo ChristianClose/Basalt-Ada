@@ -269,28 +269,51 @@ impl Encoder {
             return Ok(Vec::new());
         }
         let mut out: Vec<u32> = Vec::with_capacity(pieces.len());
-        let mut misses: Vec<(&str, Vec<u32>)> = Vec::new();
+        let mut resolved: Vec<Option<Vec<u32>>> = Vec::with_capacity(pieces.len());
+        let mut missing_idx: Vec<usize> = Vec::new();
         {
             let cache = self.0.piece_cache.read().unwrap_or_else(|e| e.into_inner());
-            for &piece in &pieces {
+            for (i, &piece) in pieces.iter().enumerate() {
                 if let Some(got) = cache.get(piece) {
-                    out.extend_from_slice(got);
+                    resolved.push(Some(got.clone()));
                 } else {
-                    let got = self.piece_ids(piece)?;
-                    out.extend_from_slice(&got);
-                    if piece.chars().count() <= PIECE_CACHE_CHARS {
-                        misses.push((piece, got));
-                    }
+                    resolved.push(None);
+                    missing_idx.push(i);
                 }
             }
         }
-        if !misses.is_empty() {
+        if missing_idx.is_empty() {
+            for item in resolved {
+                if let Some(got) = item {
+                    out.extend_from_slice(&got);
+                }
+            }
+            return Ok(out);
+        }
+        // Compute each unique missing piece once outside the cache lock.
+        let mut local_misses: HashMap<&str, Vec<u32>> = HashMap::with_capacity(missing_idx.len());
+        for &i in &missing_idx {
+            let piece = pieces[i];
+            if !local_misses.contains_key(piece) {
+                let got = self.piece_ids(piece)?;
+                local_misses.insert(piece, got);
+            }
+        }
+        for (i, slot) in resolved.iter().enumerate() {
+            match slot {
+                Some(got) => out.extend_from_slice(got),
+                None => out.extend_from_slice(&local_misses[pieces[i]]),
+            }
+        }
+        {
             let mut cache = self.0.piece_cache.write().unwrap_or_else(|e| e.into_inner());
-            for (piece, got) in misses {
+            for (piece, got) in local_misses {
                 if cache.len() >= PIECE_CACHE_MAX {
                     break;
                 }
-                cache.entry(piece.to_string()).or_insert(got);
+                if piece.chars().count() <= PIECE_CACHE_CHARS {
+                    cache.entry(piece.to_string()).or_insert(got);
+                }
             }
         }
         Ok(out)

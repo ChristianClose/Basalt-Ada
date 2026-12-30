@@ -591,3 +591,16 @@ fn tail_skip_omits_matching_lines_from_buffer() {
     handle.join().unwrap();
     let _ = std::fs::remove_file(&log);
 }
+
+#[tokio::test]
+async fn log_stream_watch_wakes_without_lost_wakeup() {
+    let b = Arc::new(LogBuffer::new());
+    let mut rx = b.subscribe();
+    let _ = *rx.borrow_and_update();
+    b.add("srv", "hello watch\n");
+    tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed())
+        .await
+        .expect("watch must wake immediately without lost wakeup")
+        .expect("sender stays alive");
+    assert_eq!(*rx.borrow(), 1);
+}

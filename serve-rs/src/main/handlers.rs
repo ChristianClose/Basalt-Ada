@@ -93,12 +93,9 @@ pub(crate) async fn api_logs(State(state): State<Arc<AppState>>, req: Request) -
 pub(crate) const LOG_STREAM_HEARTBEAT_S: u64 = 10;
 
 /// The `/api/logs/stream` producer: Python's `stream_logs` loop. The ring's current window goes out
-/// immediately as an `event: logs` frame, then waits on [`logbuf::LogBuffer::notified`] so new lines
-/// push without polling. Every [`LOG_STREAM_HEARTBEAT_S`] seconds of quiet sends an SSE comment.
-/// seconds of quiet sends an SSE comment so the connection stays alive. The loop ends when the client
-/// is gone — `send` fails once the receiver is dropped — and the `permit` (one of the ring's stream
-/// slots) is held until then. Python's `log_stop` event has no counterpart here: the server has no
-/// shutdown signal, so the disconnect is the stop.
+/// immediately as an `event: logs` frame, then waits on [`logbuf::LogBuffer::subscribe`] so new lines
+/// push without polling and without lost wakeups. Every [`LOG_STREAM_HEARTBEAT_S`] seconds of quiet
+/// sends an SSE comment.
 pub(crate) async fn run_log_stream(
     logs: Arc<logbuf::LogBuffer>,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -112,8 +109,9 @@ pub(crate) async fn run_log_stream(
     let mut instance = instance;
     let mut initial = true;
     let mut heartbeat = std::time::Instant::now();
+    let mut rx = logs.subscribe();
     loop {
-        let notified = logs.notified();
+        let _ = *rx.borrow_and_update();
         let snapshot = logs.snapshot(after, limit as usize, instance.as_deref());
         if initial || !snapshot.lines.is_empty() || snapshot.reset {
             let event = axum::response::sse::Event::default()
@@ -130,12 +128,16 @@ pub(crate) async fn run_log_stream(
         }
         let wait = std::time::Duration::from_secs(LOG_STREAM_HEARTBEAT_S)
             .saturating_sub(heartbeat.elapsed());
-        if tokio::time::timeout(wait, notified).await.is_err() {
-            let beat = axum::response::sse::Event::default().comment("heartbeat");
-            if tx.send(Ok(beat)).is_err() {
-                break;
+        match tokio::time::timeout(wait, rx.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                let beat = axum::response::sse::Event::default().comment("heartbeat");
+                if tx.send(Ok(beat)).is_err() {
+                    break;
+                }
+                heartbeat = std::time::Instant::now();
             }
-            heartbeat = std::time::Instant::now();
         }
     }
 }
@@ -181,8 +183,8 @@ pub(crate) async fn run_state_stream(
     tx: tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) {
     let _permit = permit; // one stream slot, held for the life of the stream
-    ui_state.start(); // Python's `state.start()`: spawn the publisher unless it is running.
     let mut rx = ui_state.subscribe();
+    ui_state.start(); // Python's `state.start()`: spawn the publisher unless it is running.
     let mut version = 0u64; // the client-local `version`, starting at 0 (Python's `version = 0`).
     loop {
         if ui_state.is_stopped() {

@@ -60,10 +60,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// fails, as Python's `except BaseException: self.drop_embeddings(); raise` does.
     pub fn prepare(&mut self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
         *self.embeddings.borrow_mut() = None;
+        self.emb_guard = None;
         let ctx = self.prepare_ctx();
         let prepared = ctx.prepare_with(args, &mut || self.ensure_loaded())?;
         if let Some(guard) = &prepared.embeddings {
             *self.embeddings.borrow_mut() = Some(guard.0.clone());
+            self.emb_guard = Some(Arc::clone(guard));
         }
         Ok(prepared)
     }

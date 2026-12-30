@@ -139,7 +139,8 @@ fn nvml_str(buf: &[u8]) -> String {
 struct NvmlSyms {
     device_count: Option<unsafe extern "C" fn(*mut c_uint) -> c_int>,
     get_handle: Option<unsafe extern "C" fn(c_uint, *mut *mut c_void) -> c_int>,
-    compute_procs: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfo) -> c_int>,
+    compute_procs_v3: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfo) -> c_int>,
+    compute_procs_v2: Option<unsafe extern "C" fn(*mut c_void, *mut c_uint, *mut NvmlProcessInfo) -> c_int>,
     mem_v1: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> c_int>,
     mem_v2: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlMemoryV2) -> c_int>,
     util: Option<unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> c_int>,
@@ -175,8 +176,8 @@ fn nvml_syms(lib: *mut c_void) -> Option<&'static NvmlSyms> {
             device_count: sym_fn(lib, "nvmlDeviceGetCount_v2").or_else(|| sym_fn(lib, "nvmlDeviceGetCount")),
             get_handle: sym_fn(lib, "nvmlDeviceGetHandleByIndex_v2")
                 .or_else(|| sym_fn(lib, "nvmlDeviceGetHandleByIndex")),
-            compute_procs: sym_fn(lib, "nvmlDeviceGetComputeRunningProcesses_v3")
-                .or_else(|| sym_fn(lib, "nvmlDeviceGetComputeRunningProcesses_v2")),
+            compute_procs_v3: sym_fn(lib, "nvmlDeviceGetComputeRunningProcesses_v3"),
+            compute_procs_v2: sym_fn(lib, "nvmlDeviceGetComputeRunningProcesses_v2"),
             mem_v1: sym_fn(lib, "nvmlDeviceGetMemoryInfo"),
             mem_v2: sym_fn(lib, "nvmlDeviceGetMemoryInfo_v2"),
             util: sym_fn(lib, "nvmlDeviceGetUtilizationRates"),
@@ -369,13 +370,16 @@ impl Nvml {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if let Some(f) = nvml_syms(self.lib).and_then(|s| s.compute_procs) {
-            unsafe {
-                let mut count: c_uint = 64;
-                let mut arr: [NvmlProcessInfo; 64] = std::mem::zeroed();
-                if f(self.dev, &mut count, arr.as_mut_ptr()) == 0 {
-                    for info in arr.iter().take(count as usize) {
-                        out.push((info.pid, info.used));
+        if let Some(syms) = nvml_syms(self.lib) {
+            for f in [syms.compute_procs_v3, syms.compute_procs_v2].into_iter().flatten() {
+                unsafe {
+                    let mut count: c_uint = 64;
+                    let mut arr: [NvmlProcessInfo; 64] = std::mem::zeroed();
+                    if f(self.dev, &mut count, arr.as_mut_ptr()) == 0 {
+                        for info in arr.iter().take(count as usize) {
+                            out.push((info.pid, info.used));
+                        }
+                        return out;
                     }
                 }
             }
@@ -398,6 +402,9 @@ impl Nvml {
     }
 
     pub fn name(&self) -> Option<String> {
+        if !self.ok() {
+            return None;
+        }
         let f = nvml_syms(self.lib).and_then(|s| s.name)?;
         unsafe {
             let mut buf = [0u8; 96];
@@ -431,6 +438,9 @@ impl Nvml {
     }
 
     pub fn bus_id(&self) -> Option<String> {
+        if !self.ok() {
+            return None;
+        }
         let f = nvml_syms(self.lib).and_then(|s| s.pci_info)?;
         unsafe {
             let mut p: NvmlPciInfo = std::mem::zeroed();
@@ -442,6 +452,9 @@ impl Nvml {
     }
 
     pub fn throttle(&self) -> Option<String> {
+        if !self.ok() {
+            return None;
+        }
         let f = nvml_syms(self.lib).and_then(|s| s.throttle)?;
         let bits = unsafe {
             let mut v: u64 = 0;
@@ -452,6 +465,9 @@ impl Nvml {
 
     pub fn read(&self) -> GpuReadings {
         let mut out = GpuReadings::default();
+        if !self.ok() {
+            return out;
+        }
         let Some(syms) = nvml_syms(self.lib) else {
             return out;
         };

@@ -16,6 +16,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// Python's `drop_embeddings`: unlink this request's image embeddings file if it is still there. A run
     /// removes it at the end; a request whose client left before the run began ends here.
     pub(super) fn drop_embeddings(&mut self) {
+        self.emb_guard = None;
         let path = self.embeddings.borrow_mut().take();
         if let Some(path) = path {
             let _ = std::fs::remove_file(path);

@@ -961,3 +961,101 @@ fn unit_prepare_embeddings_guard_is_per_request_and_unlinks_on_drop() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn unit_prepare_with_down_vision_does_not_deadlock_on_fifo() {
+    struct DownVisionEngine {
+        restarts: std::sync::atomic::AtomicUsize,
+        alive: std::sync::atomic::AtomicBool,
+    }
+    impl EngineFacts for DownVisionEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive.load(Ordering::SeqCst))
+        }
+        fn restart(&self, _tries: Option<i64>) -> Result<(), ServerFailure> {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct FakeVisionEngine;
+    impl crate::vision::VisionEngine for FakeVisionEngine {
+        fn encode_images(
+            &mut self,
+            jobs: &[(std::path::PathBuf, std::path::PathBuf)],
+            _register: bool,
+        ) -> Result<Vec<String>, String> {
+            for (_, out) in jobs {
+                std::fs::write(out, b"sve-bytes").map_err(|e| e.to_string())?;
+            }
+            Ok(vec!["OK 7 2 2 5".to_string(); jobs.len()])
+        }
+        fn encode_video(
+            &mut self,
+            _video: &std::path::Path,
+            _out: &std::path::Path,
+            _words: &str,
+        ) -> Result<String, String> {
+            Ok("OK 0 0 0 0".to_string())
+        }
+    }
+    let mut vision = crate::vision::Vision::new(false);
+    let dir = vision.dir.clone();
+    vision.in_engine = true;
+    vision.engine = Some(Box::new(FakeVisionEngine));
+    vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+    vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
+    // `in_engine` is true and `eng.alive()` is initially false, exercising `encode_items`'s
+    // FIFO-held `ensure_loaded()` path without deadlocking on the non-reentrant FIFO.
+    let eng = Arc::new(DownVisionEngine {
+        restarts: std::sync::atomic::AtomicUsize::new(0),
+        alive: std::sync::atomic::AtomicBool::new(false),
+    });
+    let template = crate::chat_template::ChatTemplate::new(include_str!(
+        "../../serve/chat_template.jinja"
+    ))
+    .unwrap();
+    let core = ServiceCore::new(
+        eng.clone(),
+        ByteTokenizer,
+        Box::new(Qwen::new()),
+        "qwen",
+        None,
+    )
+    .with_template(template, false)
+    .with_vision(Arc::new(Mutex::new(vision)));
+    let unit = Arc::new(ServiceUnit::new(core, None));
+
+    let media_req = serde_json::json!({"messages": [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        ]
+    }]});
+    let (with_image, _, _) = crate::frontend::openai_to_messages(&media_req, false).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let u = Arc::clone(&unit);
+    let handle = std::thread::spawn(move || {
+        let kwargs = Map::new();
+        let res = u.prepare(&ChatPrepareArgs {
+            messages: &with_image,
+            tools: None,
+            kwargs: &kwargs,
+            max_new: 0,
+            force: None,
+        });
+        let _ = tx.send(res.is_ok());
+    });
+    let ok = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("unit.prepare must not deadlock on non-reentrant FIFO when vision is down");
+    assert!(ok, "unit.prepare succeeds after reloading");
+    assert_eq!(eng.restarts.load(Ordering::SeqCst), 1);
+    let _ = handle.join();
+    std::fs::remove_dir_all(&dir).ok();
+}

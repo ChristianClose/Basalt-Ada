@@ -140,6 +140,14 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
         if !fifo.acquire_timeout(LOAD_FIFO_TIMEOUT) {
             return Err(ServerFailure::QueueTimeout("waiting for the model's turn".into()));
         }
+        let out = self.unit_ensure_loaded_with_fifo_held();
+        fifo.release();
+        out
+    }
+
+    /// Runs `ensure_loaded` without holding `core.lock()`, assuming `core.fifo` is already held
+    /// by the caller (e.g., `unit_load` or `PrepareCtx::encode_items` / `prompt_ids_with`).
+    pub(super) fn unit_ensure_loaded_with_fifo_held(&self) -> Result<(), ServerFailure> {
         let (kind, snap, on_loaded, early) = {
             let mut core = self.core.lock().unwrap();
             if core.external_sleep {
@@ -175,7 +183,6 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
             }
         };
         if let Some(res) = early {
-            fifo.release();
             return res;
         }
         let snap = snap.expect("load snapshot");
@@ -207,18 +214,17 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
                 f();
             }
         }
-        fifo.release();
         out
     }
 
     pub(super) fn unit_prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
         let ctx = self.core.lock().unwrap().prepare_ctx();
-        ctx.prepare_with(args, &mut || self.unit_load())
+        ctx.prepare_with(args, &mut || self.unit_ensure_loaded_with_fifo_held())
     }
 
     pub(super) fn unit_count_tokens(&self, req: &Value) -> Result<usize, String> {
         let ctx = self.core.lock().unwrap().prepare_ctx();
-        ctx.count_tokens_with(req, &mut || self.unit_load())
+        ctx.count_tokens_with(req, &mut || self.unit_ensure_loaded_with_fifo_held())
     }
 
     pub(super) fn unit_apply_template(&self, req: &Value) -> Result<String, String> {
