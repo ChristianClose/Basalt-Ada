@@ -2928,8 +2928,9 @@ impl VisionEngine for Engine {
         register: bool,
     ) -> Result<Vec<String>, String> {
         let command = encode_images_command(jobs, register)?;
-        let outcome = tokio::runtime::Handle::current()
-            .block_on(self.encode_async(&command, jobs.len(), "image", ENC_TIMEOUT_S));
+        let outcome = self.block_on_server(|runtime| {
+            runtime.block_on(self.encode_async(&command, jobs.len(), "image", ENC_TIMEOUT_S))
+        });
         match outcome {
             EncodeOutcome::Replied(lines) => Ok(lines),
             EncodeOutcome::Refused(message) | EncodeOutcome::Died(message) => Err(message),
@@ -2938,8 +2939,9 @@ impl VisionEngine for Engine {
 
     fn encode_video(&mut self, video: &Path, out: &Path, words: &str) -> Result<String, String> {
         let command = encode_video_command(video, out, words)?;
-        let outcome = tokio::runtime::Handle::current()
-            .block_on(self.encode_async(&command, 1, "video", ENC_TIMEOUT_S));
+        let outcome = self.block_on_server(|runtime| {
+            runtime.block_on(self.encode_async(&command, 1, "video", ENC_TIMEOUT_S))
+        });
         match outcome {
             EncodeOutcome::Replied(mut lines) => lines
                 .pop()

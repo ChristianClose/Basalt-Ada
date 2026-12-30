@@ -2367,3 +2367,69 @@ while True:
 
     engine.shutdown().await;
 }
+
+/// Calling `VisionEngine::encode_images` / `encode_video` from either a bare thread (no Tokio
+/// reactor) or a runtime worker must bridge via `block_on_server` rather than panicking on
+/// `Handle::current().block_on(...)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vision_engine_encode_bridges_from_bare_thread_and_worker() {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let double = std::env::temp_dir()
+        .join(format!("basalt_encode_double_{}_{count}.py", std::process::id()));
+    std::fs::write(
+        &double,
+        r#"#!/usr/bin/env python3
+import sys
+print("INFO batch_slots=0", flush=True)
+print("READY 4096 stop", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if line.startswith(("ENC ", "ENCM ", "ENCV ")):
+        print("ENC OK 16 1 1 1", flush=True)
+    elif line == "QUIT":
+        break
+"#,
+    )
+    .expect("writes encode double");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&double, std::fs::Permissions::from_mode(0o755))
+            .expect("makes encode double executable");
+    }
+
+    let mut engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
+        .await
+        .expect("the encode double starts and reports READY");
+
+    let img_job = [(PathBuf::from("/tmp/a.img"), PathBuf::from("/tmp/a.emb"))];
+    // On a Tokio worker thread: must use block_in_place via block_on_server, not panic.
+    let worker_res = VisionEngine::encode_images(&mut engine, &img_job, false)
+        .expect("worker encode succeeds");
+    assert_eq!(worker_res, vec!["OK 16 1 1 1".to_string()]);
+
+    // On a bare std::thread (no Handle::current()): must enter engine.rt via block_on_server.
+    let mut bare_engine = engine.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let img_res = VisionEngine::encode_images(&mut bare_engine, &img_job, false);
+        let vid_res = VisionEngine::encode_video(
+            &mut bare_engine,
+            Path::new("/tmp/v.mp4"),
+            Path::new("/tmp/v.emb"),
+            "hi",
+        );
+        let _ = tx.send((img_res, vid_res));
+    });
+    let (img_res, vid_res) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bare thread encode completes without panicking");
+    assert_eq!(img_res.expect("bare image encode succeeds"), vec!["OK 16 1 1 1".to_string()]);
+    assert_eq!(vid_res.expect("bare video encode succeeds"), "OK 16 1 1 1".to_string());
+
+    engine.shutdown().await;
+}
