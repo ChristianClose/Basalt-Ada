@@ -23,14 +23,14 @@ use crate::errors::{ControlFailure, ServerFailure, MODEL_BUSY_MESSAGE};
 use crate::monitor::{Monitor, MonitorHost};
 use crate::prompt::{PromptText, PromptTokenizer};
 use crate::router::{RouterUnit, TotalsResetError};
-use crate::service_core::{CoreTokenizer, LoadKind, Outcome, PassPrompt, ServiceCore};
+use crate::service_core::{CoreTokenizer, EngineFacts, LoadKind, Outcome, PassPrompt, ServiceCore};
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
 use crate::service_run::{
     ChatPrepared, ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ReqPrompt, RunRequest, ServiceFlow,
 };
 use crate::service_turn::TurnWait;
-use crate::service_status::{KvCell, SlotStats};
+use crate::service_status::{prompt_progress_view, KvCell, PromptProgressView, SlotStats};
 use crate::telemetry::Telemetry;
 use crate::text::{ControlSource, DetokSource};
 
@@ -87,11 +87,20 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
     /// the reports read the machine block off their own fallback, exactly as Python's
     /// `getattr(self, "telemetry", None)` does for a service never mirrored onto.
     telemetry: Mutex<Option<Arc<Telemetry>>>,
+    /// The engine the core runs against, held as its own handle (Python's `svc.engine`). The
+    /// prompt-read figures [`RouterUnit::prompt_progress`] reports read it directly: the core's
+    /// mutex is held across a running chat turn (see [`RouterUnit::run`]), so a read that went
+    /// back through the core would deadlock on itself, while the engine keeps its read state
+    /// behind a lock of its own.
+    engine: Arc<dyn EngineFacts>,
 }
 
 impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
     /// Wrap a constructed service as the unit the Router drives.
     pub fn new(core: ServiceCore<T>, vision_card: Option<i64>) -> Self {
+        // The engine handle is taken before the core moves behind its mutex: the prompt-progress
+        // read goes straight to the engine, never through the lock a running turn holds.
+        let engine = Arc::clone(&core.engine);
         let core = Arc::new(Mutex::new(core));
         // Python's `Service.__init__`: `self.monitor = Monitor(self)`.
         let monitor = Monitor::new(Arc::new(CoreHost(Arc::clone(&core))));
@@ -100,6 +109,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
             monitor,
             vision_card,
             telemetry: Mutex::new(None),
+            engine,
         }
     }
 }
@@ -109,6 +119,14 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 {
     fn model(&self) -> String {
         self.core.lock().unwrap().model.clone()
+    }
+
+    fn prompt_progress(&self, n_prompt: Option<i64>) -> Option<PromptProgressView> {
+        // Python's `svc.prompt_progress` reads the engine's `prompt_progress` over the service's
+        // own state. The engine handle is the unit's own — not reached through the core's mutex,
+        // which a running chat turn holds — so this read is safe from the emit callback mid-run.
+        let state = self.engine.prompt_progress()?;
+        prompt_progress_view(&state, n_prompt)
     }
 
     fn gpu_indices(&self) -> Option<Vec<i64>> {

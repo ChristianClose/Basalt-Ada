@@ -258,6 +258,17 @@ pub trait RouterUnit: Send + Sync {
         None
     }
 
+    /// llama.cpp's `prompt_progress` for the request this unit runs (Python's `svc.prompt_progress`,
+    /// which `serve/api/openai.py`'s `progress_chunk` reads on every ping while the prompt is read
+    /// and once more as the first answer lands): the {total, cache, processed, time_ms} figures a
+    /// streamed `prompt_progress` chunk carries, or None before the engine has said anything of the
+    /// read. `n_prompt` stands in for the total when the engine has stated only the cached prefix.
+    /// A unit without the service seam reads as None.
+    fn prompt_progress(&self, n_prompt: Option<i64>) -> Option<crate::service_status::PromptProgressView> {
+        let _ = n_prompt;
+        None
+    }
+
     // The swap worker's commands: a swap ends the victim engines (park them, with a cache, or
     // swap them out), marks the new model's replicas loading, then starts them. The Service
     // implements them over its engine; the defaults are the no-op answers of an engine that

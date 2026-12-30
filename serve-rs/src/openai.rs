@@ -46,7 +46,8 @@ use crate::qwen4;
 #[cfg(test)]
 use crate::qwen4::THINK_CLOSE;
 use crate::router::{JoinOpts, Router, RouterUnit};
-use crate::service_run::{ChatPrepareArgs, ChatRunArgs, PrepareFailure, ServiceFlow};
+use crate::service_run::{ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ServiceFlow};
+use crate::service_status::PromptProgressView;
 use crate::structured;
 use crate::tool_calls::{forced_call, Event as OutEvent, EventKind, ToolCall};
 use crate::{AppState, ModelInfo};
@@ -219,9 +220,9 @@ pub fn checked_stream_options(options: Option<&Value>, stream: Option<bool>) -> 
 
 /// llama.cpp's `return_progress`: true sends `prompt_progress` with the chunks of the prompt read; the
 /// `Err` (a 400 before streaming) is for anything but a boolean. Mirrors `checked_return_progress` in
-/// `serve/api/openai.py`. The prompt-progress chunks themselves ride the service layer's progress
-/// reporting (`svc.prompt_progress`), which the async engine path does not carry yet (p4-handler); until
-/// then this validates the flag and the handler answers as if it were absent.
+/// `serve/api/openai.py`. The prompt-progress chunks ride the service layer's progress reporting
+/// (`RouterUnit::prompt_progress` over the engine's `prompt_progress`), which the streaming handler
+/// emits on every ping while the prompt is read and once as the first answer lands.
 pub fn checked_return_progress(value: Option<&Value>, stream: Option<bool>) -> Result<bool, String> {
     match value {
         None | Some(Value::Null) => Ok(false),
@@ -891,11 +892,14 @@ pub async fn chat_completions(
             Ok(include_usage) => include_usage,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };
-    // `checked_return_progress(req)`: validated here and answered as absent until the service
-    // layer's progress chunks land.
-    if let Err(message) = checked_return_progress(request.return_progress.as_ref(), request.stream) {
-        return error_response(StatusCode::BAD_REQUEST, &message);
-    }
+    // `checked_return_progress(req)`: llama.cpp's `return_progress` — a 400 on a non-boolean, and
+    // when true (with a stream) the prompt read is reported as `prompt_progress` chunks
+    // (serve/api/openai.py:80). The stream reads them off the unit's engine below.
+    let return_progress =
+        match checked_return_progress(request.return_progress.as_ref(), request.stream) {
+            Ok(value) => value,
+            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+        };
     // `max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")`: 0 or -1 is the
     // rest of the context, which the service's prepare settles (its `_fit`).
     let requested = match checked_max_tokens(request.max_completion_tokens, request.max_tokens) {
@@ -1048,6 +1052,14 @@ pub async fn chat_completions(
         }
     };
 
+    // Python's `svc.prompt_progress(len(ids))` (serve/api/openai.py:95): the token count stands in
+    // for the total when the engine has stated only the cached prefix. A text prompt is tokenised
+    // by the service during the run, so its count is not known here and the engine's total is used.
+    let n_prompt = match &prepared.prompt {
+        ChatPrompt::Ids(ids) => Some(ids.len() as i64),
+        ChatPrompt::Text { .. } => None,
+    };
+
     // `cancel = self._client_cancel()`: the run's wake event. The client-disconnect wiring is
     // deferred with the raw path's (handler_raw.rs's `wait_for_turn` note).
     let cancel = Arc::new(WakeEvent::new());
@@ -1076,6 +1088,8 @@ pub async fn chat_completions(
             state.models[index].name.clone(),
             include_usage,
             logprobs.is_some(),
+            return_progress,
+            n_prompt,
         )
     } else {
         // Python's `openai_collect(chunks)`: the same chunks, collected into one completion.
@@ -1124,6 +1138,8 @@ fn stream_chat(
     model: String,
     include_usage: bool,
     want_logprobs: bool,
+    return_progress: bool,
+    n_prompt: Option<i64>,
 ) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let tx = sender.clone();
@@ -1134,6 +1150,13 @@ fn stream_chat(
     std::thread::spawn(move || {
         let _guard = guard;
         let mut emitter = Emitter::new(&id, &model, include_usage, want_logprobs);
+        // llama.cpp's `return_progress`: the emitter reads the prompt-read figures off the unit's
+        // engine on every ping while the prompt is read and once as the first answer lands. The
+        // read is a direct engine call, never through the core's lock (which this run holds).
+        if return_progress {
+            let progress_unit = Arc::clone(&unit);
+            emitter.enable_progress(Box::new(move || progress_unit.prompt_progress(n_prompt)));
+        }
         let _ = tx.send(Ok(wire_event(emitter.start())));
         let result = unit.run(args, &mut |item| {
             for wire in emitter.feed(&item) {
@@ -1311,6 +1334,16 @@ pub struct Emitter {
     lps: Vec<logprobs::LpEntry>,
     lps_reasoning: Vec<logprobs::LpEntry>,
     lps_tools: BTreeMap<usize, Vec<logprobs::LpEntry>>,
+    /// The prompt-read figures a `prompt_progress` chunk carries, read on demand (Python's
+    /// `progress_chunk` over `svc.prompt_progress`); None when the request did not ask for
+    /// progress. Set by [`Emitter::enable_progress`]. `Send`: the non-streaming collector moves
+    /// the emitter to the blocking pool.
+    progress: Option<Box<dyn Fn() -> Option<PromptProgressView> + Send>>,
+    /// The prompt is still being read (Python's `reading`): the first item that is not a ping ends
+    /// it. True only once progress is enabled.
+    reading: bool,
+    /// The last `prompt_progress` sent, so an unchanged read is not sent twice (Python's `sent`).
+    sent: Option<PromptProgressView>,
 }
 
 impl Emitter {
@@ -1329,7 +1362,50 @@ impl Emitter {
             lps: Vec::new(),
             lps_reasoning: Vec::new(),
             lps_tools: BTreeMap::new(),
+            progress: None,
+            reading: false,
+            sent: None,
         }
+    }
+
+    /// Ask for prompt-progress chunks (llama.cpp's `return_progress`, serve/api/openai.py:80-117):
+    /// from now on, every ping while the prompt is still read — and once more as the first answer
+    /// lands — carries a `prompt_progress` chunk. `read` pulls the figures (Python's
+    /// `svc.prompt_progress(n_prompt)`); the run's own thread calls it, so it must not take the
+    /// core's lock.
+    pub fn enable_progress(&mut self, read: Box<dyn Fn() -> Option<PromptProgressView> + Send>) {
+        self.progress = Some(read);
+        self.reading = true; // the prompt is being read until the first answer
+    }
+
+    /// Python's `progress_chunk` (serve/api/openai.py:83-97): a chunk with an empty assistant delta
+    /// carrying `prompt_progress`; None when it says nothing new. `complete`: the read is over, so
+    /// the processed count is the whole prompt.
+    fn progress_chunk(&mut self, complete: bool) -> Option<Wire> {
+        let mut p = match self.progress.as_ref() {
+            Some(read) => read()?,
+            None => return None,
+        };
+        // A final read that already went out complete is not repeated, and a read that says nothing
+        // new is not sent (Python's `sent`).
+        if complete && p.processed == p.total && self.sent == Some(p) {
+            return None;
+        }
+        if complete {
+            p.processed = p.total;
+        }
+        if self.sent == Some(p) {
+            return None;
+        }
+        self.sent = Some(p);
+        let mut chunk = self.chunk(json!({ "role": "assistant", "content": null }), None, false);
+        chunk["prompt_progress"] = json!({
+            "total": p.total,
+            "cache": p.cache,
+            "processed": p.processed,
+            "time_ms": p.time_ms,
+        });
+        Some(Wire::Data(chunk))
     }
 
     /// The chunk that introduces the assistant turn. Python's `openai_chunks` yields it before
@@ -1340,18 +1416,29 @@ impl Emitter {
 
     /// Fold one service item into the wire outputs — the body of Python's `openai_chunks` loop.
     pub fn feed(&mut self, item: &ServiceItem) -> Vec<Wire> {
+        let mut out = Vec::new();
+        // Python's `if reading and kind != "ping"` (serve/api/openai.py:107-111): the first item
+        // that is not a ping ends the prompt read, so a final `prompt_progress` — the whole prompt
+        // processed — goes out before that item's own chunk.
+        let is_ping = matches!(item, ServiceItem::Ping);
+        if self.reading && !is_ping {
+            self.reading = false;
+            if let Some(wire) = self.progress_chunk(true) {
+                out.push(wire);
+            }
+        }
         match item {
             ServiceItem::Event(event) => match self.streamer.on_event(event) {
                 Some(StreamDelta::Reasoning(text)) => {
-                    vec![Wire::Data(self.chunk(json!({ "reasoning_content": text }), None, false))]
+                    out.push(Wire::Data(self.chunk(json!({ "reasoning_content": text }), None, false)));
                 }
                 Some(StreamDelta::Content(text)) => {
-                    vec![Wire::Data(self.chunk(json!({ "content": text }), None, false))]
+                    out.push(Wire::Data(self.chunk(json!({ "content": text }), None, false)));
                 }
                 Some(StreamDelta::ToolCalls(calls)) => {
-                    vec![Wire::Data(self.chunk(json!({ "tool_calls": calls }), None, false))]
+                    out.push(Wire::Data(self.chunk(json!({ "tool_calls": calls }), None, false)));
                 }
-                None => Vec::new(),
+                None => {}
             },
             // Logprobs wait for the next chunk that carries content or a finish reason.
             ServiceItem::Logprobs(channel, entry, index) => {
@@ -1368,11 +1455,20 @@ impl Emitter {
                         .or_default()
                         .push(entry.clone()),
                 }
-                Vec::new()
             }
-            ServiceItem::Ping => vec![Wire::KeepAlive],
+            ServiceItem::Ping => {
+                // Python's ping branch (serve/api/openai.py:112-117): while the prompt is still
+                // read, a ping carries the read's progress; a quiet beat is the keep-alive.
+                if self.reading {
+                    match self.progress_chunk(false) {
+                        Some(wire) => out.push(wire),
+                        None => out.push(Wire::KeepAlive),
+                    }
+                } else {
+                    out.push(Wire::KeepAlive);
+                }
+            }
             ServiceItem::Done(facts) => {
-                let mut out = Vec::new();
                 // Tokens whose text a stop string or the end held back ride an empty chunk
                 // first (Python's `if lps or lps_reasoning or lps_tools: yield chunk({})`).
                 if !self.lps.is_empty()
@@ -1422,9 +1518,9 @@ impl Emitter {
                         &usage,
                     )));
                 }
-                out
             }
         }
+        out
     }
 
     /// One `chat.completion.chunk` — the port of Python's `chunk` closure: the logprobs no
@@ -1610,6 +1706,8 @@ pub fn collect_completion(wires: &[Wire]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The prompt-read counter the progress tests move their source through.
+    use std::sync::atomic::{AtomicI64, Ordering};
     // The done line's facts: only the tests name the type (the emitter matches the item).
     use crate::anthropic::DoneFacts;
     // The thinking-effort levels and the reply parser: the tests name them; the wired handler
@@ -2387,6 +2485,98 @@ mod tests {
             })
         );
         assert!(last.get("timings").is_none());
+    }
+
+    /// The prompt-read figures a `return_progress` stream reports, as the engine states them: a
+    /// prompt of `total` tokens, `cache` of them cached, `processed` read so far. The counter is
+    /// the read's own progress, so a test can move the read forward and back.
+    fn progress_source(
+        processed: Arc<AtomicI64>,
+    ) -> Box<dyn Fn() -> Option<PromptProgressView> + Send> {
+        Box::new(move || {
+            Some(PromptProgressView {
+                total: 8,
+                cache: 2,
+                processed: processed.load(Ordering::SeqCst),
+                time_ms: 12,
+            })
+        })
+    }
+
+    #[test]
+    fn a_prompt_progress_stream_reports_the_read_until_the_answer_lands() {
+        // Mirrors the `return_progress` behaviour of `openai_chunks` (serve/api/openai.py:80-117):
+        // while the prompt is read every ping carries the read's figures, a read that has not
+        // moved is not reported twice, and the first answer lands one final complete read of its
+        // own ahead of its chunk.
+        let processed = Arc::new(AtomicI64::new(4));
+        let mut emitter = Emitter::new("x", "m", false, false);
+        emitter.start();
+        emitter.enable_progress(progress_source(Arc::clone(&processed)));
+
+        // A ping while the prompt is read carries the figures, in place of a quiet keep-alive.
+        let folded = emitter.feed(&ServiceItem::Ping);
+        assert_eq!(folded.len(), 1);
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("a progress ping is a chunk")
+        };
+        // Python's `progress_chunk`: an empty assistant delta carrying `prompt_progress`.
+        assert_eq!(
+            chunk["choices"][0]["delta"],
+            json!({ "role": "assistant", "content": null })
+        );
+        assert_eq!(
+            chunk["prompt_progress"],
+            json!({ "total": 8, "cache": 2, "processed": 4, "time_ms": 12 })
+        );
+
+        // The read has not moved: its figures are not sent twice (Python's `sent`), so the ping
+        // is the quiet beat again.
+        assert_eq!(emitter.feed(&ServiceItem::Ping), vec![Wire::KeepAlive]);
+
+        // The read moves on, and the next ping reports it.
+        processed.store(6, Ordering::SeqCst);
+        let folded = emitter.feed(&ServiceItem::Ping);
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("a moved read is reported")
+        };
+        assert_eq!(chunk["prompt_progress"]["processed"], json!(6));
+
+        // The first answer ends the read, so a final `prompt_progress` — the whole prompt
+        // processed — goes out AHEAD of the answer's own chunk.
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::content("hi".to_string())));
+        assert_eq!(folded.len(), 2, "the final read rides ahead of the answer");
+        let Wire::Data(final_read) = &folded[0] else {
+            panic!("the final read is a chunk")
+        };
+        assert_eq!(
+            final_read["prompt_progress"],
+            json!({ "total": 8, "cache": 2, "processed": 8, "time_ms": 12 })
+        );
+        let Wire::Data(answer) = &folded[1] else {
+            panic!("the answer is a chunk")
+        };
+        assert_eq!(answer["choices"][0]["delta"], json!({ "content": "hi" }));
+
+        // The read is over: later pings are quiet beats, with no figures of their own.
+        processed.store(8, Ordering::SeqCst);
+        assert_eq!(emitter.feed(&ServiceItem::Ping), vec![Wire::KeepAlive]);
+    }
+
+    #[test]
+    fn a_stream_that_did_not_ask_for_progress_never_reports_it() {
+        // `return_progress` off: the ping is the quiet beat, and the answer is not preceded by a
+        // read it never asked for (Python's `reading = progress`, serve/api/openai.py:100).
+        let mut emitter = Emitter::new("x", "m", false, false);
+        emitter.start();
+        assert_eq!(emitter.feed(&ServiceItem::Ping), vec![Wire::KeepAlive]);
+        let folded = emitter.feed(&ServiceItem::Event(OutEvent::content("hi".to_string())));
+        assert_eq!(folded.len(), 1);
+        let Wire::Data(chunk) = &folded[0] else {
+            panic!("the answer is a chunk")
+        };
+        assert_eq!(chunk["choices"][0]["delta"], json!({ "content": "hi" }));
+        assert!(chunk.get("prompt_progress").is_none());
     }
 
     #[test]
