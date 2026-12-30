@@ -585,11 +585,13 @@ async fn main() {
     let engines: Arc<std::sync::Mutex<Vec<engine::Engine>>> =
         Arc::new(std::sync::Mutex::new(Vec::with_capacity(planned.len())));
 
-    // server.py:776: the base of the lifetime counters' file. `--totals-file` is not a flag yet (the
-    // launch-options item), so this is Python's default — `<config>.totals.json` beside the config,
-    // or None when neither is set. Several models each keep their own file (server.py:777-782), and
-    // `totals_owner` is the guard against two names slugging to the same file.
-    let totals_base = totals::totals_path_of(None, config_path.to_str());
+    // server.py:776: `totals_path_of(a.totals_file, a.config)` — `<config>.totals.json` beside
+    // the config, `--totals-file` over it (an empty or "none"/"off" value reading as not given,
+    // as Python's `if given:` does), or None when neither is set. Several models each keep their
+    // own file (server.py:777-782), and `totals_owner` is the guard against two names slugging to
+    // the same file.
+    let totals_base =
+        totals::totals_path_of(a.get("totals_file").and_then(Value::as_str), config_path.to_str());
     let multi = planned.len() > 1;
     let mut totals_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // The router that owns every model's service; the status/props/control routes drive it. It is
@@ -681,6 +683,13 @@ async fn main() {
     // Python's server.py:405: `a.lazy` — a shared launch option, read off settings[0]'s namespace
     // like every one of them (server.py:590's `a = settings[0][0]`).
     let lazy = a.get("lazy").and_then(Value::as_bool).unwrap_or(false);
+    // server.py:786-789 and config.py:410-414: the launch's prices and the set of cost flags the
+    // command line names — shared launch options off settings[0]'s namespace (server.py:590) and
+    // the raw words as typed, copied out so the boot task owns plain data.
+    let pricing = launch_pricing_of(a);
+    let pricing_cli = pricing_cli_of(&cli_words);
+    // server.py:791: `a.totals_reset` — move the saved counters aside before they load.
+    let totals_reset = a.get("totals_reset").and_then(Value::as_bool).unwrap_or(false);
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
@@ -830,10 +839,13 @@ async fn main() {
                         video_max_tokens_of(flags.video_max_tokens, dialect_video),
                     );
                 }
-                // server.py:790-796 (review item 10): this model's totals file, and the saved
-                // lifetime counters + pricing read back at startup. `pricing_cli` stays empty until
-                // the --cost-* flags land, so a saved price is always restored here — exactly what
-                // Python does when no cost flag is given.
+                // server.py:786-789: the launch's prices, off settings[0]'s namespace — set
+                // before the saved counters load, so a price the command line names is not
+                // restored over the file's.
+                apply_launch_pricing(&mut core, &pricing);
+                // server.py:776-782 (review item 10): this model's totals file, and the saved
+                // lifetime counters + pricing read back at startup. `pricing_cli` names the cost
+                // flags the command line gives (config.py:410-414); those win over the file's.
                 let totals_path =
                     match startup_totals_path(totals_base.as_deref(), multi, &model.model_name) {
                         Ok(path) => path,
@@ -854,8 +866,34 @@ async fn main() {
                     }
                 }
                 if let Some(path) = &totals_path {
+                    // server.py:791-794: `--totals-reset` moves the saved counters aside first,
+                    // naming the file they moved to.
+                    if totals_reset {
+                        match totals::totals_reset_file(Path::new(path)) {
+                            Ok(Some(prev)) => println!(
+                                "{}",
+                                console::tagged(
+                                    "totals",
+                                    &format!(
+                                        "reset {}, previous saved to {}",
+                                        model.model_name,
+                                        prev.display()
+                                    )
+                                )
+                            ),
+                            Ok(None) => {}
+                            Err(e) => {
+                                eprintln!(
+                                    "[server] error: {}: could not move the totals file aside: {e}",
+                                    model.model_name
+                                );
+                                std::process::exit(2);
+                            }
+                        }
+                    }
                     core.totals_path = Some(PathBuf::from(path));
-                    core.load_totals(None);
+                    // server.py:796: `s.load_totals(pricing_cli)`.
+                    core.load_totals(Some(&pricing_cli));
                 }
                 // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
                 let vision_card = config::vision_card_of(&model).map(|card| card as i64);
@@ -1608,6 +1646,59 @@ fn apply_model_service_flags<T>(
     core.thinking_loop_tokens = flags.thinking_loop_tokens;
     core.thinking_max_codeblocks = flags.thinking_max_codeblocks;
     core.force_call_on_reopen = flags.force_call_on_reopen;
+}
+
+/// Python's config.py:410-414: the set of cost flags the command line names — `load_totals`
+/// lets a price the command line sets win over the totals file's saved one. The scan is over the
+/// raw words as typed: `w == flag or w.startswith(flag + "=")`.
+fn pricing_cli_of(cli: &[String]) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for (flag, attr) in [
+        ("--cost-in", "cost_in"),
+        ("--cost-out", "cost_out"),
+        ("--cost-cache-write", "cost_cache_write"),
+        ("--cost-cache-hit", "cost_cache_hit"),
+    ] {
+        if cli
+            .iter()
+            .any(|word| word == flag || word.starts_with(&format!("{flag}=")))
+        {
+            set.insert(attr.to_string());
+        }
+    }
+    set
+}
+
+/// server.py:786-789: the prices the launch sets, off settings[0]'s namespace — `a.cost_in` and
+/// `a.cost_out` default to 0 (data/flags.toml's :726/:729), the cache prices to unset (None), as
+/// the cost converter's missing default leaves them.
+#[derive(Clone, Copy)]
+struct LaunchPricing {
+    cost_in: f64,
+    cost_out: f64,
+    cost_cache_write: Option<f64>,
+    cost_cache_hit: Option<f64>,
+}
+
+fn launch_pricing_of(a: &config::Namespace) -> LaunchPricing {
+    LaunchPricing {
+        cost_in: a.get("cost_in").and_then(Value::as_f64).unwrap_or(0.0),
+        cost_out: a.get("cost_out").and_then(Value::as_f64).unwrap_or(0.0),
+        cost_cache_write: a.get("cost_cache_write").and_then(Value::as_f64),
+        cost_cache_hit: a.get("cost_cache_hit").and_then(Value::as_f64),
+    }
+}
+
+/// server.py:786-789's four assignments onto the service, set before the saved counters load so a
+/// price the command line names is not restored over the file's.
+fn apply_launch_pricing<T>(core: &mut service_core::ServiceCore<T>, pricing: &LaunchPricing)
+where
+    T: service_core::CoreTokenizer + text::ControlSource + text::DetokSource,
+{
+    core.cost_input_per_million = pricing.cost_in;
+    core.cost_output_per_million = pricing.cost_out;
+    core.cost_cache_write_per_million = pricing.cost_cache_write;
+    core.cost_cache_hit_per_million = pricing.cost_cache_hit;
 }
 
 /// Print each model's full engine command line (used by `--print-engine-args`).
@@ -2811,6 +2902,74 @@ mod tests {
         assert_eq!(resp.status().as_u16(), 413, "a 9-byte body past an 8-byte cap is a 413");
         let resp = build_router_limited(state, 8).oneshot(request(8)).await.unwrap();
         assert_ne!(resp.status().as_u16(), 413, "an 8-byte body within the cap reaches the handler");
+    }
+
+    /// config.py:410-414: the cost flags the command line names — `load_totals` lets those win
+    /// over the totals file's saved prices. The scan reads `--flag value` and `--flag=value`
+    /// alike, and nothing else puts a name in the set.
+    #[test]
+    fn the_pricing_cli_set_names_the_cost_flags_the_command_line_gives() {
+        assert!(pricing_cli_of(&[]).is_empty());
+        assert!(pricing_cli_of(&words(&["--config", "x.json", "--cost-in-ish", "1"])).is_empty());
+        let set = pricing_cli_of(&words(&["--cost-in", "3.0", "--cost-out=1.5"]));
+        assert!(set.contains("cost_in") && set.contains("cost_out"));
+        assert_eq!(set.len(), 2);
+        let set = pricing_cli_of(&words(&["--cost-cache-write", "0.5", "--cost-cache-hit", "0.1"]));
+        assert!(set.contains("cost_cache_write") && set.contains("cost_cache_hit"));
+        assert_eq!(set.len(), 2);
+    }
+
+    /// server.py:786-789: the launch's prices — cost-in/cost-out default to 0, the cache prices
+    /// to unset — and they reach the service's fields, the default launch included.
+    #[test]
+    fn the_launch_prices_reach_the_service() {
+        let new_core = || {
+            service_core::ServiceCore::new(
+                Arc::new(RowEngine {
+                    max_context: 4096,
+                    alive: Some(true),
+                }),
+                text::ByteTokenizer,
+                Box::new(qwen::Qwen::new()),
+                "qwen4",
+                None,
+            )
+        };
+        let parser = config::build_parser();
+        // The default launch: zeros and unsets, and the service keeps them.
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        let pricing = launch_pricing_of(&settings[0].args);
+        assert_eq!(pricing.cost_in, 0.0);
+        assert_eq!(pricing.cost_out, 0.0);
+        assert_eq!(pricing.cost_cache_write, None);
+        assert_eq!(pricing.cost_cache_hit, None);
+        let mut core = new_core();
+        apply_launch_pricing(&mut core, &pricing);
+        assert_eq!(core.cost_input_per_million, 0.0);
+        assert_eq!(core.cost_cache_write_per_million, None);
+        // The words set the prices, and they reach the service.
+        let cli = words(&[
+            "--cost-in",
+            "3.5",
+            "--cost-out",
+            "7.25",
+            "--cost-cache-write",
+            "0.5",
+            "--cost-cache-hit",
+            "0.1",
+        ]);
+        let settings = config::model_settings(&parser, &cli, None, None).expect("settings");
+        let pricing = launch_pricing_of(&settings[0].args);
+        assert_eq!(pricing.cost_in, 3.5);
+        assert_eq!(pricing.cost_out, 7.25);
+        assert_eq!(pricing.cost_cache_write, Some(0.5));
+        assert_eq!(pricing.cost_cache_hit, Some(0.1));
+        let mut core = new_core();
+        apply_launch_pricing(&mut core, &pricing);
+        assert_eq!(core.cost_input_per_million, 3.5);
+        assert_eq!(core.cost_output_per_million, 7.25);
+        assert_eq!(core.cost_cache_write_per_million, Some(0.5));
+        assert_eq!(core.cost_cache_hit_per_million, Some(0.1));
     }
 
     /// A `MakeWriter` that collects everything written to it, so a test can assert on
