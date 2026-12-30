@@ -769,7 +769,7 @@ pub async fn answer_now(
     // session; otherwise the session headers or the body's own `session_id` name it.
     let session = match rid {
         Some(text) if !text.is_empty() => None,
-        _ => handler_raw::session_id_from(&headers, &request),
+        _ => handler_raw::session_id_from(&headers, &request, &state.session_headers),
     };
     match state.router.live_answer_now(rid, session.as_deref()) {
         Ok(out) => (StatusCode::OK, Json(out)).into_response(),

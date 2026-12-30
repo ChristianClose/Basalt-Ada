@@ -55,8 +55,10 @@ use crate::service_status::BestBook;
 // `run` (service_run.rs) reaches the clock and the debug switch through here, mirroring how Python's
 // `service.py` imports `now` and reads its module-level `DEBUG`.
 pub(crate) use crate::service_finish::now;
-/// Python's `serve/service.py` module-level `DEBUG = False`.
-pub(crate) const DEBUG: bool = false;
+/// Python's `serve/service.py` module-level `DEBUG`, which server.py:591 sets from the launch's
+/// `--debug` (`service.DEBUG = a.debug`). A launch switch the start writes once and the request
+/// paths read, so it is atomic rather than a const; unset reads as Python's `False` default.
+pub(crate) static DEBUG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 use crate::service_turn::{Fifo, VramQueue};
 use crate::structured::{anthropic_format, check_format};
 use crate::text::{control_literals, stop_strings, ByteTokenizer, ControlSource, Detokenizer, DetokSource};

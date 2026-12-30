@@ -1967,7 +1967,7 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
                 stamps.get("admitted").copied(),
                 kv_refused,
                 finish == "length" && parser.state() == "reasoning",
-                if crate::service_core::DEBUG {
+                if crate::service_core::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
                     Some(raw_ids.as_slice())
                 } else {
                     None
@@ -2095,7 +2095,7 @@ pub(crate) fn debug_req(
     thinking: bool,
     prompt_tokens: i64,
 ) {
-    if !crate::service_core::DEBUG {
+    if !crate::service_core::DEBUG.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     println!(

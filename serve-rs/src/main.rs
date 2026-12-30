@@ -384,6 +384,10 @@ struct AppState {
     /// Every non-IP name this server answers to (the bind address and `--allowed-host`), for the
     /// Origin/Host checks the page routes make. The counterpart of `shared.host_names`.
     host_names: Vec<String>,
+    /// The session-id header extras the launch prepends to the built-in lookup order
+    /// (`--session-headers`, server.py:644's `shared.session_headers`). Empty: the built-ins
+    /// alone, which is what an absent or blank value reads as.
+    session_headers: Vec<String>,
     /// The router that owns each model's service — the counterpart of server.py's `router`. The
     /// model routes and the coupled status/props/control routes drive it.
     router: Arc<router::Router>,
@@ -550,6 +554,54 @@ async fn main() {
         }
     };
 
+    // server.py:650-657: `--listen-fd` — serve on the listening TCP socket already open on the
+    // descriptor (systemd socket activation passes 3) instead of binding `--host`/`--port`. The
+    // socket's own address replaces both; a `--host`/`--port` that differs from the table default
+    // and from the socket's address is reported as not used. Python probes the same socket
+    // (`listen_socket`, handler.py:942-965) and refuses anything that is not a listening TCP
+    // socket rather than assuming.
+    let listen_fd = a.get("listen_fd").and_then(Value::as_i64);
+    let fixed_listener: Option<std::net::TcpListener> = match listen_fd {
+        Some(fd) => match listen_socket(fd) {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                eprintln!("[server] error: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => None,
+    };
+    let (host, port) = match &fixed_listener {
+        Some(listener) => {
+            let addr = match listener.local_addr() {
+                Ok(addr) => addr,
+                Err(e) => {
+                    eprintln!("[server] error: --listen-fd: could not read the socket's address: {e}");
+                    std::process::exit(2);
+                }
+            };
+            let (got_host, got_port) = (addr.ip().to_string(), addr.port());
+            let ignored = ignored_listen_flags(&host, port, &got_host, got_port);
+            if !ignored.is_empty() {
+                println!(
+                    "{}",
+                    console::tagged(
+                        "warning",
+                        &format!(
+                            "{} not used: --listen-fd {} is on {}:{}",
+                            ignored.join(" and "),
+                            listen_fd.unwrap_or_default(),
+                            security::url_host(&got_host),
+                            got_port
+                        ),
+                    )
+                );
+            }
+            (got_host, got_port)
+        }
+        None => (host, port),
+    };
+
     // The server's log ring (Python's `shared.logs`): each engine's stderr feeds it as `eng` as the
     // engines start, and the /api/logs route answers its window. One ring, shared with every pump.
     let logs = Arc::new(logbuf::LogBuffer::new());
@@ -690,6 +742,86 @@ async fn main() {
     let pricing_cli = pricing_cli_of(&cli_words);
     // server.py:791: `a.totals_reset` — move the saved counters aside before they load.
     let totals_reset = a.get("totals_reset").and_then(Value::as_bool).unwrap_or(false);
+    // server.py:591: `service.DEBUG = a.debug` — the debug switch the request paths read; the
+    // start writes it once, before the socket opens.
+    service_core::DEBUG.store(
+        a.get("debug").and_then(Value::as_bool).unwrap_or(false),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // server.py:823-824's `now=bool(a.mock_engine or a.lazy)` and `a.open` — shared launch
+    // options off settings[0]'s namespace (server.py:590), copied out for the boot task.
+    let open = a.get("open").and_then(Value::as_bool).unwrap_or(false);
+    let mock_engine = a.get("mock_engine").and_then(Value::as_bool).unwrap_or(false);
+    // server.py:609-616: the image sources every request may name — `--image-url-host` and
+    // `--image-dir` (repeatable), `--image-remote-only` — and the refusal Python runs before the
+    // socket opens when they name sources but every model's vision is off and there is no mock
+    // engine. `shared.image_sources` (server.py:615) rides to every service below.
+    let image_url_hosts = string_list_of(a.get("image_url_host"));
+    let image_dirs = string_list_of(a.get("image_dir"));
+    let image_remote_only = a.get("image_remote_only").and_then(Value::as_bool).unwrap_or(false);
+    let all_vision_off = settings
+        .iter()
+        .all(|s| s.args.get("vision").and_then(Value::as_str).unwrap_or("off") == "off");
+    if image_sources_refusal(&image_url_hosts, &image_dirs, mock_engine, all_vision_off) {
+        eprintln!(
+            "[server] error: --image-url-host and --image-dir need --vision (image input is off)"
+        );
+        std::process::exit(2);
+    }
+    let image_sources = match image_source::image_sources_of(
+        &image_url_hosts.iter().map(String::as_str).collect::<Vec<_>>(),
+        &image_dirs.iter().map(String::as_str).collect::<Vec<_>>(),
+        image_remote_only,
+    ) {
+        Ok(sources) => sources,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
+    // server.py:677-680: what the image sources allow, printed once before the models start.
+    if !image_sources.url_hosts.is_empty() || !image_sources.dirs.is_empty() || image_sources.remote_only
+    {
+        println!(
+            "{}",
+            console::tagged(
+                "images",
+                &format!(
+                    "from other machines{}: url-hosts={} dirs={}",
+                    if image_sources.remote_only {
+                        " and this one"
+                    } else {
+                        ""
+                    },
+                    if image_url_hosts.is_empty() {
+                        "-".to_string()
+                    } else {
+                        image_url_hosts.join(",")
+                    },
+                    if image_sources.dirs.is_empty() {
+                        "-".to_string()
+                    } else {
+                        image_sources.dirs.join(",")
+                    },
+                ),
+            )
+        );
+    }
+    // server.py:419 and :422: `media-cache` and `vision-cache-mib`, each model's own namespace
+    // (entry-scoped flags, server.py:766's `m = checked[i][0]`), copied out for the boot task.
+    let media_cache_flags: Vec<bool> = settings
+        .iter()
+        .map(|s| s.args.get("media_cache").and_then(Value::as_bool).unwrap_or(false))
+        .collect();
+    let vision_cache_mibs: Vec<i64> = settings
+        .iter()
+        .map(|s| s.args.get("vision_cache_mib").and_then(Value::as_i64).unwrap_or(1024))
+        .collect();
+    // The addresses the `--open` page URL names (server.py:689: `page` reads the post-`--listen-fd`
+    // `a.host`/`a.port`), and the image sources, copied out for the boot task.
+    let host_for_boot = host.clone();
+    let port_for_boot = port;
+    let image_sources_for_boot = image_sources.clone();
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
@@ -779,14 +911,10 @@ async fn main() {
                 let template = load_chat_template(&model, dialect.uses_template_source());
                 // The model's encoder (server.py's Vision construction): the engine's own for
                 // --vision dynamic, a started basalt-vision sidecar for cpu or a GPU number, none
-                // when vision is off. `media-cache` is the entry's switch for reusing verified bytes.
-                let media_cache = crate::qwen4::is_truthy(
-                    &model
-                        .engine_entries
-                        .get("media-cache")
-                        .cloned()
-                        .unwrap_or(Value::Bool(false)),
-                );
+                // when vision is off. server.py:419's `a.media_cache` — this model's own
+                // namespace's switch (entry-scoped, server.py:766's `m = checked[i][0]`), copied
+                // out before the boot task.
+                let media_cache = media_cache_flags.get(index).copied().unwrap_or(false);
                 // Python's server.py:405-406: `--lazy` on a single-model start drops a sidecar
                 // image encoder (drop_sidecar_vision, :326-332) — only a sidecar holds VRAM
                 // before the first request. The engine's words keep their `--vision-external`
@@ -805,13 +933,18 @@ async fn main() {
                 } else {
                     vision_plan
                 };
-                let vision = match build_vision(vision_plan, &eng, media_cache) {
+                let mut vision = match build_vision(vision_plan, &eng, media_cache) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("[server] error: {}: {e}", model.model_name);
                         std::process::exit(2);
                     }
                 };
+                // server.py:422: `vision.cache_limit = a.vision_cache_mib << 20` — this model's
+                // own namespace's budget, copied out before the boot task.
+                if let Some(v) = &mut vision {
+                    v.cache_limit = vision_cache_limit(vision_cache_mibs.get(index).copied().unwrap_or(1024));
+                }
                 let core = service_core::ServiceCore::new(
                     Arc::new(eng.clone()),
                     tokenizer.clone(),
@@ -826,6 +959,9 @@ async fn main() {
                     Some(v) => core.with_vision(Arc::new(std::sync::Mutex::new(v))),
                     None => core,
                 };
+                // server.py:615: `shared.image_sources = image_sources` — every service reads the
+                // launch's image sources; a start that names none carries the empty default.
+                core.image_sources = image_sources_for_boot.clone();
                 // server.py:475: `Service(..., more_samplers=more_samplers, ...)` — the service's
                 // switch for the request-side gate that refuses tfs/xtc/dynatemp/smoothing when it
                 // is off; the gate itself is a handler port and lands with the request-side items.
@@ -894,6 +1030,25 @@ async fn main() {
                     core.totals_path = Some(PathBuf::from(path));
                     // server.py:796: `s.load_totals(pricing_cli)`.
                     core.load_totals(Some(&pricing_cli));
+                }
+                // server.py:823-824 with open_when_ready (:103-120): `--open` opens the page
+                // after the first model's weights land — once, chained over whatever on_loaded
+                // already is. A mock or lazy start has no load under way and opens at once
+                // (below, after the registry finishes).
+                if open && index == 0 && !(mock_engine || lazy) {
+                    let url =
+                        format!("http://{}:{}/", security::url_host(&host_for_boot), port_for_boot);
+                    let previous = core.on_loaded.clone();
+                    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let done_once = done.clone();
+                    core.on_loaded = Some(Arc::new(move || {
+                        if let Some(previous) = &previous {
+                            previous();
+                        }
+                        if !done_once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            open_page(&url);
+                        }
+                    }));
                 }
                 // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
                 let vision_card = config::vision_card_of(&model).map(|card| card as i64);
@@ -966,6 +1121,15 @@ async fn main() {
         router.start_telemetry();
         if router.has_cache() {
             router.start_guard();
+        }
+        // server.py:823-824: a mock or lazy start has no load under way, so `--open` opens the
+        // page at once — open_when_ready's `now` (server.py:108-110).
+        if open && (mock_engine || lazy) {
+            open_page(&format!(
+                "http://{}:{}/",
+                security::url_host(&host_for_boot),
+                port_for_boot
+            ));
         }
     };
 
@@ -1085,6 +1249,8 @@ async fn main() {
         api_key,
         cors_origins,
         host_names,
+        // server.py:644: `shared.session_headers` — the launch's `--session-headers` extras.
+        session_headers: session_headers_of(a.get("session_headers")),
         config_text: Some(config_text),
         settings_view,
         // server.py:627: `shared.health_loading_503 = a.health_loading == "503"`. The parser has
@@ -1095,12 +1261,23 @@ async fn main() {
     let app = build_router_limited(state, max_payload);
 
     let addr = format!("{host}:{port}");
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            eprintln!("[server] error: could not bind {addr}: {e}");
-            std::process::exit(2);
-        }
+    // server.py:650-651 with `_server` (handler.py:968-975): an inherited `--listen-fd` socket is
+    // served as-is; anything else binds `--host`/`--port` and fails fast when the port is taken.
+    let listener = match fixed_listener {
+        Some(listener) => match tokio::net::TcpListener::from_std(listener) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("[server] error: could not adopt the --listen-fd socket: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => match tokio::net::TcpListener::bind(&addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("[server] error: could not bind {addr}: {e}");
+                std::process::exit(2);
+            }
+        },
     };
     tracing::info!("ready: http://{addr}/v1");
 
@@ -1699,6 +1876,122 @@ where
     core.cost_output_per_million = pricing.cost_out;
     core.cost_cache_write_per_million = pricing.cost_cache_write;
     core.cost_cache_hit_per_million = pricing.cost_cache_hit;
+}
+
+/// server.py:644: `shared.session_headers = tuple(h.strip().lower() for h in
+/// (a.session_headers or "").split(",") if h.strip())` — the comma-separated header names the
+/// launch prepends to the session-id lookup order, stripped and lowercased; an absent or blank
+/// value reads as none, as `(a.session_headers or "")` does.
+fn session_headers_of(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.to_lowercase())
+        .collect()
+}
+
+/// The namespace's list of strings as plain `String`s — the append-action flags (`--image-dir`,
+/// `--image-url-host`) carry their repeated values as an array; an absent or non-array value
+/// reads as none, as Python's empty default does.
+fn string_list_of(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// server.py:609-610: `--image-url-host`/`--image-dir` name image sources requests from other
+/// machines may use; with every model's vision off (and no mock engine to stand one in) they
+/// would be refused — image input is off.
+fn image_sources_refusal(
+    url_hosts: &[String],
+    dirs: &[String],
+    mock_engine: bool,
+    all_vision_off: bool,
+) -> bool {
+    (!url_hosts.is_empty() || !dirs.is_empty()) && !mock_engine && all_vision_off
+}
+
+/// server.py:653-654: the `--host`/`--port` words that name something other than the table
+/// default and other than the inherited socket's own address — the ones `--listen-fd` leaves
+/// unused, reported as a warning beside the socket's address.
+fn ignored_listen_flags(
+    given_host: &str,
+    given_port: u16,
+    actual_host: &str,
+    actual_port: u16,
+) -> Vec<String> {
+    let mut ignored = Vec::new();
+    if given_host != DEFAULT_HOST && given_host != actual_host {
+        ignored.push(format!("--host {given_host}"));
+    }
+    if given_port != DEFAULT_PORT && given_port != actual_port {
+        ignored.push(format!("--port {given_port}"));
+    }
+    ignored
+}
+
+/// handler.py:942-965: the listening TCP socket already open on descriptor `fd` (`--listen-fd`,
+/// as systemd socket activation passes one), adopted instead of binding `--host`/`--port`. A
+/// descriptor that holds something else — or a socket that is not listening — is refused, never
+/// assumed. Python clears the inheritable bit so no process the server starts holds the API's
+/// socket; the processes this server spawns inherit it anyway, as they do today.
+fn listen_socket(fd: i64) -> Result<std::net::TcpListener, String> {
+    use std::os::fd::FromRawFd;
+    if fd < 0 || fd > i32::MAX as i64 {
+        return Err(format!("--listen-fd {fd}: not a socket"));
+    }
+    let fd = fd as libc::c_int;
+    let mut sock_type: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            &mut sock_type as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || sock_type != libc::SOCK_STREAM {
+        return Err(format!("--listen-fd {fd}: not a socket"));
+    }
+    let mut accepting: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_ACCEPTCONN,
+            &mut accepting as *mut libc::c_int as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || accepting == 0 {
+        return Err(format!("--listen-fd {fd}: not a listening TCP socket"));
+    }
+    // Adopted: the listener owns the descriptor from here, as Python's `socket(fileno=fd)` does.
+    Ok(unsafe { std::net::TcpListener::from_raw_fd(fd) })
+}
+
+/// server.py:422: `vision.cache_limit = a.vision_cache_mib << 20` — the table's default is 1024
+/// (data/flags.toml :525), which is what the encoder's own default
+/// ([`vision::VISION_CACHE_BYTES`]) already holds; a launch's value replaces it either way.
+fn vision_cache_limit(mib: i64) -> usize {
+    (mib.max(0) as usize) << 20
+}
+
+/// server.py:103-120's opener: Python's `webbrowser.open`, which on Linux runs `xdg-open`. A
+/// start that cannot open a browser is not broken — the page simply stays unopened.
+fn open_page(url: &str) {
+    let _ = std::process::Command::new("xdg-open")
+        .arg(url)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// Print each model's full engine command line (used by `--print-engine-args`).
@@ -2972,6 +3265,150 @@ mod tests {
         assert_eq!(core.cost_cache_hit_per_million, Some(0.1));
     }
 
+    /// server.py:644 over the namespace's value: the configured session-header extras, stripped
+    /// and lowercased; an absent or blank value reads as none, as `(a.session_headers or "")` does.
+    #[test]
+    fn the_session_headers_read_the_comma_separated_names() {
+        assert!(session_headers_of(None).is_empty());
+        assert!(session_headers_of(Some(&json!(""))).is_empty());
+        assert!(session_headers_of(Some(&json!(" , "))).is_empty());
+        assert_eq!(
+            session_headers_of(Some(&json!(" X-Flow ,x-session-id,," ))),
+            words(&["x-flow", "x-session-id"])
+        );
+        // The parsed namespace carries the table's default (""), which reads as none.
+        let parser = config::build_parser();
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        assert!(session_headers_of(settings[0].args.get("session_headers")).is_empty());
+    }
+
+    /// server.py:609-616: the image sources' refusal and the empty-start default. Python refuses
+    /// `--image-url-host`/`--image-dir` when every model's vision is off and there is no mock
+    /// engine; a start that names none carries the empty `ImageSources`.
+    #[test]
+    fn the_image_sources_refusal_and_default_follow_python() {
+        let hosts = words(&["example.com"]);
+        let dirs = words(&["/imgs"]);
+        assert!(image_sources_refusal(&hosts, &[], false, true), "vision off, no mock: refused");
+        assert!(image_sources_refusal(&[], &dirs, false, true));
+        assert!(!image_sources_refusal(&hosts, &dirs, true, true), "a mock engine stands in");
+        assert!(!image_sources_refusal(&hosts, &dirs, false, false), "a model's vision is on");
+        assert!(!image_sources_refusal(&[], &[], false, true), "nothing named: nothing to refuse");
+        // The namespace's append values read as plain lists; an absent one reads as none.
+        assert_eq!(string_list_of(None), Vec::<String>::new());
+        assert_eq!(string_list_of(Some(&json!(["a", "b"]))), words(&["a", "b"]));
+        let empty = image_source::image_sources_of(&[], &[], false).expect("empty names parse");
+        assert!(empty.url_hosts.is_empty() && empty.dirs.is_empty() && !empty.remote_only);
+        // A named directory must exist, as Python's check does.
+        let parsed =
+            image_source::image_sources_of(&["example.com"], &["/tmp"], true).expect("parse");
+        assert_eq!(parsed.url_hosts.len(), 1);
+        assert_eq!(parsed.dirs, words(&["/tmp"]));
+        assert!(parsed.remote_only);
+        // The refusal reads every model's vision off its own namespace, the table default "off".
+        let parser = config::build_parser();
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        let all_off = settings
+            .iter()
+            .all(|s| s.args.get("vision").and_then(Value::as_str).unwrap_or("off") == "off");
+        assert!(all_off, "the default namespace has vision off");
+        let settings = config::model_settings(
+            &parser,
+            &words(&["--vision", "dynamic"]),
+            None,
+            None,
+        )
+        .expect("settings");
+        let all_off = settings
+            .iter()
+            .all(|s| s.args.get("vision").and_then(Value::as_str).unwrap_or("off") == "off");
+        assert!(!all_off, "--vision dynamic turns image input on");
+    }
+
+    /// server.py:653-654: the `--host`/`--port` words `--listen-fd` leaves unused — a word that
+    /// differs from the table default and from the socket's own address.
+    #[test]
+    fn the_ignored_listen_flags_name_only_what_the_socket_replaces() {
+        assert!(ignored_listen_flags("127.0.0.1", 8080, "10.0.0.5", 9090).is_empty());
+        assert_eq!(
+            ignored_listen_flags("0.0.0.0", 8080, "10.0.0.5", 9090),
+            words(&["--host 0.0.0.0"])
+        );
+        assert!(
+            ignored_listen_flags("127.0.0.1", 9090, "10.0.0.5", 9090).is_empty(),
+            "the port matches the socket"
+        );
+        assert_eq!(
+            ignored_listen_flags("0.0.0.0", 9090, "10.0.0.5", 8080),
+            words(&["--host 0.0.0.0", "--port 9090"])
+        );
+    }
+
+    /// handler.py:942-965 over a real descriptor: a listening TCP socket is adopted with its own
+    /// address, a descriptor that is not one is refused, never assumed.
+    #[test]
+    fn the_listen_fd_socket_is_adopted_with_its_own_address() {
+        use std::os::fd::IntoRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port binds");
+        let expected = listener.local_addr().unwrap();
+        let fd = listener.into_raw_fd();
+        let adopted = listen_socket(fd as i64).expect("a listening socket is adopted");
+        assert_eq!(adopted.local_addr().unwrap(), expected);
+        // A descriptor that holds something else — a plain file — is refused.
+        let file = std::fs::File::open("/dev/null").expect("/dev/null opens");
+        assert!(listen_socket(file.into_raw_fd() as i64).is_err());
+        assert!(listen_socket(-1).is_err());
+        // A socket that is not listening — a connected stream — is refused too. The Err path
+        // never takes the descriptor, so the stream keeps owning it.
+        use std::os::fd::AsRawFd;
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
+        let client = std::net::TcpStream::connect(probe.local_addr().unwrap()).expect("connects");
+        let (_accepted, _) = probe.accept().expect("the handshake completes");
+        assert!(
+            listen_socket(client.as_raw_fd() as i64).is_err(),
+            "a connected stream is not a listening socket"
+        );
+    }
+
+    /// server.py:422: `vision.cache_limit = a.vision_cache_mib << 20` — the table's default 1024
+    /// is what the encoder's own default already holds.
+    #[test]
+    fn the_vision_cache_limit_shifts_the_mib_budget() {
+        assert_eq!(vision_cache_limit(1024), vision::VISION_CACHE_BYTES);
+        assert_eq!(vision_cache_limit(0), 0);
+        assert_eq!(vision_cache_limit(1), 1024 * 1024);
+        assert_eq!(vision_cache_limit(-5), 0, "a negative budget is clamped, as the parser refuses it");
+    }
+
+    /// The `--model`/`--alias` refusal `model_settings` keeps: a config file and either word
+    /// together is refused before the file is read (config.rs:4274-4284).
+    #[test]
+    fn model_and_alias_are_refused_when_a_config_file_is_given() {
+        let parser = config::build_parser();
+        let error = config::model_settings(
+            &parser,
+            &words(&["--config", "x.json", "--model", "m.basalt"]),
+            None,
+            None,
+        )
+        .expect_err("--model with a config file is refused");
+        assert!(
+            error.contains("--model is not supported when using a config file"),
+            "{error}"
+        );
+        let error = config::model_settings(
+            &parser,
+            &words(&["--config", "x.json", "--alias", "q", "--model", "m.basalt"]),
+            None,
+            None,
+        )
+        .expect_err("--alias and --model together are refused");
+        assert!(
+            error.contains("--model and --alias are not supported when using a config file"),
+            "{error}"
+        );
+    }
+
     /// A `MakeWriter` that collects everything written to it, so a test can assert on
     /// what the installed subscriber actually emitted.
     #[derive(Clone)]
@@ -3085,6 +3522,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -3128,6 +3566,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -3252,6 +3691,7 @@ mod tests {
             api_key: api_key.to_string(),
             cors_origins: vec![cors_origin.to_string()],
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -3503,6 +3943,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -3580,6 +4021,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -4469,6 +4911,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: Some(Arc::new(config_text::ConfigText::new(editor))),
             // server.py:616's `shared.settings_view`: what the server was started with, for
             // GET /api/salty/config. The command line here is the mock engine's.
@@ -4971,6 +5414,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -5192,6 +5636,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -5350,6 +5795,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,
@@ -5478,6 +5924,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,

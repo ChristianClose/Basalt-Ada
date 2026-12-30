@@ -494,8 +494,8 @@ fn kobold_request_id() -> String {
 
 /// The session headers a load balancer names its flows by, in tinyllb's order (Python's
 /// `SESSION_HEADERS`). Deliberately not here: `x-client-request-id`, which identifies one request
-/// and would give every turn a session of its own. The configured extras (`shared.session_headers`)
-/// are not on this seam yet, so only the defaults are read.
+/// and would give every turn a session of its own. The configured extras (`shared.session_headers`,
+/// server.py:644's `--session-headers`) come first — [`session_id_from`] takes them.
 const SESSION_HEADERS: [&str; 8] = [
     "x-opencode-session-id",
     "x-opencode-session",
@@ -508,11 +508,27 @@ const SESSION_HEADERS: [&str; 8] = [
 ];
 
 /// The conversation this request belongs to, or None when it names no session (Python's
-/// `_session_id`): the first session header carrying a non-blank value — stripped, as Python's is —
-/// else the request body's own `session_id` when it is a non-blank string, verbatim.  Shared with
-/// the `/v1/answer_now` control route, which feeds it to the live registry (handler.py:752).
-pub(crate) fn session_id_from(headers: &HeaderMap, request: &Value) -> Option<String> {
-    for name in SESSION_HEADERS {
+/// `_session_id`, handler.py:180-189): the first session header carrying a non-blank value —
+/// stripped, as Python's is — else the request body's own `session_id` when it is a non-blank
+/// string, verbatim. The launch's configured extras (`extras`, server.py:644) are read first, and
+/// a built-in an extra repeats drops out (handler.py:183). Shared with the `/v1/answer_now`
+/// control route, which feeds it to the live registry (handler.py:752).
+pub(crate) fn session_id_from(headers: &HeaderMap, request: &Value, extras: &[String]) -> Option<String> {
+    let order: Vec<&str> = if extras.is_empty() {
+        SESSION_HEADERS.to_vec()
+    } else {
+        extras
+            .iter()
+            .map(|name| name.as_str())
+            .chain(
+                SESSION_HEADERS
+                    .iter()
+                    .copied()
+                    .filter(|name| !extras.iter().any(|extra| extra == name)),
+            )
+            .collect()
+    };
+    for name in order {
         let value = headers
             .get(name)
             .and_then(|value| value.to_str().ok())
@@ -1118,6 +1134,7 @@ mod disconnect_tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
@@ -1235,6 +1252,7 @@ mod disconnect_tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
@@ -1517,7 +1535,7 @@ pub async fn completions(
     // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
     // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
     let id = completion_id();
-    let session = session_id_from(&headers, &request);
+    let session = session_id_from(&headers, &request, &state.session_headers);
     let live = state.router.live_open(
         &id,
         session.as_deref(),
@@ -1846,7 +1864,7 @@ async fn kobold_generate_core(
     // Register the request under its `kcpp-` id (Python's `_open_live`), take the model's turn and
     // load it (Python's `_take_turn` + `self.svc.load()`); the turn guard leaves it and closes the
     // live entry when the handler returns (Python's `_end_request`).
-    let session = session_id_from(headers, &request);
+    let session = session_id_from(headers, &request, &state.session_headers);
     let live = state.router.live_open(
         &kobold_request_id(),
         session.as_deref(),
@@ -2079,23 +2097,23 @@ mod tests {
     fn the_session_id_reads_the_session_headers_then_the_body() {
         let request = json!({});
         let mut headers = HeaderMap::new();
-        assert_eq!(session_id_from(&headers, &request), None);
+        assert_eq!(session_id_from(&headers, &request, &[]), None);
         headers.insert("x-session-id", HeaderValue::from_static("   "));
         assert_eq!(
-            session_id_from(&headers, &request),
+            session_id_from(&headers, &request, &[]),
             None,
             "a blank header names no session"
         );
         headers.insert("x-grok-conv-id", HeaderValue::from_static(" grok-1 "));
         assert_eq!(
-            session_id_from(&headers, &request).as_deref(),
+            session_id_from(&headers, &request, &[]).as_deref(),
             Some("grok-1"),
             "the header value is stripped"
         );
         // tinyllb's order wins over the later headers.
         headers.insert("x-opencode-session", HeaderValue::from_static("first"));
         assert_eq!(
-            session_id_from(&headers, &request).as_deref(),
+            session_id_from(&headers, &request, &[]).as_deref(),
             Some("first"),
             "the earlier header wins"
         );
@@ -2103,21 +2121,63 @@ mod tests {
         let headers = HeaderMap::new();
         let request = json!({ "session_id": " body-1 " });
         assert_eq!(
-            session_id_from(&headers, &request).as_deref(),
+            session_id_from(&headers, &request, &[]).as_deref(),
             Some(" body-1 "),
             "the body's value is not stripped"
         );
         let request = json!({ "session_id": "" });
         assert_eq!(
-            session_id_from(&headers, &request),
+            session_id_from(&headers, &request, &[]),
             None,
             "a blank body field names no session"
         );
         let request = json!({ "session_id": 7 });
         assert_eq!(
-            session_id_from(&headers, &request),
+            session_id_from(&headers, &request, &[]),
             None,
             "a non-string body field names no session"
+        );
+    }
+
+    /// handler.py:183: the configured extras are read first, and a built-in an extra repeats drops
+    /// out of the order — the extra's header wins over the built-in it repeats.
+    #[test]
+    fn the_configured_session_headers_come_first_and_replace_their_builtins() {
+        let extras: Vec<String> = ["x-flow", "x-session-id"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut headers = HeaderMap::new();
+        // The extra names no session here; the built-in it repeats does — the extra's own value
+        // would win, so give the repeated built-in a value the extra does not carry.
+        headers.insert("x-session-id", HeaderValue::from_static("builtin"));
+        headers.insert("x-flow", HeaderValue::from_static(" flow-1 "));
+        assert_eq!(
+            session_id_from(&headers, &json!({}), &extras).as_deref(),
+            Some("flow-1"),
+            "the earlier extra wins, stripped"
+        );
+        // With the extra's header blank, the order falls through to the built-ins — the repeated
+        // one is gone from the list but its header is still read at its built-in position.
+        headers.insert("x-flow", HeaderValue::from_static("  "));
+        assert_eq!(
+            session_id_from(&headers, &json!({}), &extras).as_deref(),
+            Some("builtin"),
+            "a blank extra falls through to the built-in list"
+        );
+        // An extra that is not a built-in is read before every built-in.
+        headers.insert("x-opencode-session-id", HeaderValue::from_static("later"));
+        headers.insert("x-flow", HeaderValue::from_static("first"));
+        assert_eq!(
+            session_id_from(&headers, &json!({}), &extras).as_deref(),
+            Some("first"),
+            "the extra precedes the built-in list"
+        );
+        // The body still answers when no header does, extras included.
+        let headers = HeaderMap::new();
+        assert_eq!(
+            session_id_from(&headers, &json!({ "session_id": "b" }), &extras).as_deref(),
+            Some("b")
         );
     }
 

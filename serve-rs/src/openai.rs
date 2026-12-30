@@ -971,7 +971,7 @@ pub async fn chat_completions(
     // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
     // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
     let id = completion_id();
-    let session = session_id_from(&headers, &request_value);
+    let session = session_id_from(&headers, &request_value, &state.session_headers);
     let live = state.router.live_open(
         &id,
         session.as_deref(),
@@ -2832,6 +2832,7 @@ mod tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             config_text: None,
             settings_view: None,
             health_loading_503: false,

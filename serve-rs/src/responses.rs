@@ -2734,7 +2734,7 @@ pub async fn responses(
     // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
     // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
     let id = new_id("resp");
-    let session = session_id_from(&headers, &req);
+    let session = session_id_from(&headers, &req, &state.session_headers);
     let live = state.router.live_open(
         &id,
         session.as_deref(),
@@ -4114,6 +4114,7 @@ mod route_tests {
             api_key: String::new(),
             cors_origins: Vec::new(),
             host_names: Vec::new(),
+            session_headers: Vec::new(),
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
