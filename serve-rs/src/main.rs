@@ -977,6 +977,7 @@ async fn main() {
         // resolves none (server.py:253), so the raw setting stands for it.
         let mut plan_devices: Option<Value> = None;
         let mut plan_smi: Option<Vec<i64>> = None;
+        let mut plan_notes: Vec<String> = Vec::new();
         let pool_specs: Vec<gpu_pool::ReplicaSpec> =
             if pool_modes.get(index).copied().unwrap_or(false) && !mock_engine {
                 let gpu_value = gpu_values.get(index).cloned().unwrap_or(Value::Null);
@@ -1090,6 +1091,9 @@ async fn main() {
                         Ok(plan) => {
                             plan_devices = plan.get("devices").cloned().filter(|v| !v.is_null());
                             plan_smi = plan_smi_of(&plan);
+                            // server.py:278-281: the plan's notes and warning stage as the
+                            // model's start lines, ahead of its skipped-flag lines.
+                            plan_notes = plan_note_lines(&plan);
                         }
                         Err(e) => {
                             eprintln!(
@@ -1142,9 +1146,12 @@ async fn main() {
                     "{}",
                     config::model_line(&model.model_name, banner_width, &shown)
                 );
-                for line in banner_start_lines(
+                // server.py:278-281 stages the plan's notes and warning ahead of the
+                // skipped-flag lines (server.py:291-292), and server.py:414 prints them
+                // with the model's other lines.
+                for line in plan_notes.iter().cloned().chain(banner_start_lines(
                     banner_skipped.get(index).map(Vec::as_slice).unwrap_or(&[]),
-                ) {
+                )) {
                     println!("{line}");
                 }
                 // server.py:423-424: `--lazy` on a single-model start says the model is unloaded.
@@ -2330,6 +2337,34 @@ fn plan_smi_of(plan: &Value) -> Option<Vec<i64>> {
                 .map(|c| c.get("smi").and_then(Value::as_i64).unwrap_or(-1))
                 .collect()
         })
+}
+
+/// Python's check_model (server.py:278-281): the engine plan's notes and warning stage as
+/// the model's start lines — each note as `[server] <note>`, the warning as
+/// `[server] warning: <warning>` — printed with the model's other lines (server.py:414).
+/// A plan without notes stages nothing (`plan.get("notes") or []`), and an empty warning
+/// is falsy (`if plan.get("warning")`). A non-string note or warning prints by its JSON
+/// text; the engine sends strings.
+fn plan_note_lines(plan: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(notes) = plan.get("notes").and_then(Value::as_array) {
+        for note in notes {
+            match note.as_str() {
+                Some(text) => out.push(format!("[server] {text}")),
+                None => out.push(format!("[server] {note}")),
+            }
+        }
+    }
+    if let Some(warning) = plan
+        .get("warning")
+        .filter(|w| crate::deepseek41_encoding::py_truthy(w))
+    {
+        match warning.as_str() {
+            Some(text) => out.push(format!("[server] warning: {text}")),
+            None => out.push(format!("[server] warning: {warning}")),
+        }
+    }
+    out
 }
 
 /// Python's server.py:624-626 and :652: `--max-payload-mib` under 1 is refused before the socket
@@ -4884,6 +4919,29 @@ mod tests {
         let twice: Vec<String> =
             ["--kv", "q4_0", "--kv", "q8_0"].iter().map(|w| w.to_string()).collect();
         assert_eq!(kv_hint(&twice), " (requested --kv q8_0)");
+    }
+
+    // server.py:278-281: the engine plan's notes and warning stage as the model's start
+    // lines — each note as `[server] <note>`, the warning as `[server] warning: <warning>`
+    // — and server.py:414 prints them with the model's other lines.
+    #[test]
+    fn the_plan_notes_and_warning_stage_as_start_lines() {
+        let plan = json!({ "notes": ["placed on card 2"], "warning": "slow load" });
+        assert_eq!(
+            plan_note_lines(&plan),
+            vec![
+                "[server] placed on card 2".to_string(),
+                "[server] warning: slow load".to_string()
+            ]
+        );
+        assert_eq!(plan_note_lines(&json!({})), Vec::<String>::new());
+        // server.py:280: `if plan.get("warning")` — an empty warning is falsy, stages nothing.
+        assert_eq!(
+            plan_note_lines(&json!({ "warning": "" })),
+            Vec::<String>::new()
+        );
+        // server.py:278: `plan.get("notes") or []` — an empty list stages nothing.
+        assert_eq!(plan_note_lines(&json!({ "notes": [] })), Vec::<String>::new());
     }
 
     // server.py:282 over :408: the cfg the vision item reads carries the engine plan's
