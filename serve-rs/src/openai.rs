@@ -1127,6 +1127,10 @@ fn stream_chat(
 ) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
     let tx = sender.clone();
+    // The client-disconnect wire (handoff 5.3): the SSE body below carries this run's cancel, so a
+    // client that leaves — even while the request is still queued at the service level — sets it,
+    // and the turn wait gives the place up instead of holding it until the first token.
+    let cancel = Arc::clone(&args.cancel);
     std::thread::spawn(move || {
         let _guard = guard;
         let mut emitter = Emitter::new(&id, &model, include_usage, want_logprobs);
@@ -1148,7 +1152,11 @@ fn stream_chat(
         // Python's `openai_chunks` ends the stream with the `[DONE]` line (handler_chat.py:77).
         let _ = tx.send(Ok(Event::default().data(STREAM_DONE)));
     });
-    Sse::new(UnboundedReceiverStream::new(receiver)).into_response()
+    Sse::new(crate::handler_raw::CancelOnStream::new(
+        UnboundedReceiverStream::new(receiver),
+        &cancel,
+    ))
+    .into_response()
 }
 
 /// One wire as the SSE event that carries it: a data chunk, or the keep-alive comment. Python's

@@ -1454,6 +1454,10 @@ fn messages_stream(
 ) -> Response {
     let (sender, receiver) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
     let tx = sender.clone();
+    // The client-disconnect wire (handoff 5.3): the SSE body below carries this run's cancel, so a
+    // client that leaves — even while the request is still queued at the service level — sets it,
+    // and the turn wait gives the place up instead of holding it until the first token.
+    let cancel = Arc::clone(&args.cancel);
     std::thread::spawn(move || {
         let _guard = guard;
         let mut emitter =
@@ -1479,7 +1483,11 @@ fn messages_stream(
         }
     });
 
-    Sse::new(UnboundedReceiverStream::new(receiver)).into_response()
+    Sse::new(crate::handler_raw::CancelOnStream::new(
+        UnboundedReceiverStream::new(receiver),
+        &cancel,
+    ))
+    .into_response()
 }
 
 /// The prepare phase — the port of `_anthropic`'s validation half (handler_chat.py lines

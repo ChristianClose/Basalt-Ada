@@ -182,6 +182,7 @@ dependencies = [
  "blake2",
  "clap",
  "fancy-regex",
+ "futures-core",
  "getrandom 0.2.17",
  "hmac",
  "indexmap",

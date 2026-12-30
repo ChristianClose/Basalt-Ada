@@ -676,6 +676,54 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// A stream that sets its run's `cancel` event when the consumer drops it — the client leaving
+/// mid-stream — unless the stream has already run to its end. This is the streaming half of the
+/// client-disconnect wire: the chat routes answer a streaming request from a worker thread feeding
+/// an SSE body, so the handler future is already gone by the time the client leaves, and dropping
+/// the SSE body is the only signal that the consumer is no longer there. A request still queued at
+/// the service level then sees its `cancel` at the next turn-wait beat and gives up its place
+/// instead of holding it until the first token (handoff 5.3); Python's equivalent is the
+/// `GeneratorExit` that reaches the queue-wait keep-alive when the SSE loop's consumer closes.
+///
+/// The stream ending on its own — `Poll::Ready(None)`, the worker closing the channel after the run
+/// — disarms the guard, so a reply that ran to completion never cancels itself.
+pub(crate) struct CancelOnStream<S> {
+    inner: S,
+    on_drop: CancelOnDrop,
+}
+
+impl<S> CancelOnStream<S> {
+    /// Wraps `inner`, setting `cancel` if the wrapped stream is dropped before it has ended.
+    pub(crate) fn new(inner: S, cancel: &Arc<WakeEvent>) -> Self {
+        Self {
+            inner,
+            on_drop: CancelOnDrop {
+                cancel: Arc::clone(cancel),
+                armed: true,
+            },
+        }
+    }
+}
+
+impl<S: futures_core::Stream + Unpin> futures_core::Stream for CancelOnStream<S> {
+    type Item = S::Item;
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let mut this = self.as_mut();
+        match futures_core::Stream::poll_next(std::pin::Pin::new(&mut this.inner), cx) {
+            std::task::Poll::Ready(None) => {
+                // The worker closed the channel: the run finished, so the guard coming off with the
+                // response body afterwards must not read that as a disconnect.
+                this.on_drop.armed = false;
+                std::task::Poll::Ready(None)
+            }
+            outcome => outcome,
+        }
+    }
+}
+
 /// A non-streaming handler's generation: `work` (which owns the run, and the [`TurnGuard`], so the
 /// turn is held until the run has really ended) on the blocking pool, awaited. Unlike running it
 /// inline, a client that disconnects drops this future, which sets `cancel`; the run winds down at

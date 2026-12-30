@@ -643,4 +643,90 @@ mod tests {
         assert_eq!(c.status.lock().unwrap().queued, 0);
         assert!(c.fifo.try_acquire()); // the guard's drop released the turn
     }
+
+    /// Handoff 5.3: a streaming request that queues at the service level and whose client then
+    /// leaves must give up its place. The chat routes carry the run's `cancel` in a stream wrapper
+    /// around the SSE body (`handler_raw::CancelOnStream`), so dropping the body — the only signal
+    /// that the consumer is gone, the handler future having already completed — sets the cancel,
+    /// and the queued turn wait notices it on its next beat instead of holding the place until the
+    /// first token.
+    #[test]
+    fn dropping_the_stream_while_queued_leaves_the_request() {
+        let mut c = core(0); // single-stream engine: the FIFO serialises turns
+        assert!(c.fifo.try_acquire()); // another request holds the turn
+        queued_request(&mut c, 7); // this one has to queue behind it
+
+        // The SSE body, exactly as the chat routes wrap it, carrying the run's cancel.
+        let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let stream = crate::handler_raw::CancelOnStream::new(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            &cancel,
+        );
+
+        // The client leaves a moment later — on another thread, while the request waits. Dropping
+        // the body sets the run's cancel.
+        let leaver = std::thread::spawn(move || {
+            std::thread::sleep(FAST / 4);
+            drop(stream);
+        });
+
+        // The queued request's turn wait sees the cancel arrive mid-wait and gives up its place
+        // (Python's GeneratorExit reaching the queue wait's keep-alive). The keep-alive is a test
+        // safety valve: the real one is always true and the cancel wins before the first is sent,
+        // but if the stream drop ever stops setting the cancel the wait would spin forever, so the
+        // valve ends it as Closed and the regression fails loudly instead of hanging the suite.
+        let pings = AtomicUsize::new(0);
+        let result = c.wait_turn_beat(
+            &|| cancel.is_set(),
+            7,
+            &mut || pings.fetch_add(1, Ordering::SeqCst) < 50,
+            FAST,
+        );
+        leaver.join().unwrap();
+
+        assert!(
+            matches!(result, TurnWait::Cancelled),
+            "the dropped stream should have cancelled the queued request, got {result:?}"
+        );
+        assert_eq!(c.status.lock().unwrap().queued, 0);
+        assert!(c.waiting.is_empty());
+    }
+
+    /// The other half of the cancel wire: a stream that RAN TO ITS END must not cancel its own
+    /// finished run. The wrapper disarms its guard when it sees `Poll::Ready(None)` (the worker
+    /// closed the channel), so dropping the completed response body afterwards — which happens on
+    /// every successful streaming reply — leaves the run's cancel alone.
+    #[test]
+    fn a_stream_that_ran_to_its_end_does_not_cancel_its_run() {
+        let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+        let mut stream = crate::handler_raw::CancelOnStream::new(
+            tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            &cancel,
+        );
+        tx.send(7).unwrap();
+        drop(tx); // the worker closed the channel: the run finished
+
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(&waker);
+        // Drain the buffered item, then read the closed channel's end: Ready(None) disarms the
+        // guard.
+        assert!(matches!(
+            futures_core::Stream::poll_next(std::pin::Pin::new(&mut stream), &mut cx),
+            std::task::Poll::Ready(Some(7))
+        ));
+        assert!(matches!(
+            futures_core::Stream::poll_next(std::pin::Pin::new(&mut stream), &mut cx),
+            std::task::Poll::Ready(None)
+        ));
+
+        // Dropping the completed body must NOT set the cancel: the run finished, the client did
+        // not leave mid-generation.
+        drop(stream);
+        assert!(
+            !cancel.is_set(),
+            "a stream that ran to its end cancelled its own run"
+        );
+    }
 }
