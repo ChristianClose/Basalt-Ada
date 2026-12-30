@@ -2610,11 +2610,30 @@ where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut reader = BufReader::new(stderr).lines();
+        // Read bytes and decode lossily, NOT `.lines()`: `.lines()` returns `Err` for a line that
+        // is not valid UTF-8, and the old `Err(_) => break` ended the pump for the rest of the
+        // engine's life — one stray byte (a partial multi-byte character, binary progress output)
+        // lost every stderr line after it. Python launches the engine with `errors="replace"`
+        // (serve/engine/process.py), so a bad line is recorded with replacement characters and the
+        // pump keeps going.
+        let mut reader = BufReader::new(stderr);
+        let mut line: Vec<u8> = Vec::new();
         loop {
-            match reader.next_line().await {
-                Ok(Some(line)) => logs.add("eng", &line),
-                Ok(None) | Err(_) => break,
+            line.clear();
+            match reader.read_until(b'\n', &mut line).await {
+                Ok(0) => break, // EOF: the pipe closed.
+                Ok(_) => {
+                    // Strip at most one trailing newline sequence, as `.lines()` did.
+                    let mut text = String::from_utf8_lossy(&line).into_owned();
+                    if text.ends_with('\n') {
+                        text.pop();
+                        if text.ends_with('\r') {
+                            text.pop();
+                        }
+                    }
+                    logs.add("eng", &text);
+                }
+                Err(_) => break,
             }
         }
     });
@@ -3291,6 +3310,40 @@ mod tests {
         assert_eq!(lines[0].src, "eng");
         assert_eq!(lines[0].msg, "loading weights");
         assert_eq!(lines[1].msg, "ready to decode");
+    }
+
+    /// A line that is not valid UTF-8 must not kill the stderr pump: the bad line is recorded with
+    /// replacement characters — Python launches the engine with `errors="replace"`
+    /// (serve/engine/process.py's `popen(..., errors="replace")`) — and later lines still reach the
+    /// ring. Review item 17: `.lines()` returned `Err` on a non-UTF-8 line and the `Err(_) => break`
+    /// ended the pump for the rest of the engine's life, so one stray byte (a partial multi-byte
+    /// character, binary progress output) lost every stderr line after it.
+    #[tokio::test]
+    async fn a_line_of_invalid_utf8_does_not_kill_the_stderr_pump() {
+        let logs = Arc::new(crate::logbuf::LogBuffer::new());
+        let (mut writer, reader) = tokio::io::duplex(64);
+        spawn_stderr_pump(reader, logs.clone());
+        // A valid line, then a line with invalid UTF-8 bytes (0xFF and 0xFE are not valid UTF-8
+        // start bytes), then another valid line. The pump must deliver all three.
+        writer.write_all(b"before\n\xff\xfe bad\nafter\n").await.unwrap();
+        drop(writer); // closing the pipe ends the pump
+        let mut last = 0;
+        for _ in 0..200 {
+            last = logs.since(0, 10).1;
+            if last == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(last, 3, "the pump died on the invalid-UTF-8 line");
+        let (lines, _) = logs.since(0, 10);
+        assert_eq!(lines[0].msg, "before");
+        assert!(
+            lines[1].msg.contains('\u{fffd}'),
+            "the bad line should be recorded with replacement characters, got {:?}",
+            lines[1].msg
+        );
+        assert_eq!(lines[2].msg, "after", "the line after the bad one must survive");
     }
 
     /// The production engine seam: the facts the resident `Engine` states. `ServiceCore` reads them
