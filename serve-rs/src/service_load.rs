@@ -730,6 +730,40 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         result
     }
 
+    /// Python's `start_idle_sleep` (`service_load.py:547-556`) minus its thread: the early
+    /// checks and the announce line. `None` — no task runs — when the model carries no idle
+    /// sleep (`not self.idle_sleep_s`) or the driver cannot suspend the process (:552-554,
+    /// which prints its warning and returns). `Some(seconds)` — the caller starts the
+    /// `loop()` thread ([`spawn_idle_sleep_thread`]) — and `announce` prints the :555-556
+    /// line naming `name`.
+    ///
+    /// Python's `hasattr(self.engine, "sleep")` always holds here: the sleep seam is a
+    /// defaulted `EngineFacts` method, so the first check is the seconds alone, and `not
+    /// self.idle_sleep_s` is falsy for 0 only. The seconds print by Rust's `Display`, which
+    /// reads the same as Python's `:g` for the idle figures the config states (the same
+    /// convention the `not idle for ... s yet` line above states).
+    pub fn idle_sleep_plan(&self, announce: bool, name: Option<&str>) -> Option<f64> {
+        if self.idle_sleep_s == 0.0 {
+            return None;
+        }
+        // Python's `if not self.engine.can_sleep():` — the driver's read; the seam's default
+        // no is the same answer an engine without the command keeps.
+        if !self.engine.can_sleep() {
+            println!(
+                "[server] warning: idle sleep is not available here (the driver cannot suspend a process); use idle_unload"
+            );
+            return None;
+        }
+        if announce {
+            println!(
+                "[server] {} sleeps after {} s idle",
+                name.unwrap_or("model"),
+                self.idle_sleep_s
+            );
+        }
+        Some(self.idle_sleep_s)
+    }
+
     /// Python's `unload` (`service_load.py:567`): stop the engine between requests — "unloaded",
     /// "not loaded", "busy" or "unsupported".
     pub fn unload(&mut self, idle_for: Option<f64>) -> Result<Outcome, ControlFailure> {
@@ -1149,6 +1183,25 @@ fn default_sleep_fits(
     }
 }
 
+/// The `loop()` thread of Python's `start_idle_sleep` (`service_load.py:558-562`): every
+/// `max(1.0, min(30.0, idle / 4.0))` seconds it asks the service to sleep after `idle` seconds.
+/// The service's own idle clock holds the sleep until the model has truly been idle that long
+/// ("not idle for N s yet" reads busy), and a failed sleep prints Python's `EngineDied` warning
+/// and the loop goes on — Python catches `EngineDied` there; every `Err` this port's sleep can
+/// return is an engine-side failure, and the one warning covers them. Detached: like Python's
+/// daemon thread, the thread ends with the process.
+pub(crate) fn spawn_idle_sleep_thread<T: CoreTokenizer + ControlSource + DetokSource + 'static>(
+    core: Arc<Mutex<ServiceCore<T>>>,
+    idle: f64,
+) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs_f64((idle / 4.0).max(1.0).min(30.0)));
+        if let Err(e) = core.lock().unwrap().sleep(Some(idle), None, false) {
+            println!("[server] warning: idle sleep failed ({})", e.message());
+        }
+    });
+}
+
 /// The job cell's recorded error, back as the [`ControlFailure`] Python's `raise mine["error"]`
 /// re-raises: Python's `job["error"] = err` keeps the exception object; the job cell is a JSON map,
 /// so the variant's kind and message are recorded as a tagged figure and raised back. The figure
@@ -1349,6 +1402,11 @@ mod tests {
         restart_tries: Mutex<Vec<Option<i64>>>,
         wake_calls: Mutex<usize>,
         vram_reserves: Mutex<Vec<i64>>,
+        /// Python's `engine.can_sleep`: the idle-sleep tests set it; the default false is the
+        /// trait's "an engine that does not answer the seam keeps the cannot-sleep behaviour".
+        can_sleep_answer: bool,
+        /// Every `engine.sleep` the service asked for, counted — the idle-sleep thread's proof.
+        sleep_calls: Mutex<usize>,
     }
 
     impl ScriptedEngine {
@@ -1370,6 +1428,8 @@ mod tests {
                 restart_tries: Mutex::new(Vec::new()),
                 wake_calls: Mutex::new(0),
                 vram_reserves: Mutex::new(Vec::new()),
+                can_sleep_answer: false,
+                sleep_calls: Mutex::new(0),
             }
         }
         fn tries(&self) -> Vec<Option<i64>> {
@@ -1380,6 +1440,9 @@ mod tests {
         }
         fn reserves(&self) -> Vec<i64> {
             self.vram_reserves.lock().unwrap().clone()
+        }
+        fn sleep_count(&self) -> usize {
+            *self.sleep_calls.lock().unwrap()
         }
     }
 
@@ -1429,6 +1492,13 @@ mod tests {
             self.vram_reserves.lock().unwrap().push(reserve_mib);
             Ok(())
         }
+        fn can_sleep(&self) -> bool {
+            self.can_sleep_answer
+        }
+        fn sleep(&self, _ram_check: &dyn Fn() -> Result<(), ControlFailure>) -> Result<(), ControlFailure> {
+            *self.sleep_calls.lock().unwrap() += 1;
+            Ok(())
+        }
     }
 
     /// A service over a [`ScriptedEngine`]; the second half is the same engine for assertions.
@@ -1437,6 +1507,57 @@ mod tests {
         let facts: Arc<dyn EngineFacts> = eng.clone();
         let core = ServiceCore::new(facts, ByteTokenizer, Box::new(Qwen::new()), "m", None);
         (core, eng)
+    }
+
+    // ─── the idle-sleep task (Python's `start_idle_sleep`, service_load.py:547-562) ───
+
+    /// server.py:799 starts the task per replica; the plan half carries no idle sleep when the
+    /// model sets none (Python's `not self.idle_sleep_s`).
+    #[test]
+    fn the_idle_sleep_plan_refuses_when_no_sleep_is_set() {
+        let (core, _eng) = lifecycle_core(ScriptedEngine::new());
+        assert_eq!(core.idle_sleep_plan(true, None), None, "no idle sleep carries no task");
+    }
+
+    /// service_load.py:552-554: a driver that cannot suspend the process refuses with the
+    /// warning and no task. The default engine seam answers no.
+    #[test]
+    fn the_idle_sleep_plan_refuses_when_the_driver_cannot_suspend() {
+        let (mut core, _eng) = lifecycle_core(ScriptedEngine::new());
+        core.idle_sleep_s = 300.0;
+        assert_eq!(core.idle_sleep_plan(true, None), None, "the engine cannot sleep");
+    }
+
+    /// service_load.py:549, :555-556: an engine that can sleep starts the task, and the
+    /// announce line is the caller's to skip (`announce`); the plan answers the seconds.
+    #[test]
+    fn the_idle_sleep_plan_starts_when_the_engine_can_sleep() {
+        let mut scripted = ScriptedEngine::new();
+        scripted.can_sleep_answer = true;
+        let (mut core, _eng) = lifecycle_core(scripted);
+        core.idle_sleep_s = 300.0;
+        assert_eq!(core.idle_sleep_plan(true, Some("/m.basalt")), Some(300.0));
+        assert_eq!(core.idle_sleep_plan(false, None), Some(300.0));
+    }
+
+    /// The `loop()` thread (service_load.py:558-562): every `max(1, min(30, idle/4))` seconds it
+    /// asks the service to sleep after `idle` — and the service's own idle clock says "not idle
+    /// yet" until the model has truly been idle that long, so a 0.5 s sleep starts about a
+    /// second in. A failed sleep warns and the loop goes on.
+    #[test]
+    fn the_idle_sleep_thread_puts_the_engine_to_sleep_when_idle() {
+        let mut scripted = ScriptedEngine::new();
+        scripted.can_sleep_answer = true;
+        let (mut core, eng) = lifecycle_core(scripted);
+        core.idle_sleep_s = 0.5;
+        let core = Arc::new(Mutex::new(core));
+        spawn_idle_sleep_thread(Arc::clone(&core), 0.5);
+        std::thread::sleep(Duration::from_millis(2400));
+        assert!(
+            eng.sleep_count() >= 1,
+            "the thread put the engine to sleep (calls: {})",
+            eng.sleep_count()
+        );
     }
 
     /// ensure_loaded on a running, awake engine is a no-op: no restart, no wake, and the idle clock is

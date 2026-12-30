@@ -112,6 +112,23 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
             engine,
         }
     }
+
+    /// Python's `Service.start_idle_sleep` (`service_load.py:547-562`), called per replica at
+    /// server.py:799: run the plan, and when it says the model does sleep, start the `loop()`
+    /// thread against a second handle on the same core.
+    ///
+    /// `announce` is Python's argument of the same name and carries the shared-sleep decision —
+    /// server.py:799 passes `not shared_sleep`, because a sleep several models share is announced
+    /// once on the engine's own line rather than per model. `name` names the model in that line.
+    pub fn start_idle_sleep(&self, announce: bool, name: Option<&str>) {
+        // The plan reads the service's own state; the thread then needs the core for itself, so
+        // the lock is taken, read and released before the thread is spawned rather than held.
+        let idle = match self.core.lock().unwrap().idle_sleep_plan(announce, name) {
+            Some(idle) => idle,
+            None => return,
+        };
+        crate::service_load::spawn_idle_sleep_thread(Arc::clone(&self.core), idle);
+    }
 }
 
 impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static> RouterUnit

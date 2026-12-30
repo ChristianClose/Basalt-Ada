@@ -1497,8 +1497,20 @@ async fn main() {
         // `add_service`'s replicas argument (router.rs:1560-1575), the production seam into the
         // router's `pools`. A plain model is its own single-replica model: `Vec::new()`.
         let mut units: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(started.len());
+        // Python's server.py:799, run per replica ahead of `add_service`: `announce=not
+        // shared_sleep` — a sleep several models share is announced once on the engine's own line
+        // (server.py:757) rather than once per model — and `name=s.model if multi`, where `multi`
+        // is Python's `len(settings) > 1` (server.py:591): one model needs no name to tell apart.
         for (eng, core) in started {
             let unit = Arc::new(service_unit::ServiceUnit::new(core, vision_card));
+            unit.start_idle_sleep(
+                !banner_shared_line.1,
+                if multi {
+                    Some(model.model_name.as_str())
+                } else {
+                    None
+                },
+            );
             // Python's router keeps every replica's engine (`add_service` extends its engines,
             // router.rs:1575); this list feeds the console's engine views.
             engines
