@@ -570,6 +570,164 @@ mod disconnect_tests {
             "the cancelled kobold run released the turn for the next request"
         );
     }
+
+    #[tokio::test]
+    async fn raw_routes_reject_disabled_or_invalid_grammar() {
+        let unit: Arc<dyn RouterUnit> = Arc::new(CancelUnit {
+            entered: Arc::new(AtomicBool::new(false)),
+            saw_cancel: Arc::new(AtomicBool::new(false)),
+            done: Arc::new(AtomicBool::new(false)),
+        });
+        let router = Router::new(vec![Arc::clone(&unit)], RouterConfig::default())
+            .expect("one model builds a router");
+        let state = Arc::new(AppState {
+            models: vec![crate::ModelInfo { name: "m".into() }],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tokenizers: vec![],
+            router: Arc::clone(&router),
+            grammar: crate::GrammarOptions { gbnf: false, engine: true, ..crate::GrammarOptions::default() },
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            session_headers: Vec::new(),
+            logs: Arc::new(crate::logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            config_text: None,
+            settings_view: None,
+            health_loading_503: false,
+        });
+
+        let r1 = completions(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Bytes::from(r#"{"model":"m","prompt":"hi","grammar":"root ::= \"a\""}"#),
+        )
+        .await;
+        assert_eq!(r1.status(), StatusCode::BAD_REQUEST);
+
+        let r2 = kobold_generate(
+            State(Arc::clone(&state)),
+            HeaderMap::new(),
+            Bytes::from(r#"{"model":"m","prompt":"hi","grammar":"root ::= \"a\""}"#),
+        )
+        .await;
+        assert_eq!(r2.status(), StatusCode::BAD_REQUEST);
+        router.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn raw_streams_emit_incrementally_and_cancel_on_body_drop() {
+        struct StreamUnit {
+            saw_cancel: Arc<AtomicBool>,
+            done: Arc<AtomicBool>,
+        }
+        impl RouterUnit for StreamUnit {
+            fn model(&self) -> String { "m".to_string() }
+            fn gpu_indices(&self) -> Option<Vec<i64>> { None }
+            fn gpu_index(&self) -> Option<i64> { None }
+            fn vision_card(&self) -> Option<i64> { None }
+            fn reading(&self) -> usize { 0 }
+            fn expected_slots(&self) -> Option<usize> { None }
+            fn batch(&self) -> usize { 0 }
+            fn load(&self) -> Result<(), ServerFailure> { Ok(()) }
+            fn stop(&self) {}
+            fn run_raw(
+                &self,
+                args: RawRunArgs,
+                emit: &mut dyn FnMut(RawItem) -> ServiceFlow,
+            ) -> Result<(), SoloFailure> {
+                if matches!(emit(RawItem::Piece("hi".to_string())), ServiceFlow::Stop) {
+                    self.saw_cancel.store(true, Ordering::SeqCst);
+                    self.done.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                let mut beats = 0;
+                while !args.cancel.is_set() && beats < 400 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    beats += 1;
+                }
+                self.saw_cancel.store(args.cancel.is_set(), Ordering::SeqCst);
+                let _ = emit(RawItem::Done(RawDone {
+                    finish: "cancel".to_string(),
+                    completion_tokens: 1,
+                    reused: 0,
+                    timings: None,
+                    prompt_tokens: 1,
+                    stop_sequence: None,
+                }));
+                self.done.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for is_kobold in [false, true] {
+            let saw_cancel = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let unit: Arc<dyn RouterUnit> = Arc::new(StreamUnit {
+                saw_cancel: Arc::clone(&saw_cancel),
+                done: Arc::clone(&done),
+            });
+            let router = Router::new(vec![Arc::clone(&unit)], RouterConfig { max_queue: 8, ..RouterConfig::default() })
+                .expect("router builds");
+            let state = Arc::new(AppState {
+                models: vec![crate::ModelInfo { name: "m".into() }],
+                engines: Arc::new(std::sync::Mutex::new(Vec::new())),
+                tokenizers: vec![],
+                router: Arc::clone(&router),
+                grammar: crate::GrammarOptions::default(),
+                api_key: String::new(),
+                cors_origins: Vec::new(),
+                host_names: Vec::new(),
+                session_headers: Vec::new(),
+                logs: Arc::new(crate::logbuf::LogBuffer::new()),
+                ui_state: std::sync::OnceLock::new(),
+                config_text: None,
+                settings_view: None,
+                health_loading_503: false,
+            });
+            let resp = if is_kobold {
+                kobold_generate_stream(
+                    State(state),
+                    HeaderMap::new(),
+                    Bytes::from(r#"{"model":"m","prompt":"hi"}"#),
+                )
+                .await
+            } else {
+                completions(
+                    State(state),
+                    HeaderMap::new(),
+                    Bytes::from(r#"{"model":"m","prompt":"hi","stream":true}"#),
+                )
+                .await
+            };
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body_stream = resp.into_body().into_data_stream();
+            // First chunk must arrive while run_raw is STILL blocked waiting on cancel!
+            let frame = tokio::time::timeout(Duration::from_secs(2), async {
+                std::future::poll_fn(|cx| {
+                    futures_core::Stream::poll_next(std::pin::Pin::new(&mut body_stream), cx)
+                })
+                .await
+            })
+            .await
+            .expect("first SSE frame arrives before generation completes")
+            .expect("stream has a frame")
+            .expect("frame ok");
+            let text = std::str::from_utf8(&frame).unwrap();
+            assert!(text.contains("hi"), "chunk carries token: {text:?}");
+            assert!(!done.load(Ordering::SeqCst), "stream emitted incrementally before run finished");
+
+            drop(body_stream);
+            let mut waited = 0;
+            while !done.load(Ordering::SeqCst) && waited < 400 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                waited += 1;
+            }
+            assert!(done.load(Ordering::SeqCst));
+            assert!(saw_cancel.load(Ordering::SeqCst), "dropping SSE body cancels the run");
+            router.stop();
+        }
+    }
 }
 
 mod tests {

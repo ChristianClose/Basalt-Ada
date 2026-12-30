@@ -17,15 +17,19 @@
 //! clauses do. The validation and encode/decode live in the `*_core` functions, split from the
 //! handlers so they are testable without an HTTP stack.
 
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Map, Value};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::config::{checked_sampling, more_samplers_on, num, PENALTY_WINDOW_MAX};
 use crate::engine_control::WakeEvent;
@@ -924,15 +928,21 @@ pub async fn completions(
         Ok(sampling) => sampling,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
-    if let Ok(Some(mut spec)) = crate::grammar::request_grammar(
+    match crate::grammar::request_grammar(
         request.get("grammar"),
         request.get("grammar_schema"),
         state.grammar.gbnf,
     ) {
-        if let Some(object) = spec.as_object_mut() {
-            object.insert("think".to_string(), json!(false));
+        Ok(Some(mut spec)) => {
+            if let Some(object) = spec.as_object_mut() {
+                object.insert("think".to_string(), json!(false));
+            }
+            if state.grammar.engine {
+                sampling.insert(crate::grammar::REQUEST_KEY.to_string(), spec);
+            }
         }
-        sampling.insert(crate::grammar::REQUEST_KEY.to_string(), spec);
+        Ok(None) => {}
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     }
     if let Some(stop) = stop {
         sampling.insert("stop".to_string(), stop.clone());
@@ -1000,6 +1010,15 @@ pub async fn completions(
         cancel: Arc::new(WakeEvent::new()),
         live: Some(Arc::clone(&live)),
     };
+    let model = state.models[index].name.clone();
+    let stream = request
+        .get("stream")
+        .map(crate::deepseek41_encoding::py_truthy)
+        .unwrap_or(false);
+    if stream {
+        return completions_stream(unit, guard, args, id, model, prompt, suffix, echo);
+    }
+
     // The run goes to the blocking pool and owns everything it touches, the turn guard included: a
     // client that leaves drops this future, which sets `cancel` and ends the run, and the turn is
     // held until the run has really ended.
@@ -1038,15 +1057,7 @@ pub async fn completions(
         );
     };
 
-    let model = state.models[index].name.clone();
     let full = pieces.concat();
-    let stream = request
-        .get("stream")
-        .map(crate::deepseek41_encoding::py_truthy)
-        .unwrap_or(false);
-    if stream {
-        return completions_stream(&id, &model, &prompt, &suffix, echo, &pieces, &done);
-    }
 
     // Python's `body_text`: the prompt and suffix join the reply only under `echo`. An empty suffix
     // adds nothing, so `echo` alone is `prompt + full`.
@@ -1078,65 +1089,95 @@ pub async fn completions(
     .into_response()
 }
 
-/// The streaming body: one `text_completion.chunk` per piece, then the closing chunk (the finish
-/// reason, the stop string, the usage) and `[DONE]`. With `echo` the prompt leads the stream and the
-/// suffix closes it, as Python's `_completions` stream branch does. The raw run is synchronous, so
-/// the pieces are already in hand and the whole body is built at once.
+/// True incremental SSE stream for `/v1/completions`: runs generation on a dedicated worker thread
+/// and emits each `text_completion.chunk` (and `: keep-alive` comment) as items arrive, wiring
+/// client-disconnect cancellation through `CancelOnStream`.
 #[allow(clippy::too_many_arguments)]
 fn completions_stream(
-    id: &str,
-    model: &str,
-    prompt: &str,
-    suffix: &str,
+    unit: Arc<dyn RouterUnit>,
+    guard: TurnGuard,
+    args: RawRunArgs,
+    id: String,
+    model: String,
+    prompt: String,
+    suffix: String,
     echo: bool,
-    pieces: &[String],
-    done: &RawDone,
 ) -> Response {
-    let created = crate::service_finish::now() as i64;
-    let mut head = if echo { prompt.to_string() } else { String::new() };
-    let tail = if echo { suffix.to_string() } else { String::new() };
-    let stop_reason = done.stop_sequence.clone();
-    let usage = json!({
-        "prompt_tokens": done.prompt_tokens,
-        "completion_tokens": done.completion_tokens,
-        "total_tokens": done.prompt_tokens + done.completion_tokens,
-    });
-    let mut body = String::new();
-    for piece in pieces {
-        let chunk = json!({
-            "id": id,
-            "object": "text_completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{
-                "index": 0,
-                "text": format!("{head}{piece}"),
-                "finish_reason": Value::Null,
-            }],
+    let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let cancel = Arc::clone(&args.cancel);
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let created = crate::service_finish::now() as i64;
+        let mut head = if echo { prompt } else { String::new() };
+        let tail = if echo { suffix } else { String::new() };
+        let mut sent_done = false;
+        let result = unit.run_raw(args, &mut |item: RawItem| -> ServiceFlow {
+            match item {
+                RawItem::Piece(piece) => {
+                    let chunk = json!({
+                        "id": id,
+                        "object": "text_completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "text": format!("{head}{piece}"),
+                            "finish_reason": Value::Null,
+                        }],
+                    });
+                    head.clear();
+                    if sender.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
+                RawItem::Ping => {
+                    if sender.send(Ok(Event::default().comment("keep-alive"))).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
+                RawItem::Done(done) => {
+                    sent_done = true;
+                    let usage = json!({
+                        "prompt_tokens": done.prompt_tokens,
+                        "completion_tokens": done.completion_tokens,
+                        "total_tokens": done.prompt_tokens + done.completion_tokens,
+                    });
+                    let last = json!({
+                        "id": id,
+                        "object": "text_completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "text": format!("{head}{tail}"),
+                            "finish_reason": crate::engine::finish_reason(&done.finish),
+                            "stop_reason": done.stop_sequence,
+                        }],
+                        "usage": usage,
+                    });
+                    if sender.send(Ok(Event::default().data(last.to_string()))).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
+            }
         });
-        body.push_str("data: ");
-        body.push_str(&chunk.to_string());
-        body.push_str("\n\n");
-        head.clear();
-    }
-    let last = json!({
-        "id": id,
-        "object": "text_completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "text": format!("{head}{tail}"),
-            "finish_reason": crate::engine::finish_reason(&done.finish),
-            "stop_reason": stop_reason,
-        }],
-        "usage": usage,
+        if let Err(failure) = result {
+            let _ = sender.send(Ok(Event::default().data(
+                json!({ "error": { "message": failure.message(), "type": "server_error" } })
+                    .to_string(),
+            )));
+        } else if !sent_done {
+            let _ = sender.send(Ok(Event::default().data(
+                json!({ "error": { "message": "the run ended without a report", "type": "server_error" } })
+                    .to_string(),
+            )));
+        }
+        let _ = sender.send(Ok(Event::default().data("[DONE]")));
     });
-    body.push_str("data: ");
-    body.push_str(&last.to_string());
-    body.push_str("\n\n");
-    body.push_str("data: [DONE]\n\n");
-    (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+    Sse::new(CancelOnStream::new(UnboundedReceiverStream::new(receiver), &cancel)).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,15 +1297,21 @@ async fn kobold_generate_core(
         Ok(sampling) => sampling,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
-    if let Ok(Some(mut spec)) = crate::grammar::request_grammar(
+    match crate::grammar::request_grammar(
         request.get("grammar"),
         request.get("grammar_schema"),
         state.grammar.gbnf,
     ) {
-        if let Some(object) = spec.as_object_mut() {
-            object.insert("think".to_string(), json!(false));
+        Ok(Some(mut spec)) => {
+            if let Some(object) = spec.as_object_mut() {
+                object.insert("think".to_string(), json!(false));
+            }
+            if state.grammar.engine {
+                sampling.insert(crate::grammar::REQUEST_KEY.to_string(), spec);
+            }
         }
-        sampling.insert(crate::grammar::REQUEST_KEY.to_string(), spec);
+        Ok(None) => {}
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     }
     // The `stop_sequence` strings end the generation; a bad list is a 400 before the run starts. The
     // valid ones ride the sampling as `stop`, and `stop_strings` has the final say on their shape (the
@@ -1329,6 +1376,10 @@ async fn kobold_generate_core(
         cancel: Arc::new(WakeEvent::new()),
         live: Some(Arc::clone(&live)),
     };
+    if stream {
+        return kobold_stream_response(unit, guard, args, keep_stop);
+    }
+
     // The run goes to the blocking pool and owns everything it touches, the turn guard included: a
     // client that leaves drops this future, which sets `cancel` and ends the run, and the turn is
     // held until the run has really ended. This is the wire `/v1/completions` and the chat routes
@@ -1352,8 +1403,7 @@ async fn kobold_generate_core(
     if let Err(failure) = result {
         return render_raw_failure(&failure);
     }
-    // The stop string the text keeps: koboldcpp leaves it in only with `trim_stop` false. Read off the
-    // run's report while it is still borrowed, so the report itself can be re-walked for the stream.
+    // The stop string the text keeps: koboldcpp leaves it in only with `trim_stop` false.
     let kept = match items.iter().find_map(|item| match item {
         RawItem::Done(done) => Some(done),
         _ => None,
@@ -1368,9 +1418,6 @@ async fn kobold_generate_core(
         }
     };
 
-    if stream {
-        return kobold_stream_response(&items, &kept);
-    }
     let text: String = items
         .iter()
         .filter_map(|item| match item {
@@ -1382,42 +1429,72 @@ async fn kobold_generate_core(
         .into_response()
 }
 
-/// The streaming reply: one `{"token": ...}` per piece, a `: keep-alive` for every ping, and the
-/// closing `{"text", "events": null, "finish_reason"}` — Python's `_kobold_generate` stream branch.
-/// The raw run is synchronous, so the items are already in hand and the whole body is built at once.
-fn kobold_stream_response(items: &[RawItem], kept: &str) -> Response {
-    let mut body = String::new();
-    let mut pieces: Vec<String> = Vec::new();
-    for item in items {
-        match item {
-            RawItem::Piece(piece) => {
-                pieces.push(piece.clone());
-                body.push_str("data: ");
-                body.push_str(&json!({ "token": piece.as_str() }).to_string());
-                body.push_str("\n\n");
+/// True incremental SSE stream for `/api/extra/generate/stream`: emits each `{"token": ...}`
+/// event and `: keep-alive` comment as `RawItem`s arrive, with `CancelOnStream` disconnect wiring.
+fn kobold_stream_response(
+    unit: Arc<dyn RouterUnit>,
+    guard: TurnGuard,
+    args: RawRunArgs,
+    keep_stop: bool,
+) -> Response {
+    let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let cancel = Arc::clone(&args.cancel);
+    std::thread::spawn(move || {
+        let _guard = guard;
+        let mut pieces: Vec<String> = Vec::new();
+        let mut sent_done = false;
+        let result = unit.run_raw(args, &mut |item: RawItem| -> ServiceFlow {
+            match item {
+                RawItem::Piece(piece) => {
+                    let event = Event::default().data(json!({ "token": piece.as_str() }).to_string());
+                    pieces.push(piece);
+                    if sender.send(Ok(event)).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
+                RawItem::Ping => {
+                    if sender.send(Ok(Event::default().comment("keep-alive"))).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
+                RawItem::Done(done) => {
+                    sent_done = true;
+                    let kept = if keep_stop {
+                        done.stop_sequence.unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let text = format!("{}{kept}", pieces.concat());
+                    let event = Event::default().data(
+                        json!({
+                            "text": text,
+                            "events": Value::Null,
+                            "finish_reason": done.finish.as_str(),
+                        })
+                        .to_string(),
+                    );
+                    if sender.send(Ok(event)).is_err() {
+                        return ServiceFlow::Stop;
+                    }
+                    ServiceFlow::Continue
+                }
             }
-            RawItem::Ping => body.push_str(": keep-alive\n\n"),
-            RawItem::Done(done) => {
-                let text = format!("{}{kept}", pieces.concat());
-                body.push_str("data: ");
-                body.push_str(
-                    &json!({
-                        "text": text,
-                        "events": Value::Null,
-                        "finish_reason": done.finish.as_str(),
-                    })
+        });
+        if let Err(failure) = result {
+            let _ = sender.send(Ok(Event::default().data(
+                json!({ "error": { "message": failure.message(), "type": "server_error" } })
                     .to_string(),
-                );
-                body.push_str("\n\n");
-            }
+            )));
+        } else if !sent_done {
+            let _ = sender.send(Ok(Event::default().data(
+                json!({ "error": { "message": "the run ended without a report", "type": "server_error" } })
+                    .to_string(),
+            )));
         }
-    }
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/event-stream")],
-        body,
-    )
-        .into_response()
+    });
+    Sse::new(CancelOnStream::new(UnboundedReceiverStream::new(receiver), &cancel)).into_response()
 }
 
 #[cfg(test)]
