@@ -4118,6 +4118,7 @@ mod route_tests {
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 

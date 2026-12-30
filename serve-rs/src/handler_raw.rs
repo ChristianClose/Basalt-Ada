@@ -1122,6 +1122,7 @@ mod disconnect_tests {
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         });
 
         // The handler, wrapped in the timeout that stands in for the client leaving: it drops the
@@ -1238,6 +1239,7 @@ mod disconnect_tests {
             ui_state: std::sync::OnceLock::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         });
 
         // The handler, wrapped in the timeout that stands in for the client leaving: it drops the

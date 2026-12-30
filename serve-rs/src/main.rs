@@ -105,7 +105,7 @@ use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::{CommandFactory, Parser};
@@ -246,6 +246,36 @@ fn port_of(a: &config::Namespace) -> Result<u16, String> {
         .map_err(|_| format!("--port: port number out of range 0-65535 (got {value})"))
 }
 
+/// Python's `Router([], …, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
+/// queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)` (server.py:685-686) over the
+/// namespace. `check_router_limits` runs first — its half of server.py:605's `check_start` — so
+/// the counts are in range. `cache_mib` and `ram_floor_mib` are not constructor arguments there:
+/// `set_cache` lands them after the models register (server.py:812-813), which the boot task
+/// does. `--max-running` is not the Router's either: it is a per-model entry flag whose readers —
+/// the mock engine's batch (server.py:462), the announcer's slots line (:715) and the console's
+/// card tooltip (:496-497) — land with their own phases.
+fn router_config_of(a: &config::Namespace) -> router::RouterConfig {
+    let count = |key: &str, default: i64| {
+        a.get(key)
+            .and_then(Value::as_i64)
+            .unwrap_or(default)
+            .max(0) as usize
+    };
+    router::RouterConfig {
+        max_loaded: count("max_loaded_models", 1),
+        max_queue: count("max_queue", 0),
+        queue_timeout: a
+            .get("queue_timeout")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        pool_spread: a
+            .get("pool_spread")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        ..router::RouterConfig::default()
+    }
+}
+
 /// Python's server.py:523-524: the margin of available RAM kept free above the engines' own reserve
 /// while models are parked, and the reserve assumed when a model's engine sets none.
 const RAM_FLOOR_BEAT_MIB: i64 = 1024;
@@ -373,6 +403,10 @@ struct AppState {
     /// sys.argv[1:])`). handler.py's `_salty` answers 409 while it is None; GET /api/salty/config
     /// reads it through the editor's `view`.
     settings_view: Option<Value>,
+    /// `--health-loading 503` — server.py:627's `shared.health_loading_503`: GET /health while a
+    /// model loads answers 503 with the load's progress instead of 200, because a proxy in front
+    /// takes any 200 as ready (handler.py:517-524).
+    health_loading_503: bool,
 }
 
 /// The log filter the server installs: `RUST_LOG` when it is set and parseable,
@@ -562,7 +596,16 @@ async fn main() {
     // built EMPTY here and each model is registered as its engine reaches READY (Python's
     // `Router([], …)` at server.py:685 — before its socket opens and before its `register()` thread
     // at :855), so the socket can open while the models are still loading.
-    let router = match router::Router::new(Vec::new(), router::RouterConfig::default()) {
+    // server.py:685-686 hands the namespace's router flags to the Router, and its :605
+    // `check_start` has already refused out-of-range ones: `check_router_limits` is the half of
+    // `check_start` that reads these flags (the rest — the per-model settings, the alias
+    // collisions — lands with the start-up checks' own phase; the model cache's check already
+    // runs in the boot task below).
+    if let Err(e) = start_checks::check_router_limits(a) {
+        eprintln!("[server] error: {e}");
+        std::process::exit(2);
+    }
+    let router = match router::Router::new(Vec::new(), router_config_of(a)) {
         Ok(router) => router,
         Err(e) => {
             eprintln!("[server] error: {e}");
@@ -851,6 +894,10 @@ async fn main() {
         host_names,
         config_text: Some(config_text),
         settings_view,
+        // server.py:627: `shared.health_loading_503 = a.health_loading == "503"`. The parser has
+        // already checked the choice — data/flags.toml gives health-loading `choices = ["200",
+        // "503"]` — so anything that is not "503", the unset Null included, is the 200 default.
+        health_loading_503: a.get("health_loading").and_then(Value::as_str) == Some("503"),
     });
     let app = build_router(state);
 
@@ -1361,7 +1408,7 @@ fn load_chat_template(
 /// `model` and `max_context` are the shown service's own state (Python's `router.shown()`), not a
 /// guess from the configured model list — a model whose engine has ended reads `loaded: false`, and
 /// a load under way reads `loading: true` (review item 4). With no service shown, nothing is loaded.
-async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+async fn health(State(state): State<Arc<AppState>>) -> Response {
     let body = match state.router.shown() {
         Some(svc) => json!({
             "status": "ok",
@@ -1380,7 +1427,49 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
             "max_context": 0,
         }),
     };
-    Json(body)
+    // handler.py:517-524: `--health-loading 503` — a proxy in front takes any 200 as ready, so
+    // the load answers 503 with the progress the web page reads, in the shape it reads. Python's
+    // base body also carries `percent` (handler.py:514); this port's base body is the slimmer
+    // one it has always answered, and the 503 carries the progress as `progress`.
+    if state.health_loading_503 {
+        if let Some(svc) = state.router.shown() {
+            if svc.loading() {
+                // Python's message map (handler.py:519-520) keys the load's kind; the "ngram"
+                // kind has no Rust LoadKind yet, so it reads as the default below — as Python's
+                // `.get(kind, default)` would for any kind outside its map.
+                let load = svc.load_progress();
+                let kind = load
+                    .as_ref()
+                    .and_then(|l| l.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let message = match kind {
+                    "ngram" => "loading the n-gram table",
+                    "wake" => "waking the model",
+                    _ => "loading the model's weights",
+                };
+                let pct = load
+                    .as_ref()
+                    .and_then(|l| l.get("percent"))
+                    .and_then(Value::as_f64);
+                let mut body = body;
+                body["status"] = json!("loading");
+                body["progress"] = match pct {
+                    Some(p) => json!(p / 100.0),
+                    None => Value::Null,
+                };
+                body["message"] = json!(message);
+                let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    HeaderValue::from_str(&crate::startup::RETRY_AFTER_S.to_string())
+                        .expect("a Retry-After number"),
+                );
+                return response;
+            }
+        }
+    }
+    Json(body).into_response()
 }
 
 /// handler.py's `/v1/models` and `/models`: every configured model's row. "data" is the OpenAI
@@ -2247,6 +2336,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         });
         let (status, body, _) = routed(state.clone(), "GET", "/health").await;
         assert_eq!(
@@ -2289,6 +2379,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -2412,6 +2503,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -2427,7 +2519,8 @@ mod tests {
                 alive: Some(true),
             }),
         );
-        let body = health(State(state)).await.0;
+        let (status, body, _) = routed(state, "GET", "/health").await;
+        assert_eq!(status, 200);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["loaded"], true);
         assert_eq!(body["loading"], false);
@@ -2446,7 +2539,8 @@ mod tests {
                 alive: Some(false),
             }),
         );
-        let body = health(State(state)).await.0;
+        let (status, body, _) = routed(state, "GET", "/health").await;
+        assert_eq!(status, 200);
         assert_eq!(body["loaded"], false);
         assert_eq!(body["model"], "qwen4");
     }
@@ -2467,7 +2561,8 @@ mod tests {
         );
         core.loading = true;
         let state = state_from_unit(service_unit::ServiceUnit::new(core, None));
-        let body = health(State(state)).await.0;
+        let (status, body, _) = routed(state, "GET", "/health").await;
+        assert_eq!(status, 200);
         assert_eq!(body["loading"], true);
         assert_eq!(body["model"], "qwen4");
     }
@@ -2475,11 +2570,105 @@ mod tests {
     /// With no service shown — nothing configured, nothing registered — health reads nothing loaded.
     #[tokio::test]
     async fn health_reports_unloaded_when_no_models() {
-        let body = health(State(state_with(Vec::new()))).await.0;
+        let (status, body, _) = routed(state_with(Vec::new()), "GET", "/health").await;
+        assert_eq!(status, 200);
         assert_eq!(body["status"], "ok");
         assert_eq!(body["loaded"], false);
         assert_eq!(body["loading"], false);
         assert_eq!(body["model"], Value::Null);
+    }
+
+    /// handler.py:517-524: `--health-loading 503` answers the load a 503 with the progress and
+    /// the message the web page reads, instead of the 200 the default answers. The flag is
+    /// server.py:627's `shared.health_loading_503`; without it the same load reads 200.
+    #[tokio::test]
+    async fn health_answers_503_while_loading_when_the_flag_says() {
+        let loading_state = |kind: service_core::LoadKind| {
+            let mut core = service_core::ServiceCore::new(
+                Arc::new(RowEngine {
+                    max_context: 4096,
+                    alive: Some(true),
+                }),
+                text::ByteTokenizer,
+                Box::new(qwen::Qwen::new()),
+                "qwen4",
+                None,
+            );
+            core.loading = true;
+            core.load_kind = kind;
+            let mut state = state_from_unit(service_unit::ServiceUnit::new(core, None));
+            Arc::get_mut(&mut state).unwrap().health_loading_503 = true;
+            state
+        };
+        // The 200 default: a load under way reads `loading: true` with status ok (the test above).
+        let state = state_from_unit(service_unit::ServiceUnit::new(
+            {
+                let mut core = service_core::ServiceCore::new(
+                    Arc::new(RowEngine {
+                        max_context: 4096,
+                        alive: Some(true),
+                    }),
+                    text::ByteTokenizer,
+                    Box::new(qwen::Qwen::new()),
+                    "qwen4",
+                    None,
+                );
+                core.loading = true;
+                core
+            },
+            None,
+        ));
+        let (status, body, _) = routed(state.clone(), "GET", "/health").await;
+        assert_eq!(status, 200);
+        assert_eq!(body["loading"], true);
+
+        // The flag: 503, the load's shape, the message for a weights load, and the Retry-After
+        // (startup.py:16's 5 seconds). No engine progress to report: progress reads null.
+        let (status, body, headers) = routed(loading_state(service_core::LoadKind::Weights), "GET", "/health").await;
+        assert_eq!(status, 503);
+        assert_eq!(body["status"], "loading");
+        assert_eq!(body["message"], "loading the model's weights");
+        assert_eq!(body["progress"], Value::Null);
+        assert_eq!(body["loading"], true);
+        assert_eq!(headers.get("retry-after").and_then(|v| v.to_str().ok()), Some("5"));
+
+        // A wake reads its own message (handler.py:519-520's map).
+        let (_, body, _) =
+            routed(loading_state(service_core::LoadKind::Wake), "GET", "/health").await;
+        assert_eq!(body["message"], "waking the model");
+    }
+
+    /// server.py:685-686: the Router's flags come off the namespace, at the table's defaults
+    /// when nothing is given. `--max-running` is a per-model entry flag with its readers in
+    /// later phases, so it is not one of these.
+    #[test]
+    fn the_router_config_reads_the_namespace() {
+        let parser = config::build_parser();
+        let defaults = config::model_settings(&parser, &[], None, None).expect("settings");
+        let base = router_config_of(&defaults[0].args);
+        assert_eq!(base.max_loaded, 1, "the table's default");
+        assert_eq!(base.max_queue, 0, "0: no limit");
+        assert_eq!(base.queue_timeout, 0.0, "0: no limit");
+        assert!(!base.pool_spread);
+        assert_eq!(base.cache_mib, 0, "the cache lands later, by set_cache (server.py:812-813)");
+
+        let given = config::model_settings(
+            &parser,
+            &words(&[
+                "--max-loaded-models", "3",
+                "--max-queue", "7",
+                "--queue-timeout", "2.5",
+                "--pool-spread",
+            ]),
+            None,
+            None,
+        )
+        .expect("settings");
+        let cfg = router_config_of(&given[0].args);
+        assert_eq!(cfg.max_loaded, 3);
+        assert_eq!(cfg.max_queue, 7);
+        assert_eq!(cfg.queue_timeout, 2.5);
+        assert!(cfg.pool_spread);
     }
 
     /// handler.py's `_logs`: GET /api/logs answers the newest ring lines after a cursor, and the
@@ -2565,6 +2754,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -2641,6 +2831,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -3412,6 +3603,7 @@ mod tests {
                 &["--mock-engine".to_string(), "--config".to_string(), config_path.to_string_lossy().into_owned()],
             )
             .ok(),
+            health_loading_503: false,
         })
     }
 
@@ -3907,6 +4099,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -4127,6 +4320,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         });
         (state, prompts)
     }
@@ -4284,6 +4478,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 
@@ -4411,6 +4606,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 

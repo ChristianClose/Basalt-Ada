@@ -430,6 +430,12 @@ pub trait RouterUnit: Send + Sync {
     fn loading(&self) -> bool {
         false
     }
+    /// The running load (Python's `svc.load_progress()`, service_load.py:41-46): its kind and,
+    /// for a weights load, the engine's own progress; None when no load is running. The
+    /// `/health` 503 that `--health-loading 503` asks for reads it (handler.py:511-524).
+    fn load_progress(&self) -> Option<Value> {
+        None
+    }
     /// The model's `/v1/models` row (Python's `svc.model_entry()`).
     fn model_entry(&self) -> Value {
         Value::Object(Map::new())

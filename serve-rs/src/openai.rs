@@ -2834,6 +2834,7 @@ mod tests {
             host_names: Vec::new(),
             config_text: None,
             settings_view: None,
+            health_loading_503: false,
         })
     }
 

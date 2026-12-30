@@ -363,6 +363,25 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
             if kind == "wake" { LoadKind::Wake } else { LoadKind::Weights };
     }
 
+    fn load_progress(&self) -> Option<Value> {
+        // Python's `Service.load_progress` (service_load.py:41-46): the kind, plus the engine's
+        // own load status merged in for a weights load; None when no load is running.
+        let core = self.core.lock().unwrap();
+        if !core.loading {
+            return None;
+        }
+        let mut map = Map::new();
+        map.insert("kind".to_string(), serde_json::json!(core.load_kind.as_str()));
+        if core.load_kind.as_str() == "weights" {
+            if let Some(status) = core.engine.load_status() {
+                for (key, value) in status {
+                    map.insert(key, value);
+                }
+            }
+        }
+        Some(Value::Object(map))
+    }
+
     fn external_sleep(&self) -> bool {
         self.core.lock().unwrap().external_sleep
     }
@@ -1183,6 +1202,57 @@ mod tests {
         assert!(unit.before_load(), "a pre-load hook forces the serial path");
         assert_eq!(unit.last_request_at(), Some(42.0));
         assert_eq!(unit.started_at(), 100.0);
+    }
+
+    /// An engine that reports its load's progress from its log — Python's `engine.load_status`,
+    /// which `Service.load_progress` merges into the progress dict (service_load.py:41-46).
+    struct StatusEngine;
+    impl EngineFacts for StatusEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn load_status(&self) -> Option<serde_json::Map<String, serde_json::Value>> {
+            let mut map = serde_json::Map::new();
+            map.insert("percent".to_string(), serde_json::json!(42));
+            Some(map)
+        }
+    }
+
+    /// Python's `Service.load_progress` (service_load.py:41-46): None when no load runs; for a
+    /// weights load the kind with the engine's own status merged in, for a wake the kind alone.
+    /// The `/health` 503 reads percent and kind off it (handler.py:511-524).
+    #[test]
+    fn load_progress_reports_the_running_load() {
+        let unit = ServiceUnit::new(core_for(engine(0, Some(true), None)), None);
+        assert_eq!(unit.load_progress(), None, "no load runs");
+
+        unit.set_loading(true);
+        assert_eq!(
+            unit.load_progress(),
+            Some(serde_json::json!({"kind": "weights"})),
+            "an engine with no status adds nothing"
+        );
+
+        unit.set_load_kind("wake");
+        assert_eq!(
+            unit.load_progress(),
+            Some(serde_json::json!({"kind": "wake"})),
+            "a wake reads no engine status"
+        );
+
+        let unit = ServiceUnit::new(core_for(Arc::new(StatusEngine)), None);
+        unit.set_loading(true);
+        assert_eq!(
+            unit.load_progress(),
+            Some(serde_json::json!({"kind": "weights", "percent": 42})),
+            "the engine's own progress merges in"
+        );
+        unit.set_load_kind("wake");
+        assert_eq!(
+            unit.load_progress(),
+            Some(serde_json::json!({"kind": "wake"})),
+            "the merge is for a weights load only"
+        );
     }
 
     #[test]
