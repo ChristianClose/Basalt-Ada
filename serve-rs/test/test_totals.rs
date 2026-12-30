@@ -198,3 +198,12 @@ fn a_broken_file_is_a_first_start() {
     std::fs::remove_file(&path).ok();
     std::fs::remove_dir(&dir).ok();
 }
+
+#[test]
+fn unique_temp_produces_distinct_names_within_the_same_instant() {
+    let dir = Path::new("/tmp");
+    let target = Path::new("/tmp/totals.json");
+    let a = unique_temp(dir, target);
+    let b = unique_temp(dir, target);
+    assert_ne!(a, b, "monotonic sequence guarantees distinct temp filenames");
+}

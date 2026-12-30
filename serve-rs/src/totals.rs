@@ -15,7 +15,9 @@
 
 #![allow(dead_code)] // TODO(p4-router-service + p4-ops): service_core loads/saves the file; service_status + /metrics price it.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -150,6 +152,8 @@ pub fn totals_add_saved(live: &mut Map<String, Value>, saved: &Map<String, Value
 
 /// A unique temp-file name in `directory` for `path` (Python's `tempfile.mkstemp(dir=..., suffix=".tmp")`).
 fn unique_temp(directory: &Path, path: &Path) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
@@ -158,10 +162,10 @@ fn unique_temp(directory: &Path, path: &Path) -> PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "totals".to_string());
-    directory.join(format!(".{name}.{}.{}.tmp", std::process::id(), nanos))
+    directory.join(format!(".{name}.{}.{nanos}.{seq}.tmp", std::process::id()))
 }
 
-/// Write the totals to a file atomically (via a temp file in the same directory).
+/// Write the totals to a file atomically (via an exclusively created temp file in the same directory).
 pub fn totals_write_file(path: &Path, totals: &Map<String, Value>) -> std::io::Result<()> {
     let mut data = Map::new();
     data.insert(
@@ -190,9 +194,16 @@ pub fn totals_write_file(path: &Path, totals: &Map<String, Value>) -> std::io::R
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let encoded = serde_json::to_vec_pretty(&Value::Object(data))?;
     let tmp = unique_temp(directory, path);
     let result = (|| -> std::io::Result<()> {
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&Value::Object(data))?)?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
