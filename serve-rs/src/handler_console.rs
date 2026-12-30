@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 
 use crate::config_edit::EditError;
 use crate::handler_control;
+use crate::handler_raw;
 use crate::handler_routes;
 use crate::monitor::{self, Monitor};
 use crate::router;
@@ -43,13 +44,15 @@ pub async fn monitor_data(State(state): State<Arc<AppState>>, req: Request) -> R
     // Python's `(q.get("id") or [None])[0]`: the first `id` value, None when there is none or
     // it is blank (`parse_qs` drops blank values, and `first_query_param` skips them too).
     let request_id = handler_routes::first_query_param(req.uri().query(), "id");
-    let services = state.router.services();
-    let monitors = monitors_of(&services);
-    match monitor::gather(&monitors, request_id.as_deref()) {
-        // `gather` answers None only for a named id no model keeps: Python's 404.
-        Some(data) => (StatusCode::OK, Json(data)).into_response(),
-        None => handler_control::not_found("request not found"),
-    }
+    handler_raw::blocking(|| {
+        let services = state.router.services();
+        let monitors = monitors_of(&services);
+        match monitor::gather(&monitors, request_id.as_deref()) {
+            // `gather` answers None only for a named id no model keeps: Python's 404.
+            Some(data) => (StatusCode::OK, Json(data)).into_response(),
+            None => handler_control::not_found("request not found"),
+        }
+    })
 }
 
 /// POST /api/monitor/clear (handler.py:604-606): forget every model's finished requests; the
@@ -67,9 +70,11 @@ pub async fn monitor_clear(
     if let Some(response) = handler_control::control_body_refusal(&headers, &body) {
         return response;
     }
-    let services = state.router.services();
-    let monitors = monitors_of(&services);
-    (StatusCode::OK, Json(monitor::clear(&monitors))).into_response()
+    handler_raw::blocking(|| {
+        let services = state.router.services();
+        let monitors = monitors_of(&services);
+        (StatusCode::OK, Json(monitor::clear(&monitors))).into_response()
+    })
 }
 
 /// handler.py:709-721's pricing validation: the four cost fields, each absent, null, or a finite
@@ -138,7 +143,7 @@ pub async fn pricing(
     let Some(shown) = state.router.shown() else {
         return crate::starting_refusal(&state);
     };
-    let totals = shown.set_pricing(&updates);
+    let totals = handler_raw::blocking(|| shown.set_pricing(&updates));
     let changed: Vec<&str> = updates.iter().map(|(field, _)| field.as_str()).collect();
     (
         StatusCode::OK,
@@ -167,7 +172,7 @@ pub async fn totals_reset(
     let Some(shown) = state.router.shown() else {
         return crate::starting_refusal(&state);
     };
-    match shown.reset_totals() {
+    match handler_raw::blocking(|| shown.reset_totals()) {
         Ok(answer) => (StatusCode::OK, Json(answer)).into_response(),
         // Python's `{"error": "no totals file configured"}` for a service without one.
         Err(router::TotalsResetError::NoFile) => (
@@ -245,7 +250,7 @@ pub async fn config_editor(
         security::may_save(Some(&peer_text), Some(&view), &state.api_key, &state.host_names);
     // Python's `path.rpartition("/")[2]`: the action names the route.
     let what = uri.path().rsplit_once('/').map_or("", |(_, last)| last);
-    match what {
+    handler_raw::blocking(|| match what {
         "read" => editor_answer(editor.read(
             request.get("revision").and_then(Value::as_str),
             local,
@@ -314,7 +319,7 @@ pub async fn config_editor(
                 Err(error) => editor_answer(Err(error)),
             }
         }
-    }
+    })
 }
 
 /// `_salty_change`'s field check (handler_pages.py:190-196): the keys a propose or a save may
@@ -408,58 +413,61 @@ pub async fn salty_change(
     let view = security::AxumHeaders(&headers);
     let local =
         security::may_save(Some(&peer_text), Some(&view), &state.api_key, &state.host_names);
-    if !save {
-        return editor_answer(editor.propose(&target, changes.as_ref(), local, remove));
-    }
-    if !local {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": { "message": "without an API key the config can be changed only from a browser on the server's own machine or its private network" } })),
-        )
-            .into_response();
-    }
-    // Python's `if router.registering`: the start still reads the file for its models.
-    if state.router.registering() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": { "message": "the server is still starting: save again in a moment" } })),
-        )
-            .into_response();
-    }
-    // Python passes `req.get("revision")` through; a missing or non-string one never matches the
-    // file's revision, so the empty string — which never matches either — stands in for it.
-    let revision = request.get("revision").and_then(Value::as_str).unwrap_or("");
-    match editor.save(&target, changes.as_ref(), revision, remove) {
-        Ok(done) => {
-            // Python's log line: the changed keys, then the backup the file had.
-            let keys = done["changes"]
-                .as_array()
-                .map(|changes| {
-                    changes
-                        .iter()
-                        .filter_map(|change| change["key"].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            println!(
-                "[server] {}: {keys} changed from the console, the file before is {} (used at the next start)",
-                done["file"].as_str().unwrap_or_default(),
-                done["backup"].as_str().unwrap_or_default(),
-            );
-            (StatusCode::OK, Json(done)).into_response()
+    handler_raw::blocking(|| {
+        if !save {
+            return editor_answer(editor.propose(&target, changes.as_ref(), local, remove));
         }
-        Err(EditError::Conflict(message)) => {
-            // Python: the 409 carries the change proposed again against the file as it is now —
-            // when it still fits; a change the file no longer takes answers the 409 alone.
-            let mut body = json!({ "error": { "message": message } });
-            if let Ok(proposal) = editor.propose(&target, changes.as_ref(), local, remove) {
-                body["proposal"] = proposal;
+        if !local {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "error": { "message": "without an API key the config can be changed only from a browser on the server's own machine or its private network" } })),
+            )
+                .into_response();
+        }
+        // Python's `if router.registering`: the start still reads the file for its models.
+        if state.router.registering() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": { "message": "the server is still starting: save again in a moment" } })),
+            )
+                .into_response();
+        }
+        // Python passes `req.get("revision")` through; a missing or non-string one never
+        // matches the file's revision, so the empty string — which never matches either —
+        // stands in for it.
+        let revision = request.get("revision").and_then(Value::as_str).unwrap_or("");
+        match editor.save(&target, changes.as_ref(), revision, remove) {
+            Ok(done) => {
+                // Python's log line: the changed keys, then the backup the file had.
+                let keys = done["changes"]
+                    .as_array()
+                    .map(|changes| {
+                        changes
+                            .iter()
+                            .filter_map(|change| change["key"].as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "[server] {}: {keys} changed from the console, the file before is {} (used at the next start)",
+                    done["file"].as_str().unwrap_or_default(),
+                    done["backup"].as_str().unwrap_or_default(),
+                );
+                (StatusCode::OK, Json(done)).into_response()
             }
-            (StatusCode::CONFLICT, Json(body)).into_response()
+            Err(EditError::Conflict(message)) => {
+                // Python: the 409 carries the change proposed again against the file as it is now —
+                // when it still fits; a change the file no longer takes answers the 409 alone.
+                let mut body = json!({ "error": { "message": message } });
+                if let Ok(proposal) = editor.propose(&target, changes.as_ref(), local, remove) {
+                    body["proposal"] = proposal;
+                }
+                (StatusCode::CONFLICT, Json(body)).into_response()
+            }
+            Err(other) => editor_answer(Err(other)),
         }
-        Err(other) => editor_answer(Err(other)),
-    }
+    })
 }
 
 /// GET /api/salty/config (handler.py:493-495 dispatching to handler_pages.py's `_salty`,
@@ -478,10 +486,10 @@ pub async fn salty_config(State(state): State<Arc<AppState>>) -> Response {
             .into_response();
     };
     // Python's `editor.view(view) if editor else view`.
-    match state.config_text.as_ref() {
+    handler_raw::blocking(|| match state.config_text.as_ref() {
         Some(text) => (StatusCode::OK, Json(text.editor.view(view))).into_response(),
         None => (StatusCode::OK, Json(view.clone())).into_response(),
-    }
+    })
 }
 #[cfg(test)]
 #[path = "../test/test_handler_console.rs"]
