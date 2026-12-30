@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::{mpsc, Mutex};
 
 use crate::engine_control::{
@@ -1972,34 +1972,43 @@ async fn spawn_engine(
     logs: Arc<crate::logbuf::LogBuffer>,
     env: Option<&BTreeMap<String, String>>,
 ) -> Result<Spawned, String> {
-    let mut command = Command::new(engine_bin);
-    command
-        .arg("--serve")
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    if let Some(dir) = cwd {
-        command.current_dir(dir);
-    }
-    if let Some(env) = env {
-        // Python's `child_env` overrides (vision.py:919-927) on the inherited environment: a pool
-        // replica's CUDA view (`CUDA_VISIBLE_DEVICES`) and RAM-table share token.
-        command.envs(env);
-    }
+    let rt = tokio::runtime::Handle::current();
+    let spawn_once = || {
+        let mut command = std::process::Command::new(engine_bin);
+        command
+            .arg("--serve")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(dir) = cwd {
+            command.current_dir(dir);
+        }
+        if let Some(env) = env {
+            // Python's `child_env` overrides (vision.py:919-927) on the inherited environment: a pool
+            // replica's CUDA view (`CUDA_VISIBLE_DEVICES`) and RAM-table share token.
+            command.envs(env);
+        }
+        crate::lifeline::configure_child(&mut command);
+        let rt = rt.clone();
+        crate::lifeline::run_on_anchor(move || {
+            let _entered = rt.enter();
+            tokio::process::Command::from(command).spawn()
+        })
+    };
 
     // ETXTBSY ("Text file busy", os error 26): the engine binary was just written by this
     // process, and the kernel has not finished releasing the write reference on it yet — the
     // release is deferred past the write's close, so an immediate exec can still see the file
     // busy. Give the kernel a moment and retry, a few times at most.
-    let mut spawned = command.spawn();
+    let mut spawned = spawn_once();
     for _ in 1..5 {
         let busy = matches!(&spawned, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY));
         if !busy {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
-        spawned = command.spawn();
+        spawned = spawn_once();
     }
     let mut child = spawned.map_err(|e| format!("could not start {}: {e}", engine_bin.display()))?;
     let stdout = child.stdout.take().ok_or("engine stdout was not piped")?;

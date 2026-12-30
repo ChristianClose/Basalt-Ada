@@ -2563,6 +2563,10 @@ fn listen_socket(fd: i64) -> Result<std::net::TcpListener, String> {
     if rc != 0 || accepting == 0 {
         return Err(format!("--listen-fd {fd}: not a listening TCP socket"));
     }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags >= 0 {
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    }
     // Adopted: the listener owns the descriptor from here, as Python's `socket(fileno=fd)` does.
     Ok(unsafe { std::net::TcpListener::from_raw_fd(fd) })
 }

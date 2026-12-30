@@ -35,32 +35,10 @@ use std::sync::{Mutex, OnceLock};
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-mod libc {
-    #![allow(dead_code)]
-    use std::os::raw::{c_int, c_ulong};
-
-    extern "C" {
-        /// `int prctl(int option, unsigned long arg2, ...)` — set the parent-death signal.
-        pub fn prctl(option: c_int, arg2: c_ulong, arg3: c_ulong, arg4: c_ulong, arg5: c_ulong) -> c_int;
-        pub fn kill(pid: c_int, sig: c_int) -> c_int;
-        pub fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
-        pub fn getppid() -> c_int;
-        pub fn getpid() -> c_int;
-        /// `signal(signum, SIG_DFL)` resets a disposition the runtime ignored back to the default.
-        pub fn signal(signum: c_int, handler: c_int) -> c_int;
-    }
-
-    pub const PR_SET_PDEATHSIG: c_int = 1;
-    pub const SIGKILL: c_int = 9;
-    pub const SIGTERM: c_int = 15;
-    pub const SIGPIPE: c_int = 13;
-    pub const SIGXFSZ: c_int = 25;
-    pub const SIG_DFL: c_int = 0;
-    pub const WNOHANG: c_int = 1;
-}
-
-#[cfg(unix)]
-use libc::{getppid, getpid, kill, prctl, signal, waitpid, PR_SET_PDEATHSIG, SIG_DFL, SIGKILL, SIGPIPE, SIGTERM, SIGXFSZ, WNOHANG};
+use ::libc::{
+    getpid, getppid, kill, prctl, signal, waitpid, PR_SET_PDEATHSIG, SIGKILL, SIGPIPE, SIGTERM,
+    SIGXFSZ, SIG_DFL, WNOHANG,
+};
 
 /// `os.defpath`: the PATH Popen falls back to when neither the caller's env nor the process has one.
 const DEFAULT_PATH: &str = ":/bin:/usr/bin";
@@ -69,7 +47,7 @@ const DEFAULT_PATH: &str = ":/bin:/usr/bin";
 // The anchor thread: every start is made here, so the death signal's parent is it
 // ---------------------------------------------------------------------------
 
-type SpawnJob = (std::process::Command, mpsc::Sender<io::Result<Child>>);
+type SpawnJob = Box<dyn FnOnce() + Send>;
 
 struct Anchor {
     tx: mpsc::Sender<SpawnJob>,
@@ -86,8 +64,8 @@ fn the_anchor() -> &'static Anchor {
             .spawn(move || {
                 // Each job is spawned here, on this thread, so PR_SET_PDEATHSIG ties the child to
                 // the anchor — which outlives every request thread that may have asked for it.
-                for (mut command, reply) in rx {
-                    let _ = reply.send(command.spawn());
+                for job in rx {
+                    job();
                 }
             })
             .expect("spawn the engine anchor thread");
@@ -131,13 +109,10 @@ fn remember(child: &Child) {
 // popen
 // ---------------------------------------------------------------------------
 
-/// `subprocess.Popen` for a process that must not outlive the server: the child gets its own process
-/// group and (on Linux) `PR_SET_PDEATHSIG = SIGKILL`, and is started by the anchor thread. The
-/// command's `pre_exec` is owned by this function — a caller that sets its own is overwritten.
-///
-/// A program [`popen`] cannot find is reported here as the spawn error it is (`io::ErrorKind::NotFound`),
-/// the same `FileNotFoundError` Python's `Popen` raises; there is no wrapper to swallow it.
-pub fn popen(mut command: std::process::Command) -> io::Result<Child> {
+/// Configure `command` with its own process group, `PR_SET_PDEATHSIG = SIGKILL`, and default
+/// `SIGPIPE`/`SIGXFSZ` dispositions. Must be spawned from [`run_on_anchor`] so the death signal
+/// attaches to the long-lived anchor thread.
+pub fn configure_child(command: &mut std::process::Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -148,7 +123,7 @@ pub fn popen(mut command: std::process::Command) -> io::Result<Child> {
             command.pre_exec(move || {
                 // Tie the child's death to the thread that forked it (the anchor), then drop the
                 // dispositions the server's runtime set that must not reach the child.
-                prctl(PR_SET_PDEATHSIG, SIGKILL as std::os::raw::c_ulong, 0, 0, 0);
+                prctl(PR_SET_PDEATHSIG, SIGKILL as ::libc::c_ulong, 0, 0, 0);
                 signal(SIGPIPE, SIG_DFL);
                 signal(SIGXFSZ, SIG_DFL);
                 // The parent died between fork and prctl: the death signal will never fire, so end
@@ -160,17 +135,43 @@ pub fn popen(mut command: std::process::Command) -> io::Result<Child> {
             });
         }
     }
+    #[cfg(not(unix))]
+    let _ = command;
+}
 
+/// Run a spawn closure on the long-lived anchor thread and return its result.
+pub fn run_on_anchor<T: Send + 'static>(
+    job: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     let anchor = the_anchor();
     let (reply_tx, reply_rx) = mpsc::channel();
     anchor
         .tx
-        .send((command, reply_tx))
+        .send(Box::new(move || {
+            let _ = reply_tx.send(job());
+        }))
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine anchor is gone"))?;
-    let child = reply_rx.recv().map_err(|_| {
+    reply_rx.recv().map_err(|_| {
         io::Error::new(io::ErrorKind::BrokenPipe, "the engine anchor ended without answering")
-    })?;
-    let child = child?;
+    })?
+}
+
+/// Spawn `command` via the long-lived anchor thread with its own process group, `PR_SET_PDEATHSIG = SIGKILL`,
+/// and default `SIGPIPE`/`SIGXFSZ` dispositions, without registering it in `CHILDREN` (for callers like
+/// `SubprocessPipe` that own reaping directly).
+pub fn spawn_anchored(mut command: std::process::Command) -> io::Result<Child> {
+    configure_child(&mut command);
+    run_on_anchor(move || command.spawn())
+}
+
+/// `subprocess.Popen` for a process that must not outlive the server: the child gets its own process
+/// group and (on Linux) `PR_SET_PDEATHSIG = SIGKILL`, and is started by the anchor thread. The
+/// command's `pre_exec` is owned by this function — a caller that sets its own is overwritten.
+///
+/// A program [`popen`] cannot find is reported here as the spawn error it is (`io::ErrorKind::NotFound`),
+/// the same `FileNotFoundError` Python's `Popen` raises; there is no wrapper to swallow it.
+pub fn popen(command: std::process::Command) -> io::Result<Child> {
+    let child = spawn_anchored(command)?;
     remember(&child);
     Ok(child)
 }

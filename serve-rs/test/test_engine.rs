@@ -1,4 +1,5 @@
 use super::*;
+use tokio::process::Command;
 
 fn fact(key: &str, value: &str) -> (String, String) {
     (key.to_string(), value.to_string())
@@ -2430,6 +2431,13 @@ while True:
         .expect("bare thread encode completes without panicking");
     assert_eq!(img_res.expect("bare image encode succeeds"), vec!["OK 16 1 1 1".to_string()]);
     assert_eq!(vid_res.expect("bare video encode succeeds"), "OK 16 1 1 1".to_string());
+
+    #[cfg(unix)]
+    {
+        let pid = EngineFacts::pid(&engine).expect("engine reports pid") as i32;
+        let pgid = unsafe { libc::getpgid(pid) };
+        assert_eq!(pgid, pid, "engine spawns in its own process group via lifeline");
+    }
 
     engine.shutdown().await;
 }

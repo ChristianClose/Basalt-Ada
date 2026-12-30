@@ -110,7 +110,7 @@ fn the_child_does_not_inherit_the_ignored_sigpipe() {
         .and_then(|line| line.split_whitespace().last())
         .and_then(|hex| u32::from_str_radix(hex, 16).ok())
         .unwrap_or(0);
-    assert_eq!(sig_ign & (1 << (libc::SIGPIPE - 1)), 0, "SIGPIPE reached the child still ignored");
+    assert_eq!(sig_ign & (1 << (::libc::SIGPIPE - 1)), 0, "SIGPIPE reached the child still ignored");
     reap(1.0);
 }
 

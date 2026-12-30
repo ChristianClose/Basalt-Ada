@@ -1688,8 +1688,7 @@ impl SubprocessPipe {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
-        let mut child = command
-            .spawn()
+        let mut child = crate::lifeline::spawn_anchored(command)
             .map_err(|e| format!("the vision encoder did not start: {}", e))?;
         let stdout = child.stdout.take();
         let stdin = child.stdin.take();

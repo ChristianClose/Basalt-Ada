@@ -492,19 +492,25 @@ fn the_ignored_listen_flags_name_only_what_the_socket_replaces() {
 /// address, a descriptor that is not one is refused, never assumed.
 #[test]
 fn the_listen_fd_socket_is_adopted_with_its_own_address() {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("an ephemeral port binds");
     let expected = listener.local_addr().unwrap();
     let fd = listener.into_raw_fd();
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        assert!(flags >= 0);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC), 0);
+    }
     let adopted = listen_socket(fd as i64).expect("a listening socket is adopted");
     assert_eq!(adopted.local_addr().unwrap(), expected);
+    let cloexec = unsafe { libc::fcntl(adopted.as_raw_fd(), libc::F_GETFD) };
+    assert_ne!(cloexec & libc::FD_CLOEXEC, 0, "listen_socket sets FD_CLOEXEC");
     // A descriptor that holds something else — a plain file — is refused.
     let file = std::fs::File::open("/dev/null").expect("/dev/null opens");
     assert!(listen_socket(file.into_raw_fd() as i64).is_err());
     assert!(listen_socket(-1).is_err());
     // A socket that is not listening — a connected stream — is refused too. The Err path
     // never takes the descriptor, so the stream keeps owning it.
-    use std::os::fd::AsRawFd;
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("binds");
     let client = std::net::TcpStream::connect(probe.local_addr().unwrap()).expect("connects");
     let (_accepted, _) = probe.accept().expect("the handshake completes");
