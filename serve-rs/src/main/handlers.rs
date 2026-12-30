@@ -317,12 +317,12 @@ pub(crate) fn html_response(body: &str) -> Response {
 
 /// handler.py's `/fonts/<name>`: the console's fonts. See [`asset_response`].
 pub(crate) async fn font_asset(req: Request) -> Response {
-    asset_response(&req, "fonts")
+    handler_raw::blocking(|| asset_response(&req, "fonts"))
 }
 
 /// handler.py's `/web/<name>`: the console's stylesheets, scripts and images. See [`asset_response`].
 pub(crate) async fn web_asset(req: Request) -> Response {
-    asset_response(&req, "web")
+    handler_raw::blocking(|| asset_response(&req, "web"))
 }
 
 /// One static-asset answer, mirroring handler.py's `/fonts/` and `/web/` do_GET branches. The name is
@@ -368,7 +368,7 @@ pub(crate) fn asset_response(req: &Request, kind: &str) -> Response {
 /// (`api_origin_script`) and lands with server.py.
 pub(crate) async fn console_index() -> Response {
     let file = config::root().join("serve").join("web").join("index.html");
-    match std::fs::read(&file) {
+    match handler_raw::blocking(|| std::fs::read(&file)) {
         Ok(body) => html_response(&String::from_utf8_lossy(&body)),
         Err(_) => not_found_response(),
     }
@@ -391,7 +391,7 @@ pub(crate) fn not_found_response() -> Response {
 /// touched.
 pub(crate) async fn docs_search(req: Request) -> Response {
     let q = handler_routes::first_query_param(req.uri().query(), "q").unwrap_or_default();
-    match docs_api::INDEX.search(&q) {
+    match handler_raw::blocking(|| docs_api::INDEX.search(&q)) {
         Ok(results) => json_status_response(
             StatusCode::OK,
             &json!({ "results": serde_json::to_value(&results).expect("search hits serialise") }),
@@ -404,7 +404,7 @@ pub(crate) async fn docs_search(req: Request) -> Response {
 pub(crate) async fn docs_read(req: Request) -> Response {
     let path = handler_routes::first_query_param(req.uri().query(), "path").unwrap_or_default();
     let section = handler_routes::first_query_param(req.uri().query(), "section");
-    match docs_api::INDEX.read(&path, section.as_deref()) {
+    match handler_raw::blocking(|| docs_api::INDEX.read(&path, section.as_deref())) {
         Ok(result) => json_status_response(
             StatusCode::OK,
             &serde_json::to_value(&result).expect("a read result serialises"),

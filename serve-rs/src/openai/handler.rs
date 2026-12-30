@@ -50,8 +50,9 @@ pub async fn chat_completions(
     // Python's `_openai` (handler_chat.py:33-77), in its order. The conversion is the port of
     // `openai_to_messages`: the tool results restored to their assistant's call order, the tools in
     // their stable order, the thinking controls resolved into the template kwargs.
+    let late_system = unit.late_system();
     let (messages, tools, kwargs) =
-        match crate::frontend::openai_to_messages(&request_value, unit.late_system()) {
+        match blocking(|| crate::frontend::openai_to_messages(&request_value, late_system)) {
             Ok(converted) => converted,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };
@@ -353,42 +354,39 @@ pub(super) fn stream_chat(
     return_progress: bool,
     n_prompt: Option<i64>,
 ) -> Response {
-    let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(256);
     let tx = sender.clone();
     // The client-disconnect wire (handoff 5.3): the SSE body below carries this run's cancel, so a
     // client that leaves — even while the request is still queued at the service level — sets it,
     // and the turn wait gives the place up instead of holding it until the first token.
     let cancel = Arc::clone(&args.cancel);
-    std::thread::spawn(move || {
+    tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let mut emitter = Emitter::new(&id, &model, include_usage, want_logprobs);
-        // llama.cpp's `return_progress`: the emitter reads the prompt-read figures off the unit's
-        // engine on every ping while the prompt is read and once as the first answer lands. The
-        // read is a direct engine call, never through the core's lock (which this run holds).
         if return_progress {
             let progress_unit = Arc::clone(&unit);
             emitter.enable_progress(Box::new(move || progress_unit.prompt_progress(n_prompt)));
         }
-        let _ = tx.send(Ok(wire_event(emitter.start())));
+        let _ = tx.blocking_send(Ok(wire_event(emitter.start())));
         let result = unit.run(args, &mut |item| {
             for wire in emitter.feed(&item) {
-                if tx.send(Ok(wire_event(wire))).is_err() {
+                if tx.blocking_send(Ok(wire_event(wire))).is_err() {
                     return ServiceFlow::Stop;
                 }
             }
             ServiceFlow::Continue
         });
         if let Err(failure) = result {
-            let _ = tx.send(Ok(Event::default().data(
+            let _ = tx.blocking_send(Ok(Event::default().data(
                 json!({ "error": { "message": failure.message(), "type": "server_error" } })
                     .to_string(),
             )));
         }
         // Python's `openai_chunks` ends the stream with the `[DONE]` line (handler_chat.py:77).
-        let _ = tx.send(Ok(Event::default().data(STREAM_DONE)));
+        let _ = tx.blocking_send(Ok(Event::default().data(STREAM_DONE)));
     });
     Sse::new(crate::handler_raw::CancelOnStream::new(
-        UnboundedReceiverStream::new(receiver),
+        ReceiverStream::new(receiver),
         &cancel,
     ))
     .into_response()

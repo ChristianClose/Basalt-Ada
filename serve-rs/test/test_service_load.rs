@@ -885,3 +885,14 @@ fn before_load_hook_times_out_and_kills_hung_command() {
     assert!(err.contains("timed out"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2), "hook timed out promptly: {:?}", started.elapsed());
 }
+
+#[test]
+fn close_also_closes_vision_workdir() {
+    let vision = crate::vision::Vision::new(false);
+    let dir = vision.dir.clone();
+    assert!(dir.is_dir());
+    let (core, _) = control_core(ControlEngine::new());
+    let mut core = core.with_vision(Arc::new(Mutex::new(vision)));
+    core.close().unwrap();
+    assert!(!dir.exists(), "ServiceCore::close cleans up the vision workdir");
+}

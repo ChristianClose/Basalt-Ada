@@ -198,6 +198,7 @@ pub(crate) async fn serve_http(
         // "503"]` — so anything that is not "503", the unset Null included, is the 200 default.
         health_loading_503: a.get("health_loading").and_then(Value::as_str) == Some("503"),
     });
+    let shutdown_state = Arc::clone(&state);
     let app = build_router_limited(state, max_payload);
 
     let addr = format!("{host}:{port}");
@@ -233,6 +234,42 @@ pub(crate) async fn serve_http(
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal(shutdown_state))
     .await
     .expect("server error");
+}
+
+pub(crate) async fn shutdown_signal(state: Arc<AppState>) {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
+
+    let _ = tokio::task::spawn_blocking(move || {
+        state.router.stop();
+        state.router.stop_telemetry();
+        if let Some(ui) = state.ui_state.get() {
+            ui.close();
+        }
+        for svc in state.router.services() {
+            for replica in state.router.replicas_for(&svc) {
+                let _ = replica.close();
+            }
+        }
+    })
+    .await;
 }

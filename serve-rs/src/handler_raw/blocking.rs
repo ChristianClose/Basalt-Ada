@@ -161,13 +161,10 @@ impl Drop for TurnGuard {
 /// `ClientGone` — and the stream's keep-alive beat are deferred: this path buffers the whole answer,
 /// so there is no socket to watch or write to while the request queues. The control routes' loads
 /// (handler.py's `/load`, `/v1/load`) take their turns through the same loop.
-pub(crate) fn wait_for_turn(router: &Router, turn: &Arc<Turn>) -> Result<(), ServerFailure> {
-    wait_for_turn_until(router, turn, &AtomicBool::new(false))
-}
-
-/// [`wait_for_turn`] that also gives up, with `ClientGone`, once `gone` is set: the check runs on
+/// Wait for a turn that gives up, with `ClientGone`, once `gone` is set: the check runs on
 /// every poll beat, so an abandoned request leaves the queue within one beat instead of waiting
 /// out its whole turn.
+#[cfg(test)]
 pub(super) fn wait_for_turn_until(
     router: &Router,
     turn: &Arc<Turn>,

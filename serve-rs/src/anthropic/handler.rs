@@ -190,7 +190,7 @@ pub async fn messages(
     };
 
     // The prepare phase — the port of `_anthropic`'s validation half, resolved on the model's unit.
-    let prep = match prepare_anthropic(&state, &unit, &req) {
+    let prep = match blocking(|| prepare_anthropic(&state, &unit, &req)) {
         Ok(prep) => prep,
         Err(response) => return response,
     };
@@ -389,39 +389,36 @@ pub(super) fn messages_stream(
     want_logprobs: bool,
     stopping: bool,
 ) -> Response {
-    let (sender, receiver) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    let (sender, receiver) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
     let tx = sender.clone();
     // The client-disconnect wire (handoff 5.3): the SSE body below carries this run's cancel, so a
     // client that leaves — even while the request is still queued at the service level — sets it,
     // and the turn wait gives the place up instead of holding it until the first token.
     let cancel = Arc::clone(&args.cancel);
-    std::thread::spawn(move || {
+    tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let mut emitter =
             Emitter::new(&model, input_tokens, tokens_known, want_logprobs, true, Some(&id));
         let result = unit.run(args, &mut |item| {
             let events = emitter.feed(&item);
             if events.is_empty() && matches!(item, ServiceItem::Ping) {
-                // A heartbeat that opens no event is the keep-alive (Python's `yield None`).
-                let _ = tx.send(Ok(SseEvent::default().comment("keep-alive")));
+                let _ = tx.blocking_send(Ok(SseEvent::default().comment("keep-alive")));
             }
             for event in events {
-                if tx.send(Ok(sse_event(&event))).is_err() {
+                if tx.blocking_send(Ok(sse_event(&event))).is_err() {
                     return ServiceFlow::Stop;
                 }
             }
             ServiceFlow::Continue
         });
         if let Err(failure) = result {
-            // A mid-stream failure: an `error` event, worded as the route words one
-            // (handler_chat.py:308-314 — a context refusal carries `anthropic_text`).
             let message = run_failure_message(&failure, stopping);
-            let _ = tx.send(Ok(sse_event(&error_event(&message))));
+            let _ = tx.blocking_send(Ok(sse_event(&error_event(&message))));
         }
     });
 
     Sse::new(crate::handler_raw::CancelOnStream::new(
-        UnboundedReceiverStream::new(receiver),
+        ReceiverStream::new(receiver),
         &cancel,
     ))
     .into_response()

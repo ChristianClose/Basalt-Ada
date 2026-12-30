@@ -315,9 +315,16 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         self.engine.discard()
     }
 
-    /// Python's `svc.engine.close()` — the router's shutdown seam: end the engine process.
+    /// Python's `svc.engine.close()` — the router's shutdown seam: end the engine process and
+    /// close any attached vision sidecar/workdir.
     pub fn close(&mut self) -> Result<(), String> {
-        self.engine.close()
+        let res = self.engine.close();
+        if let Some(vision) = self.vision.as_ref() {
+            if let Ok(mut v) = vision.lock() {
+                v.close();
+            }
+        }
+        res
     }
 }
 
@@ -386,8 +393,15 @@ pub(crate) fn spawn_idle_sleep_thread<T: CoreTokenizer + ControlSource + DetokSo
     core: Arc<Mutex<ServiceCore<T>>>,
     idle: f64,
 ) {
+    let stopping = Arc::clone(&core.lock().unwrap().stopping);
     std::thread::spawn(move || loop {
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         std::thread::sleep(Duration::from_secs_f64((idle / 4.0).max(1.0).min(30.0)));
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
         if let Err(e) = core.lock().unwrap().sleep(Some(idle), None, false) {
             println!("[server] warning: idle sleep failed ({})", e.message());
         }

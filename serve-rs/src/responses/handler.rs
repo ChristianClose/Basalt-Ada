@@ -187,7 +187,7 @@ pub async fn responses(
 
     // The prepare phase — the port of `_responses_prepare`'s validation half, resolved on the
     // model's unit.
-    let prep = match prepare_responses(&state, &unit, &req) {
+    let prep = match blocking(|| prepare_responses(&state, &unit, &req)) {
         Ok(prep) => prep,
         Err(response) => return response,
     };
@@ -372,34 +372,32 @@ pub(super) fn responses_stream(
     mut asm: Assembler,
     stopping: bool,
 ) -> Response {
-    let (sender, receiver) = mpsc::unbounded_channel::<Result<SseEvent, Infallible>>();
+    let (sender, receiver) = mpsc::channel::<Result<SseEvent, Infallible>>(256);
     let tx = sender.clone();
     // The client-disconnect wire (handoff 5.3): the SSE body below carries this run's cancel, so a
     // client that leaves — even while the request is still queued at the service level — sets it,
     // and the turn wait gives the place up instead of holding it until the first token.
     let cancel = Arc::clone(&args.cancel);
-    std::thread::spawn(move || {
+    tokio::task::spawn_blocking(move || {
         let _guard = guard;
         // The response.created family opens the stream (handler_chat.py line 100).
         for event in asm.start() {
-            if tx.send(Ok(sse_event(&event))).is_err() {
+            if tx.blocking_send(Ok(sse_event(&event))).is_err() {
                 return;
             }
         }
         let mut last = std::time::Instant::now();
         let result = unit.run(args, &mut |item| {
             if matches!(item, ServiceItem::Ping) {
-                // Python's `yield None`: the send loop writes an `in_progress` beat every 15 s and
-                // a keep-alive comment otherwise (handler_chat.py lines 157-164).
                 if last.elapsed().as_secs() >= 15 {
-                    let _ = tx.send(Ok(sse_event(&asm.in_progress())));
+                    let _ = tx.blocking_send(Ok(sse_event(&asm.in_progress())));
                     last = std::time::Instant::now();
                 } else {
-                    let _ = tx.send(Ok(SseEvent::default().comment("keep-alive")));
+                    let _ = tx.blocking_send(Ok(SseEvent::default().comment("keep-alive")));
                 }
             } else {
                 for event in feed_item(&mut asm, &item) {
-                    if tx.send(Ok(sse_event(&event))).is_err() {
+                    if tx.blocking_send(Ok(sse_event(&event))).is_err() {
                         return ServiceFlow::Stop;
                     }
                 }
@@ -408,14 +406,13 @@ pub(super) fn responses_stream(
             ServiceFlow::Continue
         });
         if let Err(failure) = result {
-            // A mid-stream failure: response.failed (handler_chat.py lines 171-174).
             let message = run_failure_message(&failure, stopping);
-            let _ = tx.send(Ok(sse_event(&asm.failed(&message, "server_error"))));
+            let _ = tx.blocking_send(Ok(sse_event(&asm.failed(&message, "server_error"))));
         }
     });
 
     Sse::new(crate::handler_raw::CancelOnStream::new(
-        UnboundedReceiverStream::new(receiver),
+        ReceiverStream::new(receiver),
         &cancel,
     ))
     .into_response()

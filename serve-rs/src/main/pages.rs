@@ -55,7 +55,7 @@ pub(crate) async fn props_page(State(state): State<Arc<AppState>>, req: Request)
     // refused; `(GpuBusy, EngineStuck, EngineDied)` with their `EngineStartError`/`EngineSilent`
     // subclasses answers the 503 `server_error` the mapper writes.
     if !state.router.multi() {
-        if let Err(failure) = svc.wait_load() {
+        if let Err(failure) = handler_raw::blocking(|| svc.wait_load()) {
             return handler_raw::model_failure_response(&failure);
         }
     }

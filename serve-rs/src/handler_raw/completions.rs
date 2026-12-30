@@ -253,9 +253,9 @@ pub(super) fn completions_stream(
     suffix: String,
     echo: bool,
 ) -> Response {
-    let (sender, receiver) = mpsc::unbounded_channel::<Result<Event, Infallible>>();
+    let (sender, receiver) = mpsc::channel::<Result<Event, Infallible>>(256);
     let cancel = Arc::clone(&args.cancel);
-    std::thread::spawn(move || {
+    tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let created = crate::service_finish::now() as i64;
         let mut head = if echo { prompt } else { String::new() };
@@ -276,13 +276,13 @@ pub(super) fn completions_stream(
                         }],
                     });
                     head.clear();
-                    if sender.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                    if sender.blocking_send(Ok(Event::default().data(chunk.to_string()))).is_err() {
                         return ServiceFlow::Stop;
                     }
                     ServiceFlow::Continue
                 }
                 RawItem::Ping => {
-                    if sender.send(Ok(Event::default().comment("keep-alive"))).is_err() {
+                    if sender.blocking_send(Ok(Event::default().comment("keep-alive"))).is_err() {
                         return ServiceFlow::Stop;
                     }
                     ServiceFlow::Continue
@@ -307,7 +307,7 @@ pub(super) fn completions_stream(
                         }],
                         "usage": usage,
                     });
-                    if sender.send(Ok(Event::default().data(last.to_string()))).is_err() {
+                    if sender.blocking_send(Ok(Event::default().data(last.to_string()))).is_err() {
                         return ServiceFlow::Stop;
                     }
                     ServiceFlow::Continue
@@ -315,17 +315,17 @@ pub(super) fn completions_stream(
             }
         });
         if let Err(failure) = result {
-            let _ = sender.send(Ok(Event::default().data(
+            let _ = sender.blocking_send(Ok(Event::default().data(
                 json!({ "error": { "message": failure.message(), "type": "server_error" } })
                     .to_string(),
             )));
         } else if !sent_done {
-            let _ = sender.send(Ok(Event::default().data(
+            let _ = sender.blocking_send(Ok(Event::default().data(
                 json!({ "error": { "message": "the run ended without a report", "type": "server_error" } })
                     .to_string(),
             )));
         }
-        let _ = sender.send(Ok(Event::default().data("[DONE]")));
+        let _ = sender.blocking_send(Ok(Event::default().data("[DONE]")));
     });
-    Sse::new(CancelOnStream::new(UnboundedReceiverStream::new(receiver), &cancel)).into_response()
+    Sse::new(CancelOnStream::new(ReceiverStream::new(receiver), &cancel)).into_response()
 }

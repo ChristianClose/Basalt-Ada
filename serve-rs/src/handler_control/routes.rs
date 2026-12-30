@@ -1,6 +1,17 @@
 #[allow(unused_imports)]
 use super::*;
 
+struct LeaveGuard<'a> {
+    router: &'a crate::router::Router,
+    turn: Arc<crate::router::Turn>,
+}
+
+impl Drop for LeaveGuard<'_> {
+    fn drop(&mut self) {
+        self.router.leave(&self.turn);
+    }
+}
+
 /// POST /load (handler.py:616-632): load the shown model ahead of a request. The control-body
 /// gate reads and discards the body; the load takes the model's turn, as any request's load
 /// does (`_take_turn`), and answers `{"status": "loaded"}`.
@@ -20,12 +31,15 @@ pub async fn load(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
         return crate::starting_refusal(&state);
     };
     let turn = state.router.join(&shown, &JoinOpts::default());
+    let _leave = LeaveGuard {
+        router: &state.router,
+        turn: Arc::clone(&turn),
+    };
     // Python's `_take_turn` ends with `self.svc = self.turn.replica`, and the load runs on it.
-    let outcome = handler_raw::blocking(|| {
-        handler_raw::wait_for_turn(&state.router, &turn)
-            .and_then(|()| state.router.load(&turn.replica()))
-    });
-    state.router.leave(&turn);
+    let outcome = match handler_raw::wait_for_turn_async(&state.router, &turn).await {
+        Ok(()) => handler_raw::blocking(|| state.router.load(&turn.replica())),
+        Err(failure) => Err(failure),
+    };
     match outcome {
         Ok(()) => (StatusCode::OK, Json(json!({ "status": "loaded" }))).into_response(),
         Err(failure) => load_failure_response(&failure, state.router.stopping()),
@@ -231,10 +245,14 @@ pub(super) async fn model_control(
     } else if state.router.is_pooled(&target) || target.loading() {
         // handler.py:687-690: a load in progress: wait for it like any request.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome = handler_raw::blocking(|| {
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| state.router.load(&target))
-        });
-        state.router.leave(&turn);
+        let _leave = LeaveGuard {
+            router: &state.router,
+            turn: Arc::clone(&turn),
+        };
+        let outcome = match handler_raw::wait_for_turn_async(&state.router, &turn).await {
+            Ok(()) => handler_raw::blocking(|| state.router.load(&target)),
+            Err(failure) => Err(failure),
+        };
         match outcome {
             Ok(()) => "loaded".to_string(),
             Err(failure) => return handler_raw::server_failure_response(&failure, state.router.stopping()),
@@ -243,10 +261,14 @@ pub(super) async fn model_control(
         // handler.py:691-703: another model's turn: this load waits for it, then takes the
         // service's FIFO without waiting — held or busy reads as 409 model_busy.
         let turn = state.router.join(&target, &JoinOpts::default());
-        let outcome = handler_raw::blocking(|| {
-            handler_raw::wait_for_turn(&state.router, &turn).and_then(|()| target.control_load())
-        });
-        state.router.leave(&turn);
+        let _leave = LeaveGuard {
+            router: &state.router,
+            turn: Arc::clone(&turn),
+        };
+        let outcome = match handler_raw::wait_for_turn_async(&state.router, &turn).await {
+            Ok(()) => handler_raw::blocking(|| target.control_load()),
+            Err(failure) => Err(failure),
+        };
         match outcome {
             Ok(()) => "loaded".to_string(),
             Err(failure) if matches!(failure, ServerFailure::ModelBusy(_)) => return model_busy_response(),
@@ -320,7 +342,7 @@ pub async fn trim(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     if let Err(response) = parse_control_object(&body) {
         return response;
     }
-    match state.router.trim() {
+    match handler_raw::blocking(|| state.router.trim()) {
         Ok(out) => {
             let busy = out.get("status").and_then(Value::as_str) == Some("busy");
             let code = if busy { StatusCode::CONFLICT } else { StatusCode::OK };
@@ -372,7 +394,7 @@ pub async fn vram(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
         },
         Some(_) => return invalid_request(RESERVE_MIB_MESSAGE),
     };
-    match state.router.vram(reserve_mib) {
+    match handler_raw::blocking(|| state.router.vram(reserve_mib)) {
         Ok(out) => {
             // handler.py:770: a queued resize answers 202, an applied one 200.
             let pending = out.get("status").and_then(Value::as_str) == Some("pending");
@@ -403,7 +425,7 @@ pub async fn trace(State(state): State<Arc<AppState>>, headers: HeaderMap, body:
     if let Err(response) = parse_control_object(&body) {
         return response;
     }
-    engine_command_response(state.router.trace())
+    engine_command_response(handler_raw::blocking(|| state.router.trace()))
 }
 
 /// POST /v1/cache/clear (handler.py:783-793): empty the conversation cache's RAM and disk tiers.
@@ -420,7 +442,7 @@ pub async fn cache_clear(State(state): State<Arc<AppState>>, headers: HeaderMap,
     if let Err(response) = parse_control_object(&body) {
         return response;
     }
-    engine_command_response(state.router.clear_cache())
+    engine_command_response(handler_raw::blocking(|| state.router.clear_cache()))
 }
 
 /// POST /v1/answer_now (handler.py:747-755): ask a running request to end its thinking and

@@ -289,7 +289,7 @@ pub async fn tokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Respon
         Err(response) => return response,
     };
     let tokenizer = Arc::clone(&state.tokenizers[index]);
-    match tokenize_core(&tokenizer, &request) {
+    match blocking(|| tokenize_core(&tokenizer, &request)) {
         Ok(value) => Json(value).into_response(),
         Err((status, message)) => error_response(status, &message),
     }
@@ -312,7 +312,7 @@ pub async fn detokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Resp
         Err(response) => return response,
     };
     let tokenizer = Arc::clone(&state.tokenizers[index]);
-    match detokenize_core(&tokenizer, &request) {
+    match blocking(|| detokenize_core(&tokenizer, &request)) {
         Ok(value) => Json(value).into_response(),
         Err((status, message)) => error_response(status, &message),
     }
@@ -337,7 +337,7 @@ pub async fn tokencount(State(state): State<Arc<AppState>>, body: Bytes) -> Resp
         Err(response) => return response,
     };
     let tokenizer = Arc::clone(&state.tokenizers[index]);
-    match tokencount_core(&tokenizer, &request) {
+    match blocking(|| tokencount_core(&tokenizer, &request)) {
         Ok(value) => Json(value).into_response(),
         Err((status, message)) => error_response(status, &message),
     }
@@ -366,7 +366,7 @@ pub async fn apply_template(State(state): State<Arc<AppState>>, body: Bytes) -> 
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/apply-template", requested),
     };
-    match unit.apply_template(&request) {
+    match blocking(|| unit.apply_template(&request)) {
         Ok(prompt) => Json(json!({ "prompt": prompt })).into_response(),
         Err(message) => error_response(StatusCode::BAD_REQUEST, &message),
     }
@@ -397,7 +397,7 @@ pub async fn count_tokens(State(state): State<Arc<AppState>>, body: Bytes) -> Re
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/v1/messages/count_tokens", requested),
     };
-    match unit.count_tokens(&request) {
+    match blocking(|| unit.count_tokens(&request)) {
         Ok(count) => Json(json!({ "input_tokens": count })).into_response(),
         Err(message) => error_response(StatusCode::BAD_REQUEST, &message),
     }
