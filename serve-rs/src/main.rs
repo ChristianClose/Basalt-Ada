@@ -247,9 +247,34 @@ struct AppState {
     settings_view: Option<Value>,
 }
 
+/// The log filter the server installs: `RUST_LOG` when it is set and parseable,
+/// otherwise INFO.
+///
+/// `tracing_subscriber::fmt::init()` builds its filter from
+/// `EnvFilter::from_default_env()`, whose default directive is `LevelFilter::ERROR`
+/// when `RUST_LOG` is unset — so the server's operational `tracing::info!` messages
+/// (engine start, `ready: http://…`) were dropped unless the operator happened to set
+/// `RUST_LOG`. Defaulting to INFO makes them visible while still honouring `RUST_LOG`
+/// when it is set (review item 5).
+fn log_filter_from(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    // The default: INFO. `fmt::init()`'s built-in default is ERROR only.
+    let default = tracing_subscriber::EnvFilter::new("info");
+    match rust_log {
+        Some(value) => value
+            .parse::<tracing_subscriber::EnvFilter>()
+            .unwrap_or(default),
+        None => default,
+    }
+}
+
+/// `log_filter_from` reading the real `RUST_LOG`.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    log_filter_from(std::env::var("RUST_LOG").ok().as_deref())
+}
+
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt().with_env_filter(log_filter()).init();
     let cli = Cli::parse();
 
     let config_path = cli.config.clone().unwrap_or_else(|| {
@@ -1659,6 +1684,77 @@ async fn v1_status_page(State(state): State<Arc<AppState>>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `MakeWriter` that collects everything written to it, so a test can assert on
+    /// what the installed subscriber actually emitted.
+    #[derive(Clone)]
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Item 5: with `RUST_LOG` unset the server must still show INFO, so its operational
+    /// `tracing::info!` messages (engine start, "ready: http://…") are visible. Bare
+    /// `fmt::init()` defaults to ERROR only and dropped them.
+    #[test]
+    fn the_default_log_filter_lets_info_events_through() {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = CaptureWriter(std::sync::Arc::clone(&buf));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_env_filter(log_filter_from(None))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("the ready marker");
+        });
+        let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            out.contains("the ready marker"),
+            "an INFO event must reach the output under the default (RUST_LOG unset) \
+             filter; fmt::init()'s ERROR-only default dropped it. Got: {out:?}"
+        );
+    }
+
+    /// Item 5 (other half): an explicit `RUST_LOG` is still honoured — at `warn`, INFO is
+    /// dropped and WARN is kept.
+    #[test]
+    fn an_explicit_rust_log_level_is_respected() {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = CaptureWriter(std::sync::Arc::clone(&buf));
+        let subscriber = tracing_subscriber::fmt::Subscriber::builder()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_env_filter(log_filter_from(Some("warn")))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!("the dropped marker");
+            tracing::warn!("the kept marker");
+        });
+        let out = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+        assert!(
+            !out.contains("the dropped marker"),
+            "INFO should be dropped when RUST_LOG=warn; got: {out:?}"
+        );
+        assert!(
+            out.contains("the kept marker"),
+            "WARN should pass when RUST_LOG=warn; got: {out:?}"
+        );
+    }
 
     /// An empty router — these test states carry no models, so there are no services to route.
     fn empty_router() -> Arc<router::Router> {
