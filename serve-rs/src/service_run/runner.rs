@@ -360,7 +360,7 @@ fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
     ) {
         TurnWaitAlias::Acquired(guard) => Some(guard),
         TurnWaitAlias::Cancelled => {
-            let _ = emit(ServiceItem::Done(DoneFacts {
+            let _ = emit(ServiceItem::Done(Box::new(DoneFacts {
                 finish: "cancel".to_string(),
                 completion_tokens: 0,
                 reasoning_tokens: 0,
@@ -371,7 +371,7 @@ fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
                 reasoning_wrap_up: None,
                 tool_markup_retry: None,
                 unread_tool_markup: None,
-            }));
+            })));
             access.with(|core| {
                 core.waiting.remove(&wait_key.id());
             });

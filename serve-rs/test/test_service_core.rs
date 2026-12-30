@@ -774,7 +774,7 @@ mod service_core_state_tests {
         // expands to the encoder's row count, so the count exceeds the same prompt's text-only tokens.
         // The encoder answers `OK 7 2 2 5` — an image of 7 rows, as the orchestration tests' sidecar does.
         let mut vision = Vision::new(false);
-        vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+        vision.load_image = Arc::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
         vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
         vision.enc = Box::new(|_img, out| {
             std::fs::write(out, b"sve").unwrap();
@@ -1366,7 +1366,7 @@ mod service_core_state_tests {
         // `encode_items` reads the source, so the media path encodes the image and its pad expands
         // to the encoder's row count — the ids come out longer than the same prompt's text-only ones.
         let mut vision = Vision::new(false);
-        vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+        vision.load_image = Arc::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
         vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
         vision.enc = Box::new(|_img, out| {
             std::fs::write(out, b"sve").unwrap();

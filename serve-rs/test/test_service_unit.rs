@@ -889,7 +889,7 @@ fn unit_load_releases_core_lock_so_loading_and_status_do_not_block() {
 fn unit_prepare_embeddings_guard_is_per_request_and_unlinks_on_drop() {
     let mut vision = crate::vision::Vision::new(false);
     let dir = vision.dir.clone();
-    vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+    vision.load_image = Arc::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
     vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
     vision.enc = Box::new(|_img, out| {
         std::fs::write(out, b"sve-bytes").map_err(|e| e.to_string())?;
@@ -1007,7 +1007,7 @@ fn unit_prepare_with_down_vision_does_not_deadlock_on_fifo() {
     let dir = vision.dir.clone();
     vision.in_engine = true;
     vision.engine = Some(Box::new(FakeVisionEngine));
-    vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+    vision.load_image = Arc::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
     vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
     // `in_engine` is true and `eng.alive()` is initially false, exercising `encode_items`'s
     // FIFO-held `ensure_loaded()` path without deadlocking on the non-reentrant FIFO.
@@ -1057,5 +1057,69 @@ fn unit_prepare_with_down_vision_does_not_deadlock_on_fifo() {
     assert!(ok, "unit.prepare succeeds after reloading");
     assert_eq!(eng.restarts.load(Ordering::SeqCst), 1);
     let _ = handle.join();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unit_prepare_downloads_media_outside_vision_lock() {
+    let mut vision = crate::vision::Vision::new(false);
+    let dir = vision.dir.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    vision.load_image = Arc::new(move |src, _allowed| {
+        let _ = entered_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2));
+        Ok(src.as_bytes().to_vec())
+    });
+    vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
+    vision.enc = Box::new(|_img, out| {
+        std::fs::write(out, b"sve-bytes").map_err(|e| e.to_string())?;
+        Ok("OK 7 2 2 5".to_string())
+    });
+    let vision_arc = Arc::new(Mutex::new(vision));
+    let template = crate::chat_template::ChatTemplate::new(include_str!(
+        "../../serve/chat_template.jinja"
+    ))
+    .unwrap();
+    let core = ServiceCore::new(
+        engine(0, Some(true), None),
+        ByteTokenizer,
+        Box::new(Qwen::new()),
+        "qwen",
+        None,
+    )
+    .with_template(template, false)
+    .with_vision(Arc::clone(&vision_arc));
+    let unit = Arc::new(ServiceUnit::new(core, None));
+
+    let media_req = serde_json::json!({"messages": [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        ]
+    }]});
+    let (with_image, _, _) = crate::frontend::openai_to_messages(&media_req, false).unwrap();
+    let u = Arc::clone(&unit);
+    let handle = std::thread::spawn(move || {
+        let kwargs = Map::new();
+        u.prepare(&ChatPrepareArgs {
+            messages: &with_image,
+            tools: None,
+            kwargs: &kwargs,
+            max_new: 0,
+            force: None,
+        })
+    });
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("load_image started");
+    let lock_free = vision_arc.try_lock().is_ok();
+    let _ = release_tx.send(());
+    let res = handle.join().expect("prepare thread joined");
+    assert!(lock_free, "vision.lock() must not be held during load_image downloads");
+    assert!(res.is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }

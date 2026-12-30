@@ -193,7 +193,7 @@ mod retry_tests {
                 ServiceFlow::Continue
             }
             ServiceItem::Done(d) => {
-                done = Some(d);
+                done = Some(*d);
                 ServiceFlow::Continue
             }
             ServiceItem::Ping => ServiceFlow::Continue,

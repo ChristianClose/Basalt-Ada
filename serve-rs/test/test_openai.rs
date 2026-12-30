@@ -711,8 +711,8 @@ fn the_cache_evicts_the_least_recent_order_beyond_its_cap() {
 
 // -- the service-item emitter (the port of serve/api/openai.py) ----------
 
-fn done_facts(finish: &str) -> DoneFacts {
-    DoneFacts {
+fn done_facts(finish: &str) -> Box<DoneFacts> {
+    Box::new(DoneFacts {
         finish: finish.to_string(),
         completion_tokens: 7,
         reasoning_tokens: 3,
@@ -723,7 +723,7 @@ fn done_facts(finish: &str) -> DoneFacts {
         reasoning_wrap_up: None,
         tool_markup_retry: None,
         unread_tool_markup: None,
-    }
+    })
 }
 
 #[test]

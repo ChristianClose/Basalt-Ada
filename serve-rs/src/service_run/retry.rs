@@ -463,7 +463,7 @@ pub(super) fn settle_and_emit_tail<'a, T: ControlSource + DetokSource + CoreToke
         }
     }
 
-    if emit(ServiceItem::Done(done)) == ServiceFlow::Stop {
+    if emit(ServiceItem::Done(Box::new(done))) == ServiceFlow::Stop {
         return Ok(());
     }
     Ok(())

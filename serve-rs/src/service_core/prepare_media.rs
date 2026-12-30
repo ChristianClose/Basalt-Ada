@@ -141,18 +141,51 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
             .iter()
             .any(|m| m.get("type").and_then(Value::as_str) == Some("video"));
 
+        let (load_image, load_video) = {
+            let guard = vision.lock().map_err(|_| POISONED.to_string())?;
+            (Arc::clone(&guard.load_image), Arc::clone(&guard.load_video))
+        };
+
+        // Fetch all remote/local media bytes OUTSIDE `vision.lock()` so slow URL downloads never
+        // stall other requests checking cache/video state or reading local media.
+        let mut raw_images: HashMap<String, Vec<u8>> = HashMap::new();
+        for source in &image_sources {
+            if !raw_images.contains_key(source.as_str()) {
+                let raw = load_image(source.as_str(), Some(&self.image_sources))?;
+                raw_images.insert(source.clone(), raw);
+            }
+        }
+        let mut raw_videos: Vec<Vec<u8>> = Vec::new();
+        let mut video_bytes = 0usize;
+        if has_videos {
+            for item in media {
+                if item.get("type").and_then(Value::as_str) != Some("image") {
+                    let source = item.get("source").and_then(Value::as_str).unwrap_or("");
+                    let data = load_video(source, Some(&self.image_sources))?;
+                    video_bytes += data.len();
+                    if video_bytes > crate::vision::VIDEO_REQUEST_BYTES {
+                        return Err(format!(
+                            "the request's videos are larger than {} MiB",
+                            crate::vision::VIDEO_REQUEST_BYTES >> 20
+                        ));
+                    }
+                    raw_videos.push(data);
+                }
+            }
+        }
+
         let (datas, held): (Vec<Vec<u8>>, usize) = {
             let mut guard = vision.lock().map_err(|_| POISONED.to_string())?;
             let images = if image_sources.is_empty() {
                 Vec::new()
             } else {
-                guard.read(&image_sources, Some(&self.image_sources))?
+                guard.ingest_read_images(&image_sources, &raw_images)?
             };
             let mut image_iter = images.into_iter();
+            let mut video_iter = raw_videos.into_iter();
             let mut placed: Vec<Vec<u8>> = Vec::with_capacity(media.len());
             let mut counted: HashSet<&str> = HashSet::new();
             let mut source_idx = 0usize;
-            let mut video_bytes = 0usize;
             let mut held = 0usize;
             for item in media {
                 if item.get("type").and_then(Value::as_str) == Some("image") {
@@ -168,16 +201,11 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
                     source_idx += 1;
                     placed.push(data);
                 } else {
-                    let source = item.get("source").and_then(Value::as_str).unwrap_or("");
-                    let data = guard.read_video(source, Some(&self.image_sources))?;
-                    video_bytes += data.len();
+                    let data = match video_iter.next() {
+                        Some(data) => data,
+                        None => return Err("a video place was not read".to_string()),
+                    };
                     held += data.len();
-                    if video_bytes > crate::vision::VIDEO_REQUEST_BYTES {
-                        return Err(format!(
-                            "the request's videos are larger than {} MiB",
-                            crate::vision::VIDEO_REQUEST_BYTES >> 20
-                        ));
-                    }
                     placed.push(data);
                 }
             }
@@ -244,83 +272,14 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
     }
 
     pub(super) fn check_images(&self, messages: &[Value], images: &[Value]) -> Result<(), String> {
-        if self.vision.is_none() {
-            return refuse_images(
-                "this server was started without image input (--vision), so it cannot read images",
-            );
-        }
-        let system: Vec<Value> = messages
-            .iter()
-            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
-            .cloned()
-            .collect();
-        if !crate::frontend::images_of(&system).is_empty() {
-            return refuse_images("a system prompt cannot hold an image");
-        }
-        if !images.iter().all(crate::qwen4::is_truthy) {
-            return refuse_images(crate::image_source::IMAGE.usage);
-        }
-        Ok(())
+        self.as_ref().check_images(messages, images)
     }
 
     pub(super) fn check_videos(&self, videos: &[Value]) -> Result<(), String> {
-        if self.vision.is_none() {
-            return refuse_images(
-                "this server was started without image input (--vision), so it cannot read videos",
-            );
-        }
-        if self.dialect.video_pad().is_empty() {
-            return refuse_images("this model reads no video");
-        }
-        for item in videos {
-            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
-            if role == "system" {
-                return refuse_images("a system prompt cannot hold a video");
-            }
-            if role == "tool" {
-                return refuse_images("a tool result cannot hold a video");
-            }
-            let has_source = item.get("source").map(crate::qwen4::is_truthy).unwrap_or(false);
-            if !has_source {
-                return refuse_images(crate::image_source::VIDEO.usage);
-            }
-            if let Some(fps) = item.get("fps").filter(|v| !v.is_null()) {
-                let bad = fps.is_boolean()
-                    || !fps.is_number()
-                    || !fps.as_f64().map(|v| v > 0.0 && v <= 60.0).unwrap_or(false);
-                if bad {
-                    return refuse_images(&format!(
-                        "a video's fps must be a number above 0 and at most 60, not {}",
-                        crate::qwen4::py_repr(fps)
-                    ));
-                }
-            }
-            if let Some(frames) = item.get("max_frames").filter(|v| !v.is_null()) {
-                let bad = frames.is_boolean()
-                    || !(frames.is_i64() || frames.is_u64())
-                    || !frames.as_i64().map(|v| v >= 4 && v <= 768).unwrap_or(false);
-                if bad {
-                    return refuse_images(&format!(
-                        "a video's max_frames must be a whole number from 4 to 768, not {}",
-                        crate::qwen4::py_repr(frames)
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.as_ref().check_videos(videos)
     }
 
     pub(super) fn video_state_check(&self) -> Result<(), String> {
-        let state = self
-            .vision
-            .as_ref()
-            .and_then(|v| v.lock().ok().and_then(|g| g.video_state()))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "off its encoder has not said whether it reads video".to_string());
-        if !state.starts_with("on") {
-            let reason: String = state.chars().skip(4).collect();
-            return refuse_images(&format!("this server cannot read video: {}", reason.trim()));
-        }
-        Ok(())
+        self.as_ref().video_state_check()
     }
 }

@@ -123,7 +123,7 @@ mod tests {
             ServiceItem::Logprobs(Channel::Tool, lpe("c1"), Some(1)),
             ServiceItem::Event(Event::with_call(EventKind::ToolCall, String::new(), Some(c1.clone()))),
             ServiceItem::Logprobs(Channel::Tool, lpe("end"), Some(1)),
-            ServiceItem::Done(DoneFacts {
+            ServiceItem::Done(Box::new(DoneFacts {
                 finish: "stop".into(),
                 completion_tokens: 12,
                 reused: Some(2),
@@ -131,7 +131,7 @@ mod tests {
                 timings: Some(json!({ "predicted_n": 12 })),
                 reasoning_wrap_up: None,
                 ..Default::default()
-            }),
+            })),
         ];
         let mut emitter = Emitter::new("test-model", 5, true, true, true, Some("msg_fixed"));
         let events = feed_all(&mut emitter, &items);
@@ -194,7 +194,7 @@ mod tests {
         let items = vec![
             ServiceItem::Event(Event::reasoning("step".into())),
             ServiceItem::Event(Event::content("ans".into())),
-            ServiceItem::Done(DoneFacts {
+            ServiceItem::Done(Box::new(DoneFacts {
                 finish: "stop".into(),
                 completion_tokens: 3,
                 reused: None,
@@ -202,7 +202,7 @@ mod tests {
                 timings: None,
                 reasoning_wrap_up: None,
                 ..Default::default()
-            }),
+            })),
         ];
         let mut emitter = Emitter::new("test-model", 2, true, false, true, Some("msg_seq"));
         let events = feed_all(&mut emitter, &items);
@@ -252,11 +252,11 @@ mod tests {
         }
         items.push(ServiceItem::Event(Event::with_call(EventKind::ToolArgs, "\"}".into(), Some(c0.clone()))));
         items.push(ServiceItem::Event(Event::with_call(EventKind::ToolCall, String::new(), Some(c0.clone()))));
-        items.push(ServiceItem::Done(DoneFacts {
+        items.push(ServiceItem::Done(Box::new(DoneFacts {
             finish: "stop".into(),
             completion_tokens: total as u64,
             ..Default::default()
-        }));
+        })));
 
         let mut emitter = Emitter::new("test-model", 1, true, false, true, Some("msg_big"));
         let events = feed_all(&mut emitter, &items);

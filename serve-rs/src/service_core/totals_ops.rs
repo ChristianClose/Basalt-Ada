@@ -189,182 +189,53 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// down but the model still opens a short block. A forced tool call already prefilled with thinking off starts
     /// inside that call, not thinking.
     pub fn thinking_on(&self, kwargs: &Map<String, Value>, force: bool) -> bool {
-        // Python's `kwargs.get("enable_thinking", True) is not False`: only the literal bool False bans thinking.
-        let banned = matches!(kwargs.get("enable_thinking"), Some(Value::Bool(false)));
-        if !banned {
-            return true;
-        }
-        if force {
-            return false;
-        }
-        self.dialect.none_effort()
+        self.prepare_ref(&[]).thinking_on(kwargs, force)
     }
 
-    /// Python's `ServicePrompt.minimal_off`: `minimal` as thinking off, for a template without that level.
     pub fn minimal_off(&self, kwargs: &Map<String, Value>) -> Map<String, Value> {
-        let minimal = kwargs.get("reasoning_effort").and_then(|v| v.as_str()) == Some("minimal");
-        if !minimal || self.dialect.minimal_effort() {
-            return kwargs.clone();
-        }
-        let mut out = Map::new();
-        for (key, value) in kwargs {
-            if key != "reasoning_effort" {
-                out.insert(key.clone(), value.clone());
-            }
-        }
-        out.insert("enable_thinking".into(), json!(false));
-        out
+        self.prepare_ref(&[]).minimal_off(kwargs)
     }
 
-    /// Python's `ServicePrompt.thinking_kwargs`: the request's template kwargs, with the server's default effort
-    /// when it names no effort and no thinking switch (a request's budget already named a level). An unknown
-    /// server default is an `Err` (Python's `ValueError` from `effort_kwargs`).
     pub fn thinking_kwargs(&self, kwargs: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-        let kwargs = self.minimal_off(kwargs);
-        if self.reasoning_effort.is_none()
-            || kwargs.contains_key("reasoning_effort")
-            || kwargs.contains_key("enable_thinking")
-        {
-            return Ok(kwargs);
-        }
-        let default = self.reasoning_effort.as_ref().unwrap();
-        let mut out = kwargs;
-        for (key, value) in effort_kwargs_to_map(&json!(default))? {
-            out.insert(key, value);
-        }
-        Ok(out)
+        self.prepare_ref(&[]).thinking_kwargs(kwargs)
     }
 
-    /// Python's `ServicePrompt.template_args`: the request's template kwargs as the model's template takes them —
-    /// `minimal` as thinking off, the effort named as the dialect's own level, then the dialect's template kwargs.
     pub fn template_args(&self, kwargs: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-        let mut kwargs = self.minimal_off(kwargs);
-        let effort = kwargs.get("reasoning_effort").cloned().unwrap_or(Value::Null);
-        let names_an_effort = !(effort.is_null() || effort.as_str() == Some(""));
-        if names_an_effort {
-            let level = self.dialect.effort_level(&effort)?;
-            kwargs.insert("reasoning_effort".into(), level);
-        }
-        Ok(self.dialect.template_kwargs(&kwargs))
+        self.prepare_ref(&[]).template_args(kwargs)
     }
 }
 
-/// Python's `ServicePrompt`'s render pipeline: render and fit a prompt, and read the effort levels a model's
-/// template supports. These need the model's template, set by [`ServiceCore::with_template`].
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
-    /// Attach the model's chat template (Python's `Service(template=...)`), and the server's effort-end switch.
     pub fn with_template(mut self, template: ChatTemplate, effort_end: bool) -> Self {
         self.template = Some(template);
         self.effort_end = effort_end;
         self
     }
 
-    /// Attach the vision engine (Python's `Service(vision=...)`): the encoder that reads and encodes a
-    /// request's images and videos. A server started with `--vision off` leaves it `None`, and a request
-    /// carrying media is then refused (see [`ServiceCore::check_images`]).
     pub fn with_vision(mut self, vision: Arc<Mutex<Vision>>) -> Self {
         self.vision = Some(vision);
         self
     }
 
-    /// Python's `ServicePrompt.render_prompt`: render the template. With `effort_end`, a non-default effort is
-    /// rendered as the default up to the answer (same prefix, cache kept) and follows as a short system turn right
-    /// before it.
     pub fn render_prompt(
         &self,
         messages: &[Value],
         tools: Option<&Value>,
         kwargs: &Map<String, Value>,
     ) -> Result<String, String> {
-        let kwargs = self.template_args(kwargs)?;
-        let effort = kwargs.get("reasoning_effort").cloned().unwrap_or(Value::Null);
-        let off = kwargs.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false);
-        let default_effort = effort.is_null()
-            || effort
-                .as_str()
-                .map(|s| s.is_empty() || s == "xhigh" || s == "high")
-                .unwrap_or(false);
-        let template = self
-            .template
-            .as_ref()
-            .ok_or_else(|| "a template is required to render a prompt".to_string())?;
-        let messages_value = Value::Array(messages.to_vec());
-        let render = |add_generation_prompt: bool, kw: &Map<String, Value>| -> Result<String, String> {
-            template
-                .render(&messages_value, tools, add_generation_prompt, kw)
-                .map_err(|e| e.message)
-        };
-        if !self.effort_end || self.dialect.effort_turn().is_empty() || (!off && default_effort) {
-            return render(true, &kwargs);
-        }
-        // Render the default up to the answer, then the effort turn, then the answer.
-        let base: Map<String, Value> = kwargs
-            .iter()
-            .filter(|(key, _)| key.as_str() != "reasoning_effort" && key.as_str() != "enable_thinking")
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let history = render(false, &base)?;
-        let full = render(true, &kwargs)?;
-        let mine = render(false, &kwargs)?;
-        if !full.starts_with(&mine) {
-            // A template that cannot be split: render as asked.
-            return Ok(full);
-        }
-        let tail = if off {
-            String::new()
-        } else {
-            let sentence = match effort.as_str() {
-                Some(name) => effort_text(name).unwrap_or_else(|| effort_text("medium").unwrap()),
-                None => effort_text("medium").unwrap(),
-            };
-            self.dialect.effort_turn().replace("{}", sentence)
-        };
-        Ok(format!("{}{}{}", history, tail, &full[mine.len()..]))
+        self.prepare_ref(&[]).render_prompt(messages, tools, kwargs)
     }
 
-    /// Python's `ServicePrompt.render_text`: (the prompt, the character spans where special-token text stays plain,
-    /// the offsets where tokenizing starts afresh). A reply the request has begun follows the reply's header as
-    /// plain text, tokenized afresh from its start.
-    ///
-    /// Deviation: Python's segmented-template path (`render_spans`) is left to a model's own encoder, which the
-    /// shared [`ChatTemplate`] does not carry; the plain-text path is the one exercised here.
     pub fn render_text(
         &mut self,
         messages: &[Value],
         tools: Option<&Value>,
         kwargs: &Map<String, Value>,
     ) -> Result<(String, Vec<(usize, usize)>, Vec<usize>), String> {
-        let thinking = self.thinking_on(kwargs, false);
-        let (messages, lead) = continued_reply(messages, thinking);
         let literals = self.literals();
-        let (marked, marked_tools, changed) = mark_think_literals(&messages, tools, &literals);
-        let mut prompt = self.render_prompt(&marked, marked_tools.as_ref(), kwargs)?;
-        let mut plain = if changed {
-            let (unmarked, spans) = unmark_think_literals(&prompt, &literals);
-            prompt = unmarked;
-            spans
-        } else {
-            Vec::new()
-        };
-        let mut cuts: Vec<usize> = Vec::new();
-        if lead.is_empty() {
-            return Ok((prompt, plain, cuts));
-        }
-        // Python's lengths are character counts.
-        let start = prompt.chars().count();
-        prompt.push_str(&lead);
-        plain.push((start, start + lead.chars().count()));
-        if start != 0 {
-            cuts.push(start);
-        }
-        Ok((prompt, plain, cuts))
+        self.prepare_ref(&literals).render_text(messages, tools, kwargs)
     }
 
-    /// Python's `ServicePrompt.encode_prompt`: the rendered, tokenized prompt (see [`ServiceCore::render_text`]).
-    /// `videos`: the text standing for each video in prompt order, put in place of the template's marker before
-    /// the prompt is tokenized, so its timestamps are tokenized with the text around them. `force`
-    /// (frontend.forced_call): with thinking off, the forced call's opening ends the prompt, as a generation
-    /// reads it.
     pub fn encode_prompt(
         &mut self,
         messages: &[Value],
@@ -373,23 +244,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         videos: Option<&[String]>,
         force: Option<&str>,
     ) -> Result<Vec<u32>, String> {
-        let kwargs = self.thinking_kwargs(kwargs)?;
-        let (mut prompt, mut plain, mut cuts) = self.render_text(messages, tools, &kwargs)?;
-        if let Some(videos) = videos {
-            let (p, pl, cu) = splice_videos(self.dialect.video_marker(), &prompt, &plain, &cuts, videos)?;
-            prompt = p;
-            plain = pl;
-            cuts = cu;
-        }
-        // Python's `if not plain and not cuts` takes the plain encode; empty spans make the two calls equivalent.
-        let mut ids = self.tok.encode(&prompt, true, &plain, &cuts);
-        // `force` with thinking off: the forced call's opening ends the prompt, after the no-think lead.
-        if let Some(force) = force.filter(|f| !f.is_empty()) {
-            if kwargs.get("enable_thinking").and_then(|v| v.as_bool()) == Some(false) {
-                let lead = self.dialect.nothink_lead();
-                ids.extend(self.tok.encode(&format!("{lead}{force}"), true, &[], &[]));
-            }
-        }
-        Ok(ids)
+        let literals = self.literals();
+        self.prepare_ref(&literals)
+            .encode_prompt(messages, tools, kwargs, videos, force)
     }
 }

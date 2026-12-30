@@ -12,99 +12,19 @@ pub(super) const STREAM_DONE: &str = "[DONE]";
 // Request parsing
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-pub(super) struct ChatMeta {
-    #[serde(default)]
-    pub(super) model: Option<String>,
-    #[serde(default)]
-    pub(super) stream: Option<bool>,
-    #[serde(default)]
-    pub(super) n: Option<i64>,
-    #[serde(default)]
-    pub(super) stream_options: Option<Value>,
-    #[serde(default)]
-    pub(super) return_progress: Option<Value>,
-    #[serde(default)]
-    pub(super) max_tokens: Option<i64>,
-    #[serde(default)]
-    pub(super) max_completion_tokens: Option<i64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) temperature: Option<f64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) top_p: Option<f64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) min_p: Option<f64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) presence_penalty: Option<f64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) frequency_penalty: Option<f64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) seed: Option<i64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) top_k: Option<i64>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) repetition_penalty: Option<f64>,
-    #[serde(default)]
-    pub(super) tools: Option<Value>,
-    #[serde(default)]
-    pub(super) tool_choice: Option<Value>,
-    #[serde(default)]
-    pub(super) parallel_tool_calls: Option<Value>,
-    #[serde(default)]
-    pub(super) response_format: Option<Value>,
-    #[serde(default)]
-    pub(super) grammar: Option<Value>,
-    #[serde(default)]
-    pub(super) grammar_schema: Option<Value>,
-    #[serde(default)]
-    pub(super) stop: Option<Value>,
-    #[serde(default)]
-    pub(super) stop_sequences: Option<Value>,
-    #[serde(default)]
-    pub(super) logprobs: Option<Value>,
-    #[serde(default)]
-    pub(super) top_logprobs: Option<Value>,
-    #[serde(default)]
-    pub(super) logit_bias: Option<Value>,
-}
-
-/// A `/v1/chat/completions` request. Unknown fields are ignored, as OpenAI clients send vendor extensions;
-/// `messages` and `tools` are kept raw because Python's `openai_to_messages` accepts double-encoded JSON
-/// strings for them (`_object_list` decodes them) and validates each entry.
-///
-/// The sampler fields (temperature, top_p, …) are read off the raw request by
-/// [`crate::handler_raw::sampling_from_raw`], as Python's `checked_sampling(req)` reads them off
-/// `req`; the typed fields exist to validate the request's shape and to document the wire format.
+/// Validated metadata for a `/v1/chat/completions` request. Unknown fields are ignored, as OpenAI
+/// clients send vendor extensions; raw `Value` payloads (`messages`, `tools`, `response_format`,
+/// `grammar`, `stream_options`, etc.) are read directly from the parsed `request_value` by
+/// reference in `chat_completions` to avoid cloning large JSON trees.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct ChatRequest {
     #[serde(default)]
     pub model: Option<String>,
-    /// The request's `messages`; absent or null is an empty list, exactly as `req.get("messages")`
-    /// treats it in `serve/frontend.py`.
-    #[serde(default)]
-    pub messages: Option<Value>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
     pub n: Option<i64>,
-    /// The request's `stream_options`, kept raw: `checked_stream_options` validates it and the
-    /// handler reads `include_usage` from it, mirroring `req.get("stream_options")` in
-    /// `serve/handler_chat.py`.
-    #[serde(default)]
-    pub stream_options: Option<Value>,
-    /// The request's `return_progress` (llama.cpp's prompt-read reporting), kept raw because
-    /// `checked_return_progress` validates it as a plain boolean.
-    #[serde(default)]
-    pub return_progress: Option<Value>,
     #[serde(default)]
     pub max_tokens: Option<i64>,
     #[serde(default)]
@@ -121,66 +41,17 @@ pub struct ChatRequest {
     pub frequency_penalty: Option<f64>,
     #[serde(default)]
     pub seed: Option<i64>,
-    /// The request's thinking controls, kept raw because `openai_to_messages` in `serve/frontend.py`
-    /// accepts several spellings of each and validates them itself: `reasoning_effort` is a level
-    /// name or a whole number, `reasoning_budget` is llama.cpp's token budget, `enable_thinking` is
-    /// the top-level switch, and `reasoning` is the Responses-style `{"effort", "enabled"}` object.
-    #[serde(default)]
-    pub reasoning_effort: Option<Value>,
-    #[serde(default)]
-    pub reasoning_budget: Option<Value>,
-    #[serde(default)]
-    pub enable_thinking: Option<Value>,
-    #[serde(default)]
-    pub reasoning: Option<Value>,
-    #[serde(default)]
-    pub chat_template_kwargs: Option<Value>,
     // Basalt extensions beyond the OpenAI schema.
     #[serde(default)]
     pub top_k: Option<i64>,
     #[serde(default)]
     pub repetition_penalty: Option<f64>,
-    /// The request's tools; absent or null is no tools, exactly as `req.get("tools")` treats it in
-    /// `serve/frontend.py`. Kept raw: a double-encoded JSON string is accepted and `_tool_list` validates.
-    #[serde(default)]
-    pub tools: Option<Value>,
-    /// OpenAI `tool_choice`: `"auto"` / `"none"` / `"required"` or a named-tool object. [`forced_call`]
-    /// resolves it into the tools to offer and the opening of the call the reply must make.
-    #[serde(default)]
-    pub tool_choice: Option<Value>,
-    /// OpenAI `response_format`: `{"type": "json_object"}` or
-    /// `{"type": "json_schema", "json_schema": {...}}`. [`structured::check_format`] validates it and
-    /// the grammar module turns it into the engine's grammar.
-    #[serde(default)]
-    pub response_format: Option<Value>,
-    /// OpenAI `logit_bias`: a {token id: bias} map added to the logits before sampling.
-    #[serde(default)]
-    pub logit_bias: Option<Value>,
-    /// OpenAI `logprobs`: `true` attaches the per-token log probabilities to the reply.
-    #[serde(default)]
-    pub logprobs: Option<Value>,
-    /// OpenAI `top_logprobs`: how many likeliest alternatives per token (0..=20); needs `logprobs`.
-    #[serde(default)]
-    pub top_logprobs: Option<Value>,
-    /// OpenAI `parallel_tool_calls`: false limits a reply to one tool call, and the engine's grammar
-    /// spec then says `"parallel": false`.
-    #[serde(default)]
-    pub parallel_tool_calls: Option<Value>,
-    /// OpenAI `stop`: a string or a list of strings that end the reply. [`crate::text::stop_strings`]
-    /// validates it; the valid ones ride the sampling, and the run's `StopMatcher` cuts the answer
-    /// at them (Python's `stop_strings(req)` in handler_chat.py, serve/service.py:98).
+    /// OpenAI `stop`: a string or a list of strings that end the reply.
     #[serde(default)]
     pub stop: Option<Value>,
-    /// Anthropic's `stop_sequences`: the same stops under the other route's name; Python's
-    /// `stop_strings` reads it when `stop` is absent (serve/util/text.py:113).
+    /// Anthropic's `stop_sequences`: the same stops under the other route's name.
     #[serde(default)]
     pub stop_sequences: Option<Value>,
-    /// The request's own `grammar` (GBNF text) or `grammar_schema` (a JSON schema), held in place of
-    /// what its response format asks for; only with the server's `--gbnf-grammar on`.
-    #[serde(default)]
-    pub grammar: Option<Value>,
-    #[serde(default)]
-    pub grammar_schema: Option<Value>,
 }
 
 /// Validate and pick the completion cap, mirroring `_checked_max_tokens` in `serve/handler_body.py`: each

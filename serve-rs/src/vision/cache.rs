@@ -242,10 +242,10 @@ pub struct Vision {
     pub normalize: Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String>>,
     /// `vision.load_image`: one source's bytes under the request's policy. Python patches it at module level; the
     /// default reads under the policy with the image kind.
-    pub load_image: Box<dyn FnMut(&str, Option<&ImageSources>) -> Result<Vec<u8>, String>>,
+    pub load_image: Arc<dyn Fn(&str, Option<&ImageSources>) -> Result<Vec<u8>, String> + Send + Sync>,
     /// `vision.read_video`: one video source's bytes under the request's policy. Python patches it at module level;
     /// the default reads under the policy with the video kind (decoding is the encoder's).
-    pub load_video: Box<dyn FnMut(&str, Option<&ImageSources>) -> Result<Vec<u8>, String>>,
+    pub load_video: Arc<dyn Fn(&str, Option<&ImageSources>) -> Result<Vec<u8>, String> + Send + Sync>,
     /// The `basalt-vision` encoder subprocess for `--vision cpu` or a GPU number, installed by
     /// `install_sidecar`; None for `--vision dynamic` (the engine encodes over its own pipe) and for the
     /// tests' fakes. The encoder's `READY`/`VIDEO`/`ENC`/`ENCV` life lives in the `Sidecar` behind it.
@@ -283,11 +283,11 @@ impl Vision {
             enc: Box::new(|_img, _out| Ok(String::new())),
             encv: Box::new(|_vid, _out, _words| Ok(String::new())),
             normalize: Box::new(default_normalize),
-            load_image: Box::new(|source, allowed| {
+            load_image: Arc::new(|source, allowed| {
                 crate::image_source::load_image(source, allowed, &crate::image_source::IMAGE)
                     .map_err(|e| e.message().to_string())
             }),
-            load_video: Box::new(|source, allowed| {
+            load_video: Arc::new(|source, allowed| {
                 crate::image_source::load_image(source, allowed, &crate::image_source::VIDEO)
                     .map_err(|e| e.message().to_string())
             }),

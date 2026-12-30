@@ -22,7 +22,7 @@ pub async fn chat_completions(
             )
         }
     };
-    let request: ChatMeta = match serde::Deserialize::deserialize(&request_value) {
+    let request: ChatRequest = match serde::Deserialize::deserialize(&request_value) {
         Ok(request) => request,
         Err(error) => {
             return error_response(
@@ -31,6 +31,9 @@ pub async fn chat_completions(
             )
         }
     };
+
+    let raw_field = |key: &str| request_value.get(key);
+    let raw_non_null = |key: &str| request_value.get(key).filter(|v| !v.is_null());
 
     // The model resolves through the router exactly as the raw routes do (handler_raw.rs's
     // `completions`): the index for the state's facts, then the unit the router serves it under.
@@ -60,7 +63,7 @@ pub async fn chat_completions(
     // a bad choice is a 400 before streaming.
     let tool_list: Option<Vec<Value>> = tools.as_ref().and_then(Value::as_array).cloned();
     let (forced_tools, force) = match forced_call(
-        request.tool_choice.as_ref().unwrap_or(&Value::Null),
+        raw_field("tool_choice").unwrap_or(&Value::Null),
         tool_list.as_ref(),
         Some(&|name: &str| unit.forced_opening(if name.is_empty() { None } else { Some(name) })),
     ) {
@@ -69,10 +72,11 @@ pub async fn chat_completions(
     };
     // `check_format(req.get("response_format"))` and `require_grammar(...)`: the format's shape and
     // the server's willingness to enforce it.
-    if let Err(message) = structured::check_format(request.response_format.as_ref()) {
+    let req_response_format = raw_non_null("response_format");
+    if let Err(message) = structured::check_format(req_response_format) {
         return error_response(StatusCode::BAD_REQUEST, &message);
     }
-    if grammar::unenforced(state.grammar.enabled, request.response_format.as_ref()) {
+    if grammar::unenforced(state.grammar.enabled, req_response_format) {
         return error_response(
             StatusCode::BAD_REQUEST,
             "response_format json_schema and json_object (structured output) need grammar enabled \
@@ -82,7 +86,7 @@ pub async fn chat_completions(
     // `kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))`: the format kwargs the
     // model's dialect adds to the request's template kwargs.
     let mut kw: Map<String, Value> = kwargs.as_object().cloned().unwrap_or_default();
-    kw.extend(unit.format_kwargs(request.response_format.as_ref()));
+    kw.extend(unit.format_kwargs(req_response_format));
 
     // The sampling map: the request's sampler keys, checked (`checked_sampling`) and refused for a
     // sampler `--more-samplers` did not turn on — the raw routes' `sampling_from_raw`
@@ -100,7 +104,7 @@ pub async fn chat_completions(
     }
     // `include_usage = checked_stream_options(req)`: the stream's usage shape.
     let include_usage =
-        match checked_stream_options(request.stream_options.as_ref(), request.stream) {
+        match checked_stream_options(raw_non_null("stream_options"), request.stream) {
             Ok(include_usage) => include_usage,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };
@@ -108,7 +112,7 @@ pub async fn chat_completions(
     // when true (with a stream) the prompt read is reported as `prompt_progress` chunks
     // (serve/api/openai.py:80). The stream reads them off the unit's engine below.
     let return_progress =
-        match checked_return_progress(request.return_progress.as_ref(), request.stream) {
+        match checked_return_progress(raw_field("return_progress"), request.stream) {
             Ok(value) => value,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };
@@ -121,24 +125,22 @@ pub async fn chat_completions(
     // The grammar: the request's own when it has one, else the grammar its tools and response
     // format ask for (Python's `req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
     // ...), tools)`, handler_chat.py:47-49).
-    let parallel = request
-        .parallel_tool_calls
-        .as_ref()
+    let parallel = raw_non_null("parallel_tool_calls")
         .map_or(true, |value| value != &Value::Bool(false));
     let own = match grammar::grammar_spec(
         state.grammar.enabled,
         forced_tools.as_deref(),
-        request.tool_choice.as_ref(),
-        request.tools.as_ref(),
-        request.response_format.as_ref(),
+        raw_non_null("tool_choice"),
+        raw_non_null("tools"),
+        req_response_format,
         parallel,
     ) {
         Ok(spec) => spec,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
     let explicit = match grammar::request_grammar(
-        request.grammar.as_ref(),
-        request.grammar_schema.as_ref(),
+        raw_non_null("grammar"),
+        raw_non_null("grammar_schema"),
         state.grammar.gbnf,
     ) {
         Ok(explicit) => explicit,
@@ -171,7 +173,7 @@ pub async fn chat_completions(
     }
     // `req[LOGPROBS_KEY] = checked_logprobs(req)`: the alternatives count the engine sends a `P`
     // line for, or none.
-    let logprobs = match logprobs::checked(request.logprobs.as_ref(), request.top_logprobs.as_ref()) {
+    let logprobs = match logprobs::checked(raw_non_null("logprobs"), raw_non_null("top_logprobs")) {
         Ok(count) => count,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
@@ -222,7 +224,7 @@ pub async fn chat_completions(
     // which is what Python's `self.svc.engine` is — not off the server's engine for the configured
     // entry, which on a pool is a different card with its own vocab and batch.
     let info = unit.engine_info();
-    let bias = match logit_bias::checked(request.logit_bias.as_ref(), info.as_ref(), unit.batch()) {
+    let bias = match logit_bias::checked(raw_non_null("logit_bias"), info.as_ref(), unit.batch()) {
         Ok(bias) => bias,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };

@@ -319,7 +319,7 @@ impl ChatTemplate {
                 }
                 (ValueKind::Map, "items") => {
                     // Python's dict.items(): the `items` filter yields the (key, value) pairs.
-                    return state.apply_filter("items", &[value.clone()]);
+                    return state.apply_filter("items", std::slice::from_ref(&value));
                 }
                 (ValueKind::Map, "get") => {
                     // Python's dict.get(key[, default]): the value stored under `key`, or
@@ -405,9 +405,45 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, TemplateRequestError> {
+        self.render_inner(MessagesRef::Val(messages), tools, add_generation_prompt, kwargs)
+    }
+
+    /// Like [`ChatTemplate::render`], borrowing a `&[Value]` slice directly without cloning into `Value::Array`.
+    pub fn render_slice(
+        &self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Result<String, TemplateRequestError> {
+        self.render_inner(MessagesRef::Slice(messages), tools, add_generation_prompt, kwargs)
+    }
+
+    fn render_inner(
+        &self,
+        messages: MessagesRef<'_>,
+        tools: Option<&Value>,
+        add_generation_prompt: bool,
+        kwargs: &Map<String, Value>,
+    ) -> Result<String, TemplateRequestError> {
+        struct SliceDe<'a>(&'a [Value]);
+        impl<'de> serde::Deserializer<'de> for SliceDe<'de> {
+            type Error = serde_json::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(serde::de::value::SeqDeserializer::new(self.0.iter()))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
         struct CtxMap<'a> {
             step: usize,
-            messages: &'a Value,
+            messages: MessagesRef<'a>,
             tools: &'a Value,
             add_generation_prompt: bool,
             kwargs: serde_json::map::Iter<'a>,
@@ -423,7 +459,7 @@ impl ChatTemplate {
                 let key = match self.step {
                     0 => {
                         self.step = 1;
-                        self.cur_val = Some(self.messages);
+                        self.cur_val = None;
                         "messages"
                     }
                     1 => {
@@ -451,6 +487,12 @@ impl ChatTemplate {
                 seed: V,
             ) -> Result<V::Value, Self::Error> {
                 use serde::de::IntoDeserializer;
+                if self.step == 1 {
+                    return match self.messages {
+                        MessagesRef::Val(v) => seed.deserialize(v),
+                        MessagesRef::Slice(s) => seed.deserialize(SliceDe(s)),
+                    };
+                }
                 match self.cur_val.take() {
                     Some(v) => seed.deserialize(v),
                     None => seed.deserialize(self.add_generation_prompt.into_deserializer()),
@@ -458,7 +500,7 @@ impl ChatTemplate {
             }
         }
         struct CtxDe<'a> {
-            messages: &'a Value,
+            messages: MessagesRef<'a>,
             tools: &'a Value,
             add_generation_prompt: bool,
             kwargs: &'a Map<String, Value>,
@@ -501,6 +543,12 @@ impl ChatTemplate {
             .map_err(request_error)?;
         template.render(ctx).map_err(request_error)
     }
+}
+
+#[derive(Copy, Clone)]
+enum MessagesRef<'a> {
+    Val(&'a Value),
+    Slice(&'a [Value]),
 }
 
 #[cfg(test)]

@@ -21,7 +21,18 @@ pub(crate) struct PrepareCtx<T: CoreTokenizer + ControlSource + DetokSource> {
     pub(crate) literals: Vec<(String, String)>,
 }
 
-impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
+/// Zero-clone borrowed view over prompt/template/vision fields shared by `ServiceCore` and `PrepareCtx`.
+pub(crate) struct PrepareRef<'a, T: CoreTokenizer + ControlSource + DetokSource> {
+    pub(crate) tok: &'a T,
+    pub(crate) dialect: &'a dyn Dialect,
+    pub(crate) template: Option<&'a ChatTemplate>,
+    pub(crate) vision: Option<&'a Arc<Mutex<Vision>>>,
+    pub(crate) reasoning_effort: Option<&'a str>,
+    pub(crate) effort_end: bool,
+    pub(crate) literals: &'a [(String, String)],
+}
+
+impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareRef<'_, T> {
     pub(crate) fn thinking_on(&self, kwargs: &Map<String, Value>, force: bool) -> bool {
         let banned = matches!(kwargs.get("enable_thinking"), Some(Value::Bool(false)));
         if !banned {
@@ -50,13 +61,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
 
     pub(crate) fn thinking_kwargs(&self, kwargs: &Map<String, Value>) -> Result<Map<String, Value>, String> {
         let kwargs = self.minimal_off(kwargs);
-        if self.reasoning_effort.is_none()
-            || kwargs.contains_key("reasoning_effort")
-            || kwargs.contains_key("enable_thinking")
-        {
+        let Some(default) = self.reasoning_effort else {
+            return Ok(kwargs);
+        };
+        if kwargs.contains_key("reasoning_effort") || kwargs.contains_key("enable_thinking") {
             return Ok(kwargs);
         }
-        let default = self.reasoning_effort.as_ref().unwrap();
         let mut out = kwargs;
         for (key, value) in effort_kwargs_to_map(&json!(default))? {
             out.insert(key, value);
@@ -91,12 +101,10 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
                 .unwrap_or(false);
         let template = self
             .template
-            .as_ref()
             .ok_or_else(|| "a template is required to render a prompt".to_string())?;
-        let messages_value = Value::Array(messages.to_vec());
         let render = |add_generation_prompt: bool, kw: &Map<String, Value>| -> Result<String, String> {
             template
-                .render(&messages_value, tools, add_generation_prompt, kw)
+                .render_slice(messages, tools, add_generation_prompt, kw)
                 .map_err(|e| e.message)
         };
         if !self.effort_end || self.dialect.effort_turn().is_empty() || (!off && default_effort) {
@@ -133,10 +141,10 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
     ) -> Result<(String, Vec<(usize, usize)>, Vec<usize>), String> {
         let thinking = self.thinking_on(kwargs, false);
         let (messages, lead) = continued_reply(messages, thinking);
-        let (marked, marked_tools, changed) = mark_think_literals(&messages, tools, &self.literals);
+        let (marked, marked_tools, changed) = mark_think_literals(&messages, tools, self.literals);
         let mut prompt = self.render_prompt(&marked, marked_tools.as_ref(), kwargs)?;
         let mut plain = if changed {
-            let (unmarked, spans) = unmark_think_literals(&prompt, &self.literals);
+            let (unmarked, spans) = unmark_think_literals(&prompt, self.literals);
             prompt = unmarked;
             spans
         } else {
@@ -201,7 +209,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
                 if k == counts.len() {
                     return refuse_images("the prompt and its images do not match");
                 }
-                out.extend(self.dialect.image_ids(&self.tok, pad, counts[k] as usize));
+                out.extend(self.dialect.image_ids(self.tok, pad, counts[k] as usize));
                 k += 1;
             } else if t == pad {
                 out.extend(literal.iter().copied());
@@ -213,6 +221,132 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
             return refuse_images("the prompt and its images do not match");
         }
         Ok(out)
+    }
+
+    pub(crate) fn check_images(&self, messages: &[Value], images: &[Value]) -> Result<(), String> {
+        if self.vision.is_none() {
+            return refuse_images(
+                "this server was started without image input (--vision), so it cannot read images",
+            );
+        }
+        let system: Vec<Value> = messages
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+            .cloned()
+            .collect();
+        if !crate::frontend::images_of(&system).is_empty() {
+            return refuse_images("a system prompt cannot hold an image");
+        }
+        if !images.iter().all(crate::qwen4::is_truthy) {
+            return refuse_images(crate::image_source::IMAGE.usage);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_videos(&self, videos: &[Value]) -> Result<(), String> {
+        if self.vision.is_none() {
+            return refuse_images(
+                "this server was started without image input (--vision), so it cannot read videos",
+            );
+        }
+        if self.dialect.video_pad().is_empty() {
+            return refuse_images("this model reads no video");
+        }
+        for item in videos {
+            let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+            if role == "system" {
+                return refuse_images("a system prompt cannot hold a video");
+            }
+            if role == "tool" {
+                return refuse_images("a tool result cannot hold a video");
+            }
+            let has_source = item.get("source").map(crate::qwen4::is_truthy).unwrap_or(false);
+            if !has_source {
+                return refuse_images(crate::image_source::VIDEO.usage);
+            }
+            if let Some(fps) = item.get("fps").filter(|v| !v.is_null()) {
+                let bad = fps.is_boolean()
+                    || !fps.is_number()
+                    || !fps.as_f64().map(|v| v > 0.0 && v <= 60.0).unwrap_or(false);
+                if bad {
+                    return refuse_images(&format!(
+                        "a video's fps must be a number above 0 and at most 60, not {}",
+                        crate::qwen4::py_repr(fps)
+                    ));
+                }
+            }
+            if let Some(frames) = item.get("max_frames").filter(|v| !v.is_null()) {
+                let bad = frames.is_boolean()
+                    || !(frames.is_i64() || frames.is_u64())
+                    || !frames.as_i64().map(|v| v >= 4 && v <= 768).unwrap_or(false);
+                if bad {
+                    return refuse_images(&format!(
+                        "a video's max_frames must be a whole number from 4 to 768, not {}",
+                        crate::qwen4::py_repr(frames)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn video_state_check(&self) -> Result<(), String> {
+        let state = self
+            .vision
+            .and_then(|v| v.lock().ok().and_then(|g| g.video_state()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "off its encoder has not said whether it reads video".to_string());
+        if !state.starts_with("on") {
+            let reason: String = state.chars().skip(4).collect();
+            return refuse_images(&format!("this server cannot read video: {}", reason.trim()));
+        }
+        Ok(())
+    }
+}
+
+impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
+    pub(crate) fn as_ref(&self) -> PrepareRef<'_, T> {
+        PrepareRef {
+            tok: &self.tok,
+            dialect: &*self.dialect,
+            template: self.template.as_ref(),
+            vision: self.vision.as_ref(),
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            effort_end: self.effort_end,
+            literals: &self.literals,
+        }
+    }
+
+    pub(crate) fn thinking_on(&self, kwargs: &Map<String, Value>, force: bool) -> bool {
+        self.as_ref().thinking_on(kwargs, force)
+    }
+
+    pub(crate) fn thinking_kwargs(&self, kwargs: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        self.as_ref().thinking_kwargs(kwargs)
+    }
+
+    pub(crate) fn render_text(
+        &self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+    ) -> Result<(String, Vec<(usize, usize)>, Vec<usize>), String> {
+        self.as_ref().render_text(messages, tools, kwargs)
+    }
+
+    pub(crate) fn encode_prompt(
+        &self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        kwargs: &Map<String, Value>,
+        videos: Option<&[String]>,
+        force: Option<&str>,
+    ) -> Result<Vec<u32>, String> {
+        self.as_ref().encode_prompt(messages, tools, kwargs, videos, force)
+    }
+
+    pub(crate) fn expand_images(&self, ids: &[u32], counts: &[i64]) -> Result<Vec<u32>, String> {
+        self.as_ref().expand_images(ids, counts)
     }
 
     pub(crate) fn apply_template(&self, req: &Value) -> Result<String, String> {

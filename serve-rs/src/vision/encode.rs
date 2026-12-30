@@ -186,35 +186,32 @@ impl Vision {
         self.cache.iter().any(|(k, _)| k == key)
     }
 
-    /// The request's images, read under its policy and normalized, each source once. Called outside the request
-    /// turn, so a slow source holds up only its own request. `read` in `vision.py`.
-    pub fn read(
+    /// Normalize pre-fetched raw image bytes (each source once) against `raw_keys` and the cache,
+    /// returning one byte buffer per entry in `sources` and enforcing `IMAGE_REQUEST_BYTES`.
+    pub fn ingest_read_images(
         &mut self,
         sources: &[String],
-        allowed: Option<&ImageSources>,
+        raw_by_source: &HashMap<String, Vec<u8>>,
     ) -> Result<Vec<Vec<u8>>, String> {
         let mut seen: HashMap<String, Vec<u8>> = HashMap::new();
         let mut out: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
         let mut total = 0usize;
         for source in sources {
-            // Python's `isinstance(source, str)` guard always holds here: every request source is a string, and a
-            // repeated source is read once.
             if !seen.contains_key(source.as_str()) {
-                let raw = (self.load_image)(source.as_str(), allowed)?;
-                let rkey = cache_key(&raw);
+                let raw = raw_by_source
+                    .get(source.as_str())
+                    .ok_or_else(|| "an image place was not read".to_string())?;
+                let rkey = cache_key(raw);
                 let nkey = self.raw_keys.get(&rkey).map(str::to_string);
                 let hit = match &nkey {
                     Some(nk) => self.cache_has(nk) || self.named(nk, false).is_some(),
                     None => false,
                 };
                 let data = if hit {
-                    raw
+                    raw.clone()
                 } else {
-                    let data = (self.normalize)(&raw)?;
-                    // Python's `data is not raw` identity check: a pass-through normalize returns the same object,
-                    // so the raw-to-normalized map moves only when the bytes actually changed; content equality is
-                    // that check's Rust form.
-                    if data != raw {
+                    let data = (self.normalize)(raw)?;
+                    if data != *raw {
                         let nk = cache_key(&data);
                         self.raw_keys.set(rkey.clone(), nk);
                         self.raw_keys.trim();
@@ -228,13 +225,30 @@ impl Vision {
                         IMAGE_REQUEST_BYTES >> 20
                     ));
                 }
-                seen.insert(source.clone(), data.clone());
+                seen.insert(source.clone(), data);
             }
             let data = seen.get(source.as_str()).expect("the source was just read").clone();
             out.push(data.clone());
             crate::vision_debug::push_data(data);
         }
         Ok(out)
+    }
+
+    /// The request's images, read under its policy and normalized, each source once. Called outside the request
+    /// turn, so a slow source holds up only its own request. `read` in `vision.py`.
+    pub fn read(
+        &mut self,
+        sources: &[String],
+        allowed: Option<&ImageSources>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut raw_by_source: HashMap<String, Vec<u8>> = HashMap::new();
+        for source in sources {
+            if !raw_by_source.contains_key(source.as_str()) {
+                let raw = (self.load_image)(source.as_str(), allowed)?;
+                raw_by_source.insert(source.clone(), raw);
+            }
+        }
+        self.ingest_read_images(sources, &raw_by_source)
     }
 
     /// A video's bytes, read under the request's policy (VIDEO_MAX_BYTES at most). Decoding is the encoder's.

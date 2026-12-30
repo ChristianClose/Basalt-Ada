@@ -768,7 +768,7 @@ mod orchestration_tests {
 
     /// The `load_image` fake reading a source's own name as its bytes, as the tests' fakes do.
     fn fake_load_image(v: &mut Vision) {
-        v.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+        v.load_image = Arc::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
     }
 
     #[test]

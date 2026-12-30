@@ -58,7 +58,7 @@ pub enum ServiceItem {
     /// A logprob entry for a generated token: (channel, entry, call index when tool).
     Logprobs(Channel, LpEntry, Option<usize>),
     /// The engine's DONE facts: the stream ends here.
-    Done(DoneFacts),
+    Done(Box<DoneFacts>),
 }
 
 /// The logprob entries the emitter has collected but no delta has taken: the answer's, the thinking's

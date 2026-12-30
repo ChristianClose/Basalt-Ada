@@ -266,7 +266,7 @@ pub(super) fn url_name(source: &str) -> String {
         };
     }
     let rstripped: String = path.trim_end_matches(|c| c == '\\' || c == '/').to_string();
-    let last = rstripped.split(['\\', '/']).last().unwrap_or("");
+    let last = rstripped.split(['\\', '/']).next_back().unwrap_or("");
     if last.is_empty() {
         "document".to_string()
     } else {
