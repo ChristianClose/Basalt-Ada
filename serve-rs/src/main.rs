@@ -461,12 +461,13 @@ async fn main() {
                         std::process::exit(2);
                     }
                 };
+                let sampling_defaults = sampling_defaults_for(&model);
                 let core = service_core::ServiceCore::new(
                     Arc::new(eng.clone()),
                     tokenizer.clone(),
                     dialect,
                     &model.model_name,
-                    None,
+                    Some(sampling_defaults),
                 )
                 // Python's server.py:471-473: `Service(..., Lazy(lambda:
                 // dialect.template(template)))` — the service renders the model's chat template.
@@ -987,6 +988,21 @@ fn public_path(path: &str) -> bool {
             | "/redoc"
     ) || path.starts_with("/fonts/")
         || path.starts_with("/web/")
+}
+
+/// Python's server.py:404: `sampling_defaults = {**sampling_defaults_from_config(cfg),
+/// **a.sampling_launch}` — the model file's `sampling` block, which the service then applies to the
+/// fields a request leaves out (`ServiceCore::with_defaults`, service.py:73). A bad value refuses the
+/// start, as Python's `SystemExit` does. The launch flags that would override these are part of the
+/// launch-option port and are not clap flags yet, so this is the config half of that line only.
+fn sampling_defaults_for(model: &config::ConfiguredModel) -> Map<String, Value> {
+    match config::sampling_defaults_of(&model.sampling) {
+        Ok(defaults) => defaults,
+        Err(e) => {
+            eprintln!("[server] error: {}: {e}", model.model_name);
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Print each model's full engine command line (used by `--print-engine-args`).
@@ -2339,6 +2355,55 @@ mod tests {
         })
     }
 
+    /// **Review item 6: a model's `sampling` block reaches the requests it serves.** The whole
+    /// defaults machinery existed here — `ServiceCore::new` takes them, `with_defaults` applies them,
+    /// and the `/props` route reports them — but the start passed `None`, so the map was always empty
+    /// and `with_defaults` returned the request untouched. Python builds them at server.py:404 from
+    /// the entry's `sampling` block. This drives the same function the start calls and then the
+    /// service it feeds.
+    #[test]
+    fn a_models_sampling_block_becomes_the_generation_defaults_it_serves() {
+        let config = config::from_text(
+            r#"{ "models": [ { "model": "/srv/q.basalt",
+                              "sampling": { "temperature": 0.7, "top_k": 40, "seed": 5,
+                                            "repetition_penalty": 1.1 } } ] }"#,
+            std::path::Path::new("/srv"),
+        )
+        .expect("the config parses");
+        let model = &config.models[0];
+        let defaults = sampling_defaults_for(model);
+        let expected: Map<String, Value> = serde_json::from_value(json!({
+            "temperature": 0.7, "top_k": 40, "seed": 5, "repetition_penalty": 1.1
+        }))
+        .expect("the expected defaults are an object");
+        assert_eq!(
+            defaults, expected,
+            "the block's values become the defaults, each key checked"
+        );
+
+        let core = service_core::ServiceCore::new(
+            Arc::new(RowEngine { max_context: 4096, alive: Some(true) }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "q",
+            Some(defaults),
+        );
+        // A request that leaves the fields out inherits them.
+        assert_eq!(
+            core.with_defaults(Some(&json!({ "max_tokens": 8 }))),
+            json!({ "max_tokens": 8, "temperature": 0.7, "top_k": 40, "seed": 5,
+                    "repetition_penalty": 1.1 }),
+            "the request's own fields win, the rest come from the model"
+        );
+        // A greedy request takes no default penalty (service_core.py:488-489): its own penalties
+        // stay, the preset's would still move its argmax.
+        assert_eq!(
+            core.with_defaults(Some(&json!({ "temperature": 0 }))),
+            json!({ "temperature": 0, "top_k": 40, "seed": 5 }),
+            "a greedy request drops the default penalties"
+        );
+    }
+
     /// A state whose one service carries the real qwen chat template, the sampling defaults
     /// `test_answer_now.py` sets on `svc`, and `engine` — the `/props` shape production builds.
     fn state_with_props_service(
@@ -3500,6 +3565,7 @@ mod tests {
             gpu: None,
             vision: None,
             engine_entries: Map::new(),
+            sampling: Map::new(),
         };
         // A pack carrying its own template: the service renders that one.
         let dir = std::env::temp_dir().join("basalt_rs_main_chat_template_test");

@@ -63,6 +63,9 @@ pub struct ConfiguredModel {
     pub vision: Option<String>,
     /// The entry's engine-scoped keys, in config order, with the server-side keys removed.
     pub engine_entries: Map<String, Value>,
+    /// The entry's `sampling` block: the model's generation defaults, for the fields a request
+    /// leaves out (Python's `cfg["sampling"]`, read at server.py:404). Empty when the entry sets none.
+    pub sampling: Map<String, Value>,
 }
 
 /// A parsed `basalt_config.json`.
@@ -446,6 +449,14 @@ pub fn from_text(raw: &str, config_dir: &Path) -> Result<Config, String> {
             .or_else(|| pack.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "basalt".to_string());
 
+        // The entry's `sampling` block, read before the loop below consumes `obj`: the model's
+        // generation defaults, which the service applies to the fields a request leaves out.
+        let sampling = obj
+            .get("sampling")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
         // Engine-scoped keys: everything except the server-side / specially-handled ones. Rebuilt by filtering
         // in document order rather than clone-and-remove, because `Map::remove` is a swap-remove that reorders
         // the surviving keys; iterating in order keeps the engine flags in config order, as the Python server
@@ -464,6 +475,7 @@ pub fn from_text(raw: &str, config_dir: &Path) -> Result<Config, String> {
             gpu: obj.get(KEY_GPU).and_then(scalar_to_word),
             vision: obj.get(KEY_VISION).and_then(Value::as_str).map(str::to_string),
             engine_entries,
+            sampling,
         });
     }
 
@@ -830,13 +842,19 @@ pub fn sampling_items(effective: &Map<String, Value>) -> Vec<String> {
 /// Python's `config.sampling_defaults_from_config`: the model file's sampling defaults (its `sampling` block) —
 /// defaults for fields a request omits. A bad value refuses to start; unknown keys are named and ignored. `Err` is
 /// the message the start aborts on (Python's `SystemExit`).
-#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this reads the model file's sampling block.
+#[allow(dead_code)] // staged: the entry-map form the launch-option port calls once the --temperature-class flags exist; the start reads the block it carries directly.
 pub fn sampling_defaults_from_config(cfg: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    match cfg.get("sampling").and_then(|v| v.as_object()) {
+        Some(items) => sampling_defaults_of(items),
+        None => Ok(Map::new()),
+    }
+}
+
+/// The same check over a model entry's `sampling` block on its own. `ConfiguredModel` carries the
+/// block rather than the whole entry, so the start reads its defaults through this (Python's
+/// `sampling_defaults_from_config(cfg)` at server.py:404, whose `cfg` is the entry).
+pub fn sampling_defaults_of(items: &Map<String, Value>) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
-    let items = match cfg.get("sampling").and_then(|v| v.as_object()) {
-        Some(items) => items,
-        None => return Ok(out),
-    };
     for (key, value) in items {
         // `value is None or (key == "top_k" and value == 0)`: a top_k of 0 means no cut, so it is left out.
         if value.is_null() || (key == "top_k" && value.as_f64() == Some(0.0)) {
