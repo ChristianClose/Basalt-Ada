@@ -61,21 +61,23 @@ pub(super) fn token_to_bytes(token: &str, is_special: bool) -> Vec<u8> {
     raw
 }
 
+struct TokenizerInner {
+    /// Concatenated bytes of every token; token `i` is `bytes[starts[i]..starts[i+1]]`.
+    bytes: Vec<u8>,
+    /// Start offset of each token, one past the end; `starts.len() == vocab_size + 1`.
+    starts: Vec<u32>,
+    /// The encode half (merge table + pre-tokenizer + special-token alternations). `None` for the decode-only
+    /// tokenizer `from_vocab` builds; Python's `Tokenizer` carries both halves in one object.
+    encoder: Option<Encoder>,
+}
+
 /// A loaded vocabulary: every token's bytes, precomputed and laid out in one contiguous
 /// buffer so decoding is a sequence of memcpy plus a single UTF-8 decode.
 ///
-/// `Clone` shares the loaded state (the `Arc`-ed compiled regexes); the `ServiceCore`'s `CoreTokenizer`
-/// bound requires it, and a clone is how a model's tokenizer is handed to its service.
+/// `Clone` is an O(1) `Arc` bump sharing both the decode tables and the compiled encoder/cache across
+/// replicas and lock-free `PrepareCtx` snapshots.
 #[derive(Clone)]
-pub struct Tokenizer {
-    /// Concatenated bytes of every token; token `i` is `bytes[starts[i]..starts[i+1]]`.
-    pub(super) bytes: Vec<u8>,
-    /// Start offset of each token, one past the end; `starts.len() == vocab_size + 1`.
-    pub(super) starts: Vec<u32>,
-    /// The encode half (merge table + pre-tokenizer + special-token alternations). `None` for the decode-only
-    /// tokenizer `from_vocab` builds; Python's `Tokenizer` carries both halves in one object.
-    pub(super) encoder: Option<Encoder>,
-}
+pub struct Tokenizer(Arc<TokenizerInner>);
 
 impl Tokenizer {
     /// Loads the tokenizer (decode + encode) from a pack's `tokenizer/` sections.
@@ -134,11 +136,11 @@ impl Tokenizer {
     /// `from_full` for one.
     pub fn from_vocab(vocab: HashMap<String, u32>, token_types: Vec<u8>) -> Self {
         let (bytes, starts) = Self::decode_buffers(&vocab, &token_types);
-        Tokenizer {
+        Tokenizer(Arc::new(TokenizerInner {
             bytes,
             starts,
             encoder: None,
-        }
+        }))
     }
 
     /// Builds the FULL tokenizer — decode plus the encoder — from a vocabulary, the merge table, the token types
@@ -151,18 +153,18 @@ impl Tokenizer {
     ) -> Result<Self, String> {
         let (bytes, starts) = Self::decode_buffers(&vocab, &token_types);
         let encoder = Encoder::new(&vocab, merges, &token_types, pre)?;
-        Ok(Tokenizer {
+        Ok(Tokenizer(Arc::new(TokenizerInner {
             bytes,
             starts,
             encoder: Some(encoder),
-        })
+        })))
     }
 
     /// The bytes of one token.
     pub fn token_bytes(&self, id: u32) -> &[u8] {
-        let start = self.starts.get(id as usize).copied().unwrap_or(0) as usize;
-        let end = self.starts.get(id as usize + 1).copied().unwrap_or(start as u32) as usize;
-        &self.bytes[start..end]
+        let start = self.0.starts.get(id as usize).copied().unwrap_or(0) as usize;
+        let end = self.0.starts.get(id as usize + 1).copied().unwrap_or(start as u32) as usize;
+        &self.0.bytes[start..end]
     }
 
     /// Decodes a run of token ids to text, replacing invalid UTF-8 (matching Python's
@@ -177,7 +179,7 @@ impl Tokenizer {
 
     /// The number of tokens in the vocabulary.
     pub fn vocab_size(&self) -> usize {
-        self.starts.len() - 1
+        self.0.starts.len() - 1
     }
 
     /// Tokenizes `text` (Python's `Tokenizer.encode`). `parse_special` governs only type-3 CONTROL literals;
@@ -191,7 +193,8 @@ impl Tokenizer {
         plain: &[(usize, usize)],
         cuts: &[usize],
     ) -> Result<Vec<u32>, String> {
-        self.encoder
+        self.0
+            .encoder
             .as_ref()
             .ok_or("tokenizer has no encoder; build it with from_pack/from_full")?
             .encode(text, parse_special, plain, cuts)
@@ -200,13 +203,8 @@ impl Tokenizer {
 
 impl crate::text::ControlSource for Tokenizer {
     fn control_literals(&self) -> Vec<String> {
-        // Python: `[s for s in tok.special_tokens if s and tok.encode(s, parse_special=False) !=
-        // tok.encode(s, parse_special=True)]`. `special_tokens` is the type 3+4 map; walk it in id order
-        // (Python's dict insertion order is ascending id) and keep the literals whose `parse_special`
-        // changes the encoding — the type-3 CONTROL tokens (type-4 USER_DEFINED ones match either way and
-        // drop out). A tokenizer built without a merge table has no special tokens to read.
-        let mut specials: Vec<(u32, String)> = match &self.encoder {
-            Some(e) => e.special_tokens.iter().map(|(t, &i)| (i, t.clone())).collect(),
+        let mut specials: Vec<(u32, String)> = match &self.0.encoder {
+            Some(e) => e.special_tokens().iter().map(|(t, &i)| (i, t.clone())).collect(),
             None => return Vec::new(),
         };
         specials.sort_by_key(|&(i, _)| i);

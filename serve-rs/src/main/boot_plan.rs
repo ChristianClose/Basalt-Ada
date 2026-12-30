@@ -35,6 +35,7 @@ pub(crate) struct BootShared {
     pub(crate) pricing_cli: std::collections::HashSet<String>,
     pub(crate) totals_base: Option<String>,
     pub(crate) totals_reset: bool,
+    pub(crate) tokenizers: Vec<Arc<tokenizer::Tokenizer>>,
 }
 
 pub(crate) type JobSpec = (
@@ -411,9 +412,8 @@ pub(crate) fn plan_model_boot(
                 ));
             }
         }
-        // Python's build_model loads the model's tokenizer per replica (server.py:447-455); the
-        // replicas share one pack, so it loads once here and clones into each service.
-        let tokenizer = load_tokenizer(&model);
+        // Reuse the tokenizer loaded at startup (O(1) Arc clone sharing the warm piece_cache).
+        let tokenizer = (*ctx.tokenizers[index]).clone();
         // server.py:489 — a numbered sidecar's card, which the pool's placement reads; every
         // replica of one model carries the same one.
         let vision_card = config::vision_card_of(&model).map(|card| card as i64);

@@ -145,6 +145,21 @@ mod tests {
         assert_eq!(bpe_heap("abcd", &ranks), vec!["ab".to_string(), "cd".to_string()]);
     }
 
+    #[test]
+    fn bpe_symbols_collapses_chained_merges_above_heap_min() {
+        let alphabet: Vec<String> = (0x100..0x100 + 80)
+            .map(|c| char::from_u32(c).unwrap().to_string())
+            .collect();
+        let mut merge_pairs = Vec::new();
+        let mut prefix = alphabet[0].clone();
+        for sym in &alphabet[1..] {
+            merge_pairs.push((prefix.clone(), sym.clone()));
+            prefix.push_str(sym);
+        }
+        let ranks = MergeRanks::interned(merge_pairs);
+        assert_eq!(bpe_symbols(&alphabet, &ranks), vec![prefix]);
+    }
+
     /// The rank lookups in the BPE hot path must not allocate. The old
     /// `HashMap<(String, String), usize>` table forced two `String`s per lookup, and
     /// `bpe_scan`'s scan makes that O(n^2) per word: a 200-symbol word with no merges

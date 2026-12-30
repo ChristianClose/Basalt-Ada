@@ -3,24 +3,19 @@ use super::*;
 
 // ------------------------------------------------------------------ the encoder
 
-/// The encode half of the tokenizer: the merge table, the special-token alternations and the pre-tokenizer,
-/// turning text into token ids. Python's `Tokenizer` encode side (`encode` / `_encode_matching` / `_encode_run` /
-/// `_encode_plain` / `_spm_symbols` / `_bpe` / `_alt`); the decode half lives on `Tokenizer`.
-///
-/// `Clone` (manual, below) shares the compiled state; the two regex alternations are `Arc`-ed because
-/// `regex::Regex` is not `Clone`, and the `CoreTokenizer` bound the `ServiceCore`'s tokenizer needs
-/// requires `Clone`.
-pub struct Encoder {
+pub(super) struct EncoderInner {
     /// token -> id.
     pub(super) ids: HashMap<String, u32>,
     /// merge pair -> rank, interned so the BPE hot path allocates nothing per lookup.
     pub(super) ranks: MergeRanks,
+    /// interned MergeRanks symbol id -> vocabulary token id (populated when the merged symbol is in vocab).
+    pub(super) sym_vocab: Vec<Option<u32>>,
     /// type 3/4 token -> id.
     pub(super) special_tokens: HashMap<String, u32>,
     /// The type-4 (USER_DEFINED) alternation — matches with or without parse_special.
-    pub(super) always_re: Option<Arc<Regex>>,
+    pub(super) always_re: Option<Regex>,
     /// The type 3+4 (CONTROL + USER_DEFINED) alternation — matches only with parse_special.
-    pub(super) special_re: Option<Arc<Regex>>,
+    pub(super) special_re: Option<Regex>,
     /// Python's `self.ignore_merges` (`pre in IGNORE_MERGES`): a piece that is a whole vocabulary entry is
     /// that token, not BPE-ed.
     pub(super) ignore_merges: bool,
@@ -31,30 +26,15 @@ pub struct Encoder {
     /// SentencePiece one-character entries (byte-alphabet spellings).
     pub(super) chars: HashSet<String>,
     pub(super) pre_tok: PreTokenizer,
-    /// piece -> ids, bounded (Python's `_piece_ids`). A `Mutex` (not `RefCell`) because the `Tokenizer` is shared
-    /// across threads; it stands in for Python's GIL-guarded dict.
-    pub(super) piece_cache: Mutex<HashMap<String, Vec<u32>>>,
+    /// piece -> ids, bounded (Python's `_piece_ids`). `RwLock` allows batch read-lock lookups in
+    /// `encode_plain` with one lock acquisition per run instead of one `Mutex` lock per piece.
+    pub(super) piece_cache: RwLock<HashMap<String, Vec<u32>>>,
 }
 
-impl Clone for Encoder {
-    /// Clones the compiled state. The piece cache starts empty: it is a per-encoder memoisation, `Mutex` is
-    /// not `Clone`, and a clone need not inherit the original's cached entries.
-    fn clone(&self) -> Self {
-        Self {
-            ids: self.ids.clone(),
-            ranks: self.ranks.clone(),
-            special_tokens: self.special_tokens.clone(),
-            always_re: self.always_re.clone(),
-            special_re: self.special_re.clone(),
-            ignore_merges: self.ignore_merges,
-            sentencepiece: self.sentencepiece,
-            byte_tokens: self.byte_tokens.clone(),
-            chars: self.chars.clone(),
-            pre_tok: self.pre_tok.clone(),
-            piece_cache: Mutex::new(HashMap::new()),
-        }
-    }
-}
+/// The encode half of the tokenizer: the merge table, the special-token alternations and the pre-tokenizer,
+/// turning text into token ids. `Clone` is an O(1) `Arc` bump sharing the warm `piece_cache`.
+#[derive(Clone)]
+pub struct Encoder(Arc<EncoderInner>);
 
 impl Encoder {
     /// Builds the encoder from a vocabulary ({token: id}), the merge table, the token types and the `pre` name.
@@ -82,6 +62,11 @@ impl Encoder {
             merge_pairs.push((left.to_string(), right.to_string()));
         }
         let ranks = MergeRanks::interned(merge_pairs);
+        let sym_vocab: Vec<Option<u32>> = ranks
+            .id_syms
+            .iter()
+            .map(|sym| ids.get(sym).copied())
+            .collect();
 
         let pre_tok = PreTokenizer::for_pre(pre)?;
         let ignore_merges = ignores_merges(pre);
@@ -119,8 +104,7 @@ impl Encoder {
         }
 
         // Literals matched directly instead of through BPE: type 4 (USER_DEFINED) always matches, type 3
-        // (CONTROL) only when parse_special is set. Python's `special_tokens` / `always` / `_always_re` /
-        // `_special_re`.
+        // (CONTROL) only when parse_special is set.
         let mut special_tokens: HashMap<String, u32> = HashMap::new();
         for (token, &id) in vocab {
             let ty = token_types.get(id as usize).copied().unwrap_or(0);
@@ -133,13 +117,14 @@ impl Encoder {
             .filter(|&(_, &i)| token_types.get(i as usize).copied() == Some(TYPE_USER_DEFINED))
             .map(|(t, _)| t.clone())
             .collect();
-        let always_re = build_alt(&always)?.map(Arc::new);
+        let always_re = build_alt(&always)?;
         let special_literals: Vec<String> = special_tokens.keys().cloned().collect();
-        let special_re = build_alt(&special_literals)?.map(Arc::new);
+        let special_re = build_alt(&special_literals)?;
 
-        Ok(Self {
+        Ok(Self(Arc::new(EncoderInner {
             ids,
             ranks,
+            sym_vocab,
             special_tokens,
             always_re,
             special_re,
@@ -148,8 +133,12 @@ impl Encoder {
             byte_tokens,
             chars,
             pre_tok,
-            piece_cache: Mutex::new(HashMap::new()),
-        })
+            piece_cache: RwLock::new(HashMap::new()),
+        })))
+    }
+
+    pub(super) fn special_tokens(&self) -> &HashMap<String, u32> {
+        &self.0.special_tokens
     }
 
     /// Python's `Tokenizer.encode`: `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED
@@ -164,17 +153,16 @@ impl Encoder {
         cuts: &[usize],
     ) -> Result<Vec<u32>, String> {
         let pat = if parse_special {
-            self.special_re.as_deref()
+            self.0.special_re.as_ref()
         } else {
-            self.always_re.as_deref()
+            self.0.always_re.as_ref()
         };
         self.encode_matching(text, pat, plain, cuts)
     }
 
     /// Python's `Tokenizer._encode_matching`: emit literal `pat` matches as single tokens and BPE the rest. The
     /// split is on raw text; matches inside a `plain` span are left to the text around them; the text between two
-    /// `cuts` is pre-tokenized on its own. Python's character offsets for `plain`/`cuts` are converted to Rust
-    /// byte offsets here so the `text[a..b]` slicing stays exact.
+    /// `cuts` is pre-tokenized on its own.
     pub(super) fn encode_matching(
         &self,
         text: &str,
@@ -182,35 +170,40 @@ impl Encoder {
         plain: &[(usize, usize)],
         cuts: &[usize],
     ) -> Result<Vec<u32>, String> {
-        // character offset -> byte offset: bounds[k] is the byte offset of character k, bounds[n_chars] is len.
-        let bounds: Vec<usize> = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .chain(std::iter::once(text.len()))
-            .collect();
-        let n_chars = text.chars().count();
-        let char_to_byte = |k: usize| bounds[k.min(n_chars)];
+        let (cuts_b, spans): (Vec<usize>, Vec<(usize, usize)>) =
+            if plain.is_empty() && cuts.is_empty() {
+                (Vec::new(), Vec::new())
+            } else {
+                // Single pass character offset -> byte offset table only when plain or cuts are non-empty.
+                let bounds: Vec<usize> = text
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+                let n_chars = bounds.len() - 1;
+                let char_to_byte = |k: usize| bounds[k.min(n_chars)];
 
-        let mut cuts_b: Vec<usize> = cuts.iter().map(|&k| char_to_byte(k)).collect();
-        cuts_b.sort();
+                let mut cuts_b: Vec<usize> = cuts.iter().map(|&k| char_to_byte(k)).collect();
+                cuts_b.sort();
 
-        // Merge the plain spans (Python's overlapping-span merge), in byte offsets.
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        let mut filtered: Vec<(usize, usize)> =
-            plain.iter().filter(|&&(a, b)| a < b).copied().collect();
-        filtered.sort();
-        for (a, b) in filtered {
-            let (a, b) = (char_to_byte(a), char_to_byte(b));
-            if let Some(last) = spans.last_mut() {
-                if a <= last.1 {
-                    if b > last.1 {
-                        last.1 = b;
+                let mut spans: Vec<(usize, usize)> = Vec::new();
+                let mut filtered: Vec<(usize, usize)> =
+                    plain.iter().filter(|&&(a, b)| a < b).copied().collect();
+                filtered.sort();
+                for (a, b) in filtered {
+                    let (a, b) = (char_to_byte(a), char_to_byte(b));
+                    if let Some(last) = spans.last_mut() {
+                        if a <= last.1 {
+                            if b > last.1 {
+                                last.1 = b;
+                            }
+                            continue;
+                        }
                     }
-                    continue;
+                    spans.push((a, b));
                 }
-            }
-            spans.push((a, b));
-        }
+                (cuts_b, spans)
+            };
 
         let pat = match pat {
             Some(p) => p,
@@ -235,6 +228,7 @@ impl Encoder {
                 out.extend(self.encode_run(text, pos, start, &cuts_b)?);
             }
             let id = self
+                .0
                 .special_tokens
                 .get(m.as_str())
                 .copied()
@@ -268,33 +262,36 @@ impl Encoder {
     }
 
     /// Python's `Tokenizer._encode_plain`: BPE each pre-tokenized piece, reusing a repeated piece's ids from the
-    /// bounded cache instead of merging again (the same ids, since a piece's ids depend on the piece alone).
+    /// bounded cache under a single read lock per run and batch-inserting cache misses under one write lock.
     pub(super) fn encode_plain(&self, text: &str) -> Result<Vec<u32>, String> {
-        let mut out: Vec<u32> = Vec::new();
-        for piece in self.pre_tok.split(text) {
-            let cached = self
-                .piece_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(piece)
-                .cloned();
-            let got = match cached {
-                Some(g) => g,
-                None => {
+        let pieces = self.0.pre_tok.split(text);
+        if pieces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<u32> = Vec::with_capacity(pieces.len());
+        let mut misses: Vec<(&str, Vec<u32>)> = Vec::new();
+        {
+            let cache = self.0.piece_cache.read().unwrap_or_else(|e| e.into_inner());
+            for &piece in &pieces {
+                if let Some(got) = cache.get(piece) {
+                    out.extend_from_slice(got);
+                } else {
                     let got = self.piece_ids(piece)?;
+                    out.extend_from_slice(&got);
                     if piece.chars().count() <= PIECE_CACHE_CHARS {
-                        let mut cache = self
-                            .piece_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if cache.len() < PIECE_CACHE_MAX {
-                            cache.insert(piece.to_string(), got.clone());
-                        }
+                        misses.push((piece, got));
                     }
-                    got
                 }
-            };
-            out.extend(got);
+            }
+        }
+        if !misses.is_empty() {
+            let mut cache = self.0.piece_cache.write().unwrap_or_else(|e| e.into_inner());
+            for (piece, got) in misses {
+                if cache.len() >= PIECE_CACHE_MAX {
+                    break;
+                }
+                cache.entry(piece.to_string()).or_insert(got);
+            }
         }
         Ok(out)
     }
@@ -302,29 +299,58 @@ impl Encoder {
     /// The ids for one pre-tokenized piece — the cache-miss half of `encode_plain`.
     pub(super) fn piece_ids(&self, piece: &str) -> Result<Vec<u32>, String> {
         let mut got: Vec<u32> = Vec::new();
-        if self.sentencepiece {
-            for tok in bpe_symbols(&self.spm_symbols(piece), &self.ranks) {
-                got.push(self.lookup(&tok)?);
+        if self.0.sentencepiece {
+            let spm = self.spm_symbols(piece);
+            let slices: Vec<&str> = spm.iter().map(String::as_str).collect();
+            let parts = if slices.len() > HEAP_MIN {
+                bpe_heap_ids(&slices, &self.0.ranks)
+            } else {
+                bpe_scan_ids(&slices, &self.0.ranks)
+            };
+            got.reserve(parts.len());
+            for (sym_id, idx) in parts {
+                got.push(self.resolve_part(sym_id, slices[idx])?);
             }
             return Ok(got);
         }
         let mapped: String = piece.bytes().map(byte_to_unicode).collect();
-        let whole = if self.ignore_merges {
-            self.ids.get(&mapped).copied()
+        let whole = if self.0.ignore_merges {
+            self.0.ids.get(&mapped).copied()
         } else {
             None
         };
         if let Some(w) = whole {
-            if !self.special_tokens.contains_key(&mapped) {
+            if !self.0.special_tokens.contains_key(&mapped) {
                 got.push(w);
             }
         }
         if got.is_empty() {
-            for tok in bpe_word(&mapped, &self.ranks) {
-                got.push(self.lookup(&tok)?);
+            let slices = char_slices(&mapped);
+            let parts = if slices.len() > HEAP_MIN {
+                bpe_heap_ids(&slices, &self.0.ranks)
+            } else {
+                bpe_scan_ids(&slices, &self.0.ranks)
+            };
+            got.reserve(parts.len());
+            for (sym_id, idx) in parts {
+                got.push(self.resolve_part(sym_id, slices[idx])?);
             }
         }
         Ok(got)
+    }
+
+    #[inline]
+    fn resolve_part(&self, sym_id: u32, raw: &str) -> Result<u32, String> {
+        if sym_id != UNINTERNED {
+            if let Some(id) = self.0.sym_vocab[sym_id as usize] {
+                return Ok(id);
+            }
+            return Err(format!(
+                "BPE produced a token outside the vocabulary: {:?}",
+                self.0.ranks.id_syms[sym_id as usize]
+            ));
+        }
+        self.lookup(raw)
     }
 
     /// Python's `Tokenizer._spm_symbols`: the SentencePiece byte-fallback symbols for one piece — the `▁` (U+2581)
@@ -338,12 +364,11 @@ impl Encoder {
             let mut buf = [0u8; 4];
             let raw = c.encode_utf8(&mut buf).as_bytes();
             let spelled: String = raw.iter().map(|&b| byte_to_unicode(b)).collect();
-            if self.chars.contains(&spelled) {
+            if self.0.chars.contains(&spelled) {
                 out.push(spelled);
             } else {
                 for &b in raw {
-                    // Every byte has a fallback token (the 256-entry check in `new`), so this is total.
-                    if let Some(t) = self.byte_tokens.get(&b) {
+                    if let Some(t) = self.0.byte_tokens.get(&b) {
                         out.push(t.clone());
                     }
                 }
@@ -354,7 +379,8 @@ impl Encoder {
 
     /// The id for one BPE-produced symbol, or the vocabulary-miss error Python's `self.ids[tok]` raises.
     pub(super) fn lookup(&self, tok: &str) -> Result<u32, String> {
-        self.ids
+        self.0
+            .ids
             .get(tok)
             .copied()
             .ok_or_else(|| format!("BPE produced a token outside the vocabulary: {tok:?}"))

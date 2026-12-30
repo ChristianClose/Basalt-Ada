@@ -502,6 +502,7 @@ pub(crate) async fn run_server() {
         pricing_cli,
         totals_base,
         totals_reset,
+        tokenizers: tokenizers.clone(),
     };
     let boot = async move {
         if !boot_shared.banner_shared_line.0.is_empty() {

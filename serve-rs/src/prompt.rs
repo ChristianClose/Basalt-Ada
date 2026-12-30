@@ -130,40 +130,47 @@ impl PromptText {
         ids
     }
 
-    /// Python slice-bound normalization of a character offset: clamp into `[0, n]`, a negative
-    /// counting back from the end. Mirrors the `norm` mapping in `PromptText._byte_offsets`.
-    fn normalize_point(&self, p: i64) -> usize {
-        let n = self.body.chars().count() as i64;
-        if p >= 0 && p <= n {
-            p as usize
-        } else if p > n {
-            n as usize
-        } else {
-            (n + p).max(0) as usize
-        }
-    }
-
-    /// The byte offset of the `char_pos`-th character of `body` (== `char_pos` for ASCII, the
-    /// number of bytes in the first `char_pos` characters otherwise).
-    fn char_to_byte(&self, char_pos: usize) -> usize {
-        if self.body.is_ascii() {
-            return char_pos;
-        }
-        self.body
-            .char_indices()
-            .nth(char_pos)
-            .map(|(byte, _)| byte)
-            .unwrap_or(self.body.len())
-    }
-
     /// Character offsets of the body (normalized like slice bounds) mapped to their byte offsets in
-    /// the UTF-8 text, one per input point, in order. Mirrors `PromptText._byte_offsets`.
+    /// the UTF-8 text, one per input point, in order, in a single linear pass.
     fn byte_offsets(&self, points: &[i64]) -> Vec<usize> {
-        let normalized: Vec<usize> = points.iter().map(|&p| self.normalize_point(p)).collect();
-        if self.body.is_ascii() {
-            return normalized;
+        if points.is_empty() {
+            return Vec::new();
         }
-        normalized.iter().map(|&c| self.char_to_byte(c)).collect()
+        if self.body.is_ascii() {
+            let n = self.body.len() as i64;
+            return points
+                .iter()
+                .map(|&p| {
+                    if p >= 0 && p <= n {
+                        p as usize
+                    } else if p > n {
+                        n as usize
+                    } else {
+                        (n + p).max(0) as usize
+                    }
+                })
+                .collect();
+        }
+        let bounds: Vec<usize> = self
+            .body
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(self.body.len()))
+            .collect();
+        let n = (bounds.len() - 1) as i64;
+        points
+            .iter()
+            .map(|&p| {
+                let c = if p >= 0 && p <= n {
+                    p as usize
+                } else if p > n {
+                    n as usize
+                } else {
+                    (n + p).max(0) as usize
+                };
+                bounds[c]
+            })
+            .collect()
     }
 
     /// The plain spans as byte offsets into the UTF-8 text. Mirrors `PromptText.byte_spans`.
