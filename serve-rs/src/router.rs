@@ -1468,6 +1468,13 @@ impl Router {
         Ok(())
     }
 
+    /// Whether this router carries a model cache (Python's `router.cache is not None`). The park
+    /// guard (`start_guard`) only runs when one exists; the constructor's `cache_mib` and
+    /// [`Self::set_cache`] are what create it.
+    pub fn has_cache(&self) -> bool {
+        self.park.lock().unwrap().cache.is_some()
+    }
+
     /// The first model, shown while none is loaded; ServerStarting before one is registered
     /// (Python's `front`).
     pub fn front(&self) -> Result<Arc<dyn RouterUnit>, ServerFailure> {
@@ -5711,6 +5718,48 @@ mod tests {
         assert_eq!(parked(&h), vec!["B".to_string()]);
         // The prune only clears the books: the dead engine is not ended again.
         assert_eq!(a.evict_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn the_park_guard_is_started_only_when_a_model_cache_exists() {
+        // server.py:817's `if router.cache is not None` gate: main() starts the park guard only for
+        // a router that carries a cache. A default router (cache_mib 0) carries none, so the guard
+        // stays dormant; a configured budget is what creates one.
+        let plain = Router::new(vec![], RouterConfig::default()).unwrap();
+        assert!(!plain.has_cache());
+        let cached = Router::new(
+            vec![],
+            RouterConfig {
+                cache_mib: 10_000,
+                ..RouterConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(cached.has_cache());
+    }
+
+    #[test]
+    fn the_park_guard_thread_ends_a_parked_model_under_the_floor() {
+        // server.py:818 starts `start_guard`, whose detached thread runs `guard_once` every
+        // GUARD_BEAT_S. Confirm the thread ends the least recently used parked model on its own,
+        // with no hand call to `guard_once` — the loop item 9 wires into main().
+        let a = fake("A");
+        let config = RouterConfig {
+            cache_mib: 10_000,
+            ram_floor_mib: 3072,
+            ..RouterConfig::default()
+        };
+        let h = harness(&[a.clone()], config);
+        park_entries(&h, &[("A", 3000)]);
+        h.router.set_ram_reader(Arc::new(|| Some(1000)));
+        assert!(h.router.has_cache());
+        h.router.start_guard();
+        // The thread's first beat lands GUARD_BEAT_S (2 s) after it starts; poll for the eviction.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while a.evict_count.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(a.evict_count.load(Ordering::Relaxed), 1);
     }
 
     #[test]

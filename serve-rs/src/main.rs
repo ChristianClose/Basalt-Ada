@@ -503,6 +503,14 @@ async fn main() {
     // mirrored onto the engines — the services' reports read it through `set_telemetry`.
     router.start_telemetry();
 
+    // server.py:817-818's `if router.cache is not None: router.start_guard()`: keep the machine's
+    // RAM above the floor while models are parked. The cache only exists when a model-cache budget
+    // was configured, so this stays dormant until one is — exactly as Python is without
+    // --model-cache-mib (the router's config lands with the `--model-cache-mib` flag itself).
+    if router.has_cache() {
+        router.start_guard();
+    }
+
     // server.py's `shared.config_text = ConfigText(shared.config_editor)` (server.py:684): the
     // console's config editor over the server's config file. The CLI arguments the editor reads
     // are Python's `sys.argv[1:]`; the served-names and cards seams stay the editor's own
