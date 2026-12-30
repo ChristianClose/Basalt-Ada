@@ -163,13 +163,11 @@ impl<'a> ReqPrompt<'a> {
     }
 
     /// The prompt's token count (Python's `len(ids)`): a text prompt's engine-settled `n` once the
-    /// engine has counted it, else its encoded length.
-    pub(crate) fn len(&mut self) -> i64 {
+    /// engine has counted it, else `PromptText::len()`'s O(1) estimate — without forcing Rust-side
+    /// BPE encoding on text-prompt (`GENT`) requests.
+    pub(crate) fn len(&self) -> i64 {
         match self {
-            ReqPrompt::Text(pt) => match pt.n {
-                Some(n) => n,
-                None => pt.ids().len() as i64,
-            },
+            ReqPrompt::Text(pt) => pt.len(),
             ReqPrompt::Ids(ids) => ids.len() as i64,
         }
     }

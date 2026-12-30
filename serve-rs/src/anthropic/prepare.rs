@@ -10,12 +10,8 @@ pub(super) fn prepare_anthropic(
     unit: &Arc<dyn RouterUnit>,
     req: &Value,
 ) -> Result<AnthropicPrep, Response> {
-    // The request's messages, tools and template kwargs (line 265). The service's
-    // `anthropic_think_unasked` setting (service_core.py:396, default True: a request that asks
-    // nothing about thinking gets the template default) has no AppState counterpart yet, so it
-    // reads as its default, true. The Qwen4 dialect's `late_system` is false, as
-    // `qwen4::LATE_SYSTEM` reads.
-    let (messages, tools, kw) = match anthropic_to_messages(req, true, LATE_SYSTEM) {
+    let (messages, tools, kw) =
+        match anthropic_to_messages(req, unit.anthropic_think_unasked(), unit.late_system()) {
         Ok(result) => result,
         Err(message) => return Err(client_error(&message)),
     };

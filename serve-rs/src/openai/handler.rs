@@ -51,7 +51,7 @@ pub async fn chat_completions(
     // `openai_to_messages`: the tool results restored to their assistant's call order, the tools in
     // their stable order, the thinking controls resolved into the template kwargs.
     let (messages, tools, kwargs) =
-        match crate::frontend::openai_to_messages(&request_value, qwen4::LATE_SYSTEM) {
+        match crate::frontend::openai_to_messages(&request_value, unit.late_system()) {
             Ok(converted) => converted,
             Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
         };

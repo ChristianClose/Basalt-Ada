@@ -16,9 +16,8 @@ pub(super) fn prepare_responses(
         return Err(response_error_http(&error));
     }
 
-    // `instructions` + `input` -> the chat template's messages (line 192). The Qwen4 dialect's
-    // `late_system` is false, as `qwen4::LATE_SYSTEM` reads.
-    let messages = match input_messages(req, LATE_SYSTEM) {
+    // `instructions` + `input` -> the chat template's messages (line 192).
+    let messages = match input_messages(req, unit.late_system()) {
         Ok(messages) => messages,
         Err(error) => return Err(response_error_http(&error)),
     };

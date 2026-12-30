@@ -518,6 +518,14 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         core.dialect.forced_opening(name)
     }
 
+    fn late_system(&self) -> bool {
+        self.core.lock().unwrap().dialect.late_system()
+    }
+
+    fn anthropic_think_unasked(&self) -> bool {
+        self.core.lock().unwrap().anthropic_think_unasked
+    }
+
     /// Python's chat routes' `svc.run(...)`: run one chat request over the core — the owned
     /// [`ChatRunArgs`] bundle becomes a [`RunRequest`] over the prompt the core borrows. The text
     /// case builds the [`PromptText`] from the core's tokenizer, as [`RouterUnit::run_raw`] does

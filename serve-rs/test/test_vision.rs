@@ -506,6 +506,18 @@ mod cache_tests {
     }
 
     #[test]
+    fn remember_overwrite_updates_cache_bytes_without_leaking_old_size() {
+        let mut v = Vision::new(false);
+        let out = write_sve(&v.dir, "a.sve");
+        v.remember("aa", &out, 7, None).unwrap();
+        assert_eq!(v.cache_bytes, 3);
+        std::fs::write(&out, b"12345").unwrap();
+        v.remember("aa", &out, 7, None).unwrap();
+        assert_eq!(v.cache_bytes, 5);
+        std::fs::remove_dir_all(&v.dir).ok();
+    }
+
+    #[test]
     fn a_tampered_cached_file_is_detected_and_forgotten() {
         let mut v = Vision::new(false);
         let out = write_sve(&v.dir, "a.sve");

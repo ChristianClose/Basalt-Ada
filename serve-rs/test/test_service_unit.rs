@@ -794,3 +794,23 @@ fn chat_run_does_not_hold_core_mutex_during_generation_or_turn_wait() {
     assert!(a_ok, "first chat request completes");
     assert!(b_ok, "queued chat request completes without deadlocking on core mutex");
 }
+
+#[test]
+fn unit_exposes_dialect_late_system_and_anthropic_think_unasked() {
+    let mistral = crate::mistral5::Mistral5::new();
+    let mut core = ServiceCore::new(
+        engine(0, Some(true), None),
+        ByteTokenizer,
+        Box::new(mistral),
+        "mistral5",
+        None,
+    );
+    core.anthropic_think_unasked = false;
+    let unit = ServiceUnit::new(core, None);
+    assert!(unit.late_system());
+    assert!(!unit.anthropic_think_unasked());
+
+    let default_unit = unit_for(engine(0, Some(true), None), None);
+    assert!(!default_unit.late_system());
+    assert!(default_unit.anthropic_think_unasked());
+}

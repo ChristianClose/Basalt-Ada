@@ -317,4 +317,34 @@ mod retry_tests {
         let reason = report.get("reason").and_then(Value::as_str).unwrap_or("");
         assert!(reason == "fence" || reason == "unreadable", "reason={reason}");
     }
+
+    #[test]
+    fn req_prompt_len_estimates_without_encoding_text_prompt() {
+        struct CountingTok(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::prompt::PromptTokenizer for CountingTok {
+            fn encode(
+                &self,
+                text: &str,
+                _parse_special: bool,
+                _plain: &[(i64, i64)],
+                _cuts: &[i64],
+            ) -> Vec<u32> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![1; text.len()]
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pt = PromptText::new(
+            Box::new(CountingTok(std::sync::Arc::clone(&calls))),
+            "hello world!".to_string(),
+            vec![],
+            String::new(),
+            false,
+            vec![],
+        );
+        let prompt = ReqPrompt::Text(&mut pt);
+        assert_eq!(prompt.len(), 3);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!pt.tokens_known());
+    }
 }

@@ -477,4 +477,14 @@ pub trait RouterUnit: Send + Sync {
         let _ = name;
         String::new()
     }
+
+    /// Whether the model's template keeps system messages after the first (`Dialect::late_system`).
+    fn late_system(&self) -> bool {
+        false
+    }
+
+    /// Whether an Anthropic request without an explicit thinking block defaults to thinking.
+    fn anthropic_think_unasked(&self) -> bool {
+        true
+    }
 }

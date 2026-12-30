@@ -103,7 +103,10 @@ impl Vision {
         };
         // An update keeps its place in the order; a new entry is appended (most-recent).
         match self.cache.iter().position(|(k, _)| k == key) {
-            Some(pos) => self.cache[pos].1 = entry,
+            Some(pos) => {
+                self.cache_bytes = self.cache_bytes.saturating_sub(self.cache[pos].1.bytes);
+                self.cache[pos].1 = entry;
+            }
             None => self.cache.push((key.to_string(), entry)),
         }
         if let Some(fit) = fit {

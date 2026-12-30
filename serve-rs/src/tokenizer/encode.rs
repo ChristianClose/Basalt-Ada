@@ -392,19 +392,34 @@ impl Utf8Tail {
     }
 
     pub(super) fn drain(&mut self) -> String {
-        match std::str::from_utf8(&self.pending) {
-            Ok(s) => {
-                let text = s.to_string();
-                self.pending.clear();
-                text
-            }
-            Err(e) => {
-                // `valid_up_to` is where the trailing incomplete sequence begins; keep it.
-                let valid = e.valid_up_to();
-                let text = String::from_utf8_lossy(&self.pending[..valid]).into_owned();
-                self.pending.drain(..valid);
-                text
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        // SAFETY: `from_utf8` guarantees `self.pending[..valid]` is valid UTF-8.
+                        out.push_str(unsafe { std::str::from_utf8_unchecked(&self.pending[..valid]) });
+                    }
+                    match e.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            self.pending.drain(..valid + bad_len);
+                        }
+                        None => {
+                            // `valid_up_to` is where the trailing incomplete sequence begins; keep it.
+                            self.pending.drain(..valid);
+                            break;
+                        }
+                    }
+                }
             }
         }
+        out
     }
 }

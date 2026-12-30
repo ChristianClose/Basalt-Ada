@@ -65,7 +65,7 @@ impl<T: ControlSource + DetokSource + CoreTokenizer> ServiceCore<T> {
         req: RawRequest<'a>,
     ) -> Result<RawRun<'a, T>, SoloFailure> {
         let RawRequest {
-            mut ids,
+            ids,
             max_new,
             sampling,
             cancel,

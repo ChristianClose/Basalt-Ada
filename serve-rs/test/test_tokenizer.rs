@@ -62,6 +62,16 @@ mod tests {
         assert_eq!(tail.flush(), "");
     }
 
+    #[test]
+    fn utf8_tail_recovers_after_invalid_byte_and_keeps_streaming() {
+        let mut tail = Utf8Tail::new();
+        assert_eq!(tail.push(&[b'A', 0xFF, b'B']), "A\u{FFFD}B");
+        assert!(!tail.held());
+        assert_eq!(tail.push(&[0xE4, 0xB8]), "");
+        assert_eq!(tail.push(&[0xAD, 0x80, b'C']), "中\u{FFFD}C");
+        assert_eq!(tail.flush(), "");
+    }
+
     /// Loads the real pack (path from `BASALT_TEST_PACK`) and decodes its control tokens.
     /// Run with: `BASALT_TEST_PACK=/path/to/pack.basalt cargo test -- --ignored`.
     #[test]
