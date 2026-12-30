@@ -1110,7 +1110,6 @@ mod disconnect_tests {
         let state = Arc::new(AppState {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
-                max_context: 4096,
             }],
             engines: vec![],
             tokenizers: vec![],
@@ -1227,7 +1226,6 @@ mod disconnect_tests {
         let state = Arc::new(AppState {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
-                max_context: 4096,
             }],
             engines: vec![],
             tokenizers: vec![],

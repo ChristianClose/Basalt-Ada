@@ -1807,8 +1807,8 @@ mod tests {
     #[test]
     fn model_selection_matches_by_name_or_defaults_to_the_first() {
         let models = vec![
-            ModelInfo { name: "qwen4".into(), max_context: 1 },
-            ModelInfo { name: "other".into(), max_context: 2 },
+            ModelInfo { name: "qwen4".into() },
+            ModelInfo { name: "other".into() },
         ];
         assert_eq!(select_model_index(&models, Some("other")), Some(1));
         assert_eq!(select_model_index(&models, None), Some(0));

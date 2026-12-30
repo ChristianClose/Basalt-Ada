@@ -1683,7 +1683,6 @@ mod route_tests {
         Arc::new(AppState {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
-                max_context: 4096,
             }],
             engines: vec![],
             tokenizers: vec![],

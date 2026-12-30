@@ -199,11 +199,11 @@ impl Default for GrammarOptions {
     }
 }
 
-/// What `/health` reports about one loaded model. The `/v1/models` rows are the router's.
+/// The configured model's name, which routes a request to its engine and tokenizer. `/health` and
+/// the `/v1/models` rows read a model's facts from the router's service, not from here.
 #[derive(Clone)]
 struct ModelInfo {
     name: String,
-    max_context: u64,
 }
 
 /// State shared by the HTTP handlers. The engines are held here so their stdin pipes stay open for the
@@ -398,7 +398,6 @@ async fn main() {
                 services.push(Arc::new(service_unit::ServiceUnit::new(core, vision_card)));
                 models.push(ModelInfo {
                     name: model.model_name.clone(),
-                    max_context: eng.max_context(),
                 });
                 engines.push(eng);
                 tokenizers.push(Arc::new(tokenizer));
@@ -1021,15 +1020,19 @@ fn load_chat_template(
     }
 }
 
+/// handler.py's `/health`: the server's health and the model it is showing. `loaded`, `loading`,
+/// `model` and `max_context` are the shown service's own state (Python's `router.shown()`), not a
+/// guess from the configured model list — a model whose engine has ended reads `loaded: false`, and
+/// a load under way reads `loading: true` (review item 4). With no service shown, nothing is loaded.
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let body = match state.models.first() {
-        Some(model) => json!({
+    let body = match state.router.shown() {
+        Some(svc) => json!({
             "status": "ok",
             "service": SERVICE_NAME,
-            "loaded": true,
-            "loading": false,
-            "model": model.name,
-            "max_context": model.max_context,
+            "loaded": svc.loaded(),
+            "loading": svc.loading(),
+            "model": svc.model(),
+            "max_context": svc.engine_max_context(),
         }),
         None => json!({
             "status": "ok",
@@ -1902,24 +1905,70 @@ mod tests {
         })
     }
 
+    /// handler.py's `/health`: the shown model's real state. A loaded engine reads `loaded: true`
+    /// with its own model and context (review item 4 — the old code hardcoded these from the
+    /// configured model list, not from the service).
     #[tokio::test]
     async fn health_reports_loaded_model() {
-        let state = state_with(vec![ModelInfo {
-            name: "qwen4".to_string(),
-            max_context: 262144,
-        }]);
+        let state = state_with_service(
+            "qwen4",
+            Arc::new(RowEngine {
+                max_context: 262144,
+                alive: Some(true),
+            }),
+        );
         let body = health(State(state)).await.0;
         assert_eq!(body["status"], "ok");
         assert_eq!(body["loaded"], true);
+        assert_eq!(body["loading"], false);
         assert_eq!(body["model"], "qwen4");
         assert_eq!(body["max_context"], 262144);
     }
 
+    /// Item 4's core regression: a model whose engine has ended reads `loaded: false`. The old code
+    /// hardcoded `loaded: true` whenever a model was configured, so a dead engine still read loaded.
+    #[tokio::test]
+    async fn health_reports_not_loaded_when_the_engine_is_dead() {
+        let state = state_with_service(
+            "qwen4",
+            Arc::new(RowEngine {
+                max_context: 262144,
+                alive: Some(false),
+            }),
+        );
+        let body = health(State(state)).await.0;
+        assert_eq!(body["loaded"], false);
+        assert_eq!(body["model"], "qwen4");
+    }
+
+    /// Item 4's other half: a load under way reads `loading: true`. The old code hardcoded
+    /// `loading: false`.
+    #[tokio::test]
+    async fn health_reports_loading_while_a_load_runs() {
+        let mut core = service_core::ServiceCore::new(
+            Arc::new(RowEngine {
+                max_context: 4096,
+                alive: Some(true),
+            }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "qwen4",
+            None,
+        );
+        core.loading = true;
+        let state = state_from_unit(service_unit::ServiceUnit::new(core, None));
+        let body = health(State(state)).await.0;
+        assert_eq!(body["loading"], true);
+        assert_eq!(body["model"], "qwen4");
+    }
+
+    /// With no service shown — nothing configured, nothing registered — health reads nothing loaded.
     #[tokio::test]
     async fn health_reports_unloaded_when_no_models() {
         let body = health(State(state_with(Vec::new()))).await.0;
         assert_eq!(body["status"], "ok");
         assert_eq!(body["loaded"], false);
+        assert_eq!(body["loading"], false);
         assert_eq!(body["model"], Value::Null);
     }
 
@@ -3222,7 +3271,6 @@ mod tests {
             ui_state: std::sync::OnceLock::new(),
             models: vec![ModelInfo {
                 name: name.to_string(),
-                max_context: 4096,
             }],
             engines: Vec::new(),
             tokenizers: Vec::new(),
@@ -3442,7 +3490,6 @@ mod tests {
             ui_state: std::sync::OnceLock::new(),
             models: vec![ModelInfo {
                 name: name.to_string(),
-                max_context: 200000,
             }],
             engines: Vec::new(),
             tokenizers: Vec::new(),
@@ -3600,7 +3647,7 @@ mod tests {
         Arc::new(AppState {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
-            models: vec![ModelInfo { name: name.to_string(), max_context: 4096 }],
+            models: vec![ModelInfo { name: name.to_string() }],
             engines: Vec::new(),
             tokenizers: vec![Arc::new(test_tokenizer())],
             router: built,
@@ -3726,7 +3773,7 @@ mod tests {
             ui_state: std::sync::OnceLock::new(),
             models: names
                 .iter()
-                .map(|name| ModelInfo { name: name.to_string(), max_context: 4096 })
+                .map(|name| ModelInfo { name: name.to_string() })
                 .collect(),
             engines: Vec::new(),
             tokenizers: Vec::new(),
