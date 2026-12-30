@@ -107,6 +107,7 @@ fn chat_args(prompt: ChatPrompt) -> ChatRunArgs {
         live: None,
         stream_tools: false,
         pin_session: false,
+        embeddings: None,
     }
 }
 
@@ -203,6 +204,7 @@ fn a_handler_prepares_a_request_and_runs_it_through_the_seam() {
             live: None,
             stream_tools: false,
             pin_session: false,
+            embeddings: prepared.embeddings,
         },
         &mut |item| match item {
             ServiceItem::Event(ev) if ev.kind == EventKind::Content => {
@@ -813,4 +815,149 @@ fn unit_exposes_dialect_late_system_and_anthropic_think_unasked() {
     let default_unit = unit_for(engine(0, Some(true), None), None);
     assert!(!default_unit.late_system());
     assert!(default_unit.anthropic_think_unasked());
+}
+
+#[test]
+fn unit_load_releases_core_lock_so_loading_and_status_do_not_block() {
+    struct GatedLoadEngine {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        alive: std::sync::atomic::AtomicBool,
+    }
+    impl EngineFacts for GatedLoadEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive.load(Ordering::SeqCst))
+        }
+        fn load_status(&self) -> Option<Map<String, Value>> {
+            let mut m = Map::new();
+            m.insert("percent".into(), serde_json::json!(42.0));
+            Some(m)
+        }
+        fn restart(&self, _tries: Option<i64>) -> Result<(), ServerFailure> {
+            let _ = self.entered.send(());
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let eng: Arc<dyn EngineFacts> = Arc::new(GatedLoadEngine {
+        entered: entered_tx,
+        release: Mutex::new(Some(release_rx)),
+        alive: std::sync::atomic::AtomicBool::new(false),
+    });
+    let unit = Arc::new(ServiceUnit::new(core_for(eng), None));
+
+    let loader_unit = Arc::clone(&unit);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let loader = std::thread::spawn(move || {
+        let _ = done_tx.send(loader_unit.load());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("unit.load reached restart()");
+
+    let probe_unit = Arc::clone(&unit);
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let probe = std::thread::spawn(move || {
+        let loading = probe_unit.loading();
+        let prog = probe_unit.load_progress();
+        let status = probe_unit.status_body();
+        let _ = probe_tx.send((loading, prog, status));
+    });
+    let (loading, prog, _status) = probe_rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("loading/load_progress/status_body must not block on core mutex during unit.load()");
+    assert!(loading, "unit.loading() reads true while load is in flight");
+    assert_eq!(prog.as_ref().and_then(|v| v.get("percent")).and_then(|v| v.as_f64()), Some(42.0));
+
+    release_tx.send(()).unwrap();
+    assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap().is_ok());
+    let _ = probe.join();
+    let _ = loader.join();
+    assert!(!unit.loading());
+}
+
+#[test]
+fn unit_prepare_embeddings_guard_is_per_request_and_unlinks_on_drop() {
+    let mut vision = crate::vision::Vision::new(false);
+    let dir = vision.dir.clone();
+    vision.load_image = Box::new(|src, _allowed| Ok(src.as_bytes().to_vec()));
+    vision.normalize = Box::new(|raw| Ok(raw.to_vec()));
+    vision.enc = Box::new(|_img, out| {
+        std::fs::write(out, b"sve-bytes").map_err(|e| e.to_string())?;
+        Ok("OK 7 2 2 5".to_string())
+    });
+    let template = crate::chat_template::ChatTemplate::new(include_str!(
+        "../../serve/chat_template.jinja"
+    ))
+    .unwrap();
+    let core = ServiceCore::new(
+        engine(0, Some(true), None),
+        ByteTokenizer,
+        Box::new(Qwen::new()),
+        "qwen",
+        None,
+    )
+    .with_template(template, false)
+    .with_vision(Arc::new(Mutex::new(vision)));
+    let unit = ServiceUnit::new(core, None);
+
+    let media_req = serde_json::json!({"messages": [{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "look"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}
+        ]
+    }]});
+    let (with_image, _, _) = crate::frontend::openai_to_messages(&media_req, false).unwrap();
+    let kwargs = Map::new();
+    let prep_media = unit
+        .prepare(&ChatPrepareArgs {
+            messages: &with_image,
+            tools: None,
+            kwargs: &kwargs,
+            max_new: 0,
+            force: None,
+        })
+        .expect("media request prepares");
+    let emb_path = std::path::PathBuf::from(
+        &prep_media
+            .embeddings
+            .as_ref()
+            .expect("media prepare owns EmbeddingsGuard")
+            .0,
+    );
+    assert!(emb_path.exists(), "embeddings file exists after prepare");
+
+    let text_req = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
+    let (text_only, _, _) = crate::frontend::openai_to_messages(&text_req, false).unwrap();
+    let prep_text = unit
+        .prepare(&ChatPrepareArgs {
+            messages: &text_only,
+            tools: None,
+            kwargs: &kwargs,
+            max_new: 0,
+            force: None,
+        })
+        .expect("text request prepares");
+    assert!(prep_text.embeddings.is_none());
+    assert!(
+        emb_path.exists(),
+        "second concurrent prepare must not clobber first request's embeddings file"
+    );
+
+    drop(prep_media);
+    assert!(
+        !emb_path.exists(),
+        "dropping ChatPrepared unlinks its per-request embeddings file"
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }

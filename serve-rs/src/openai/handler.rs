@@ -288,6 +288,7 @@ pub async fn chat_completions(
         // Python's `stream_tools=bool(req.get("stream"))` (serve/api/openai.py:106).
         stream_tools: request.stream.unwrap_or(false),
         pin_session: pin_session_from(&headers),
+        embeddings: prepared.embeddings,
     };
 
     if request.stream.unwrap_or(false) {

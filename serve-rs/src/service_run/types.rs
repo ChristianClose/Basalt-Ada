@@ -81,8 +81,18 @@ pub enum ChatPrompt {
     Ids(Vec<u32>),
 }
 
+/// Per-request embeddings file guard: removes the `.sve` file when dropped unless already removed.
+#[derive(Debug)]
+pub struct EmbeddingsGuard(pub String);
+
+impl Drop for EmbeddingsGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// What [`ServiceCore::prepare`](crate::service_core::ServiceCore::prepare) settled: the owned
-/// form of Python's `prepare`'s `(ids, thinking, max_new)` triple.
+/// form of Python's `prepare`'s `(ids, thinking, max_new)` triple, plus any per-request embeddings file.
 #[derive(Debug)]
 pub struct ChatPrepared {
     /// The prompt to run (Python's `ids`).
@@ -91,6 +101,8 @@ pub struct ChatPrepared {
     pub thinking: bool,
     /// The settled answer cap (Python's `max_new`).
     pub max_new: i64,
+    /// Per-request media embeddings file guard, owned by this request so concurrent prepares never clobber it.
+    pub embeddings: Option<Arc<EmbeddingsGuard>>,
 }
 
 /// The borrowed inputs of a chat request's preparation (Python's `prepare`'s arguments, as
@@ -146,6 +158,8 @@ pub struct ChatRunArgs {
     pub stream_tools: bool,
     /// Pin the request to its session's slot (Python's `pin_session`).
     pub pin_session: bool,
+    /// Per-request media embeddings file guard from `ChatPrepared`.
+    pub embeddings: Option<Arc<EmbeddingsGuard>>,
 }
 
 /// The original prompt (`ids`), owned so a continuation can turn it into a plain id list. The

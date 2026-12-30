@@ -59,7 +59,7 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// The bytes of images read and waiting for their turn to encode, across every request (Python's
     /// `images_waiting`, under `images_lock`); bounded by `IMAGE_WAITING_BYTES`, over which a request
     /// is told the model is busy rather than queueing behind an unbounded pile of decoded images.
-    pub(super) images_waiting: Mutex<usize>,
+    pub(super) images_waiting: Arc<Mutex<usize>>,
     // the cached effort probe (Python's `_effort_probe`), keyed by the server's default effort.
     pub(super) effort_probe: Option<(Option<String>, (Vec<String>, Option<String>))>,
     // ─── the runtime request state (Python's `service_core.ServiceCore.__init__` runtime half) ───
@@ -141,6 +141,9 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     pub load_kind: LoadKind,
     /// A load or a wake is running (Python's `loading`); `load_progress` reports it.
     pub loading: bool,
+    /// Lock-free mirror of `(loading, load_kind)` so `ServiceUnit::loading()` / `load_progress()`
+    /// never block on `core.lock()` while a load is running.
+    pub(crate) load_state: Arc<(AtomicBool, AtomicU8)>,
     /// The start-up load is running (Python's `booting`): a failure is kept in `boot_error`.
     pub booting: bool,
     /// Called after a successful load (Python's `on_loaded`); the router sets it.
@@ -238,7 +241,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             effort_end: false,
             vision: None,
             image_sources: crate::image_source::ImageSources::default(),
-            images_waiting: Mutex::new(0),
+            images_waiting: Arc::new(Mutex::new(0)),
             effort_probe: None,
             status: Arc::new(Mutex::new(RequestStatus::default())),
             rate: Arc::new(Mutex::new(VecDeque::new())),
@@ -264,6 +267,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             boot_error: None,
             load_kind: LoadKind::default(),
             loading: false,
+            load_state: Arc::new((AtomicBool::new(false), AtomicU8::new(0))),
             booting: false,
             on_loaded: None,
             min_free_vram_mib: 0,

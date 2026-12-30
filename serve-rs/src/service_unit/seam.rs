@@ -60,7 +60,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         // Python's `engine.expected_slots`: the engine's stated slot count. The seam exposes the
         // batch width (the `batch_slots` fact); the ran-slots / max-running fallbacks land with the
         // EngineControl port, so an engine that states nothing reads as "says nothing".
-        let batch = self.core.lock().unwrap().engine.batch();
+        let batch = self.engine.batch();
         if batch > 0 {
             Some(batch as usize)
         } else {
@@ -69,11 +69,11 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     }
 
     fn batch(&self) -> usize {
-        self.core.lock().unwrap().engine.batch() as usize
+        self.engine.batch() as usize
     }
 
     fn load(&self) -> Result<(), ServerFailure> {
-        self.core.lock().unwrap().load()
+        self.unit_load()
     }
 
     /// Python's `/v1/load` non-pool load (handler.py:691-703): the request's turn is already
@@ -124,7 +124,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     /// Python's `hasattr(svc.engine, "unload")` (the router's multi-model unload gate).
     fn supports_unload(&self) -> bool {
-        self.core.lock().unwrap().engine.supports_unload()
+        self.engine.supports_unload()
     }
 
     /// Python's `svc.trim()` (POST /v1/trim): the engine's TRIM answer, the busy answer, or the
@@ -172,7 +172,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     /// Python's `svc.engine.asleep` (the shutdown's sleeping-engine check).
     fn asleep(&self) -> bool {
-        self.core.lock().unwrap().engine.asleep()
+        self.engine.asleep()
     }
 
     /// Python's `svc.engine.discard()` (the shutdown's sleeping-engine teardown).
@@ -234,24 +234,27 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     fn alive(&self) -> bool {
         // Python's `svc.engine.alive()`, which `svc.loaded()` reads the same way: an engine the seam
         // cannot ask reads as alive, so nothing is pruned on a guess.
-        self.core.lock().unwrap().loaded()
+        self.engine.alive().unwrap_or(true)
     }
 
     fn loaded(&self) -> bool {
-        self.core.lock().unwrap().loaded()
+        self.engine.alive().unwrap_or(true)
     }
 
     fn loading(&self) -> bool {
-        self.core.lock().unwrap().loading
+        self.load_state.0.load(Ordering::Acquire) || self.core.try_lock().is_ok_and(|c| c.loading)
     }
 
     fn set_loading(&self, loading: bool) {
+        self.load_state.0.store(loading, Ordering::Release);
         self.core.lock().unwrap().loading = loading;
     }
 
     fn set_load_kind(&self, kind: &str) {
         // Python assigns the string `replica.load_kind = "wake" | "weights"`; anything that is not
         // a wake is a weights load.
+        let kind_u8 = if kind == "wake" { 1 } else { 0 };
+        self.load_state.1.store(kind_u8, Ordering::Release);
         self.core.lock().unwrap().load_kind =
             if kind == "wake" { LoadKind::Wake } else { LoadKind::Weights };
     }
@@ -259,14 +262,21 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     fn load_progress(&self) -> Option<Value> {
         // Python's `Service.load_progress` (service_load.py:41-46): the kind, plus the engine's
         // own load status merged in for a weights load; None when no load is running.
-        let core = self.core.lock().unwrap();
-        if !core.loading {
+        let (is_loading, kind_str) = if self.load_state.0.load(Ordering::Acquire) {
+            let kind = if self.load_state.1.load(Ordering::Acquire) == 1 { "wake" } else { "weights" };
+            (true, kind)
+        } else if let Ok(core) = self.core.try_lock() {
+            (core.loading, core.load_kind.as_str())
+        } else {
+            (false, "weights")
+        };
+        if !is_loading {
             return None;
         }
         let mut map = Map::new();
-        map.insert("kind".to_string(), serde_json::json!(core.load_kind.as_str()));
-        if core.load_kind.as_str() == "weights" {
-            if let Some(status) = core.engine.load_status() {
+        map.insert("kind".to_string(), serde_json::json!(kind_str));
+        if kind_str == "weights" {
+            if let Some(status) = self.engine.load_status() {
                 for (key, value) in status {
                     map.insert(key, value);
                 }
@@ -296,7 +306,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     }
 
     fn engine_model_path(&self) -> Option<String> {
-        self.core.lock().unwrap().engine.model_path()
+        self.engine.model_path()
     }
 
     fn run_state_report(&self) -> Value {
@@ -404,18 +414,22 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// Python's `svc.wait_load()` (`service_load.py`), mapped to the 503 `ServerFailure`s the
     /// `/props` branch answers.
     fn wait_load(&self) -> Result<(), ServerFailure> {
-        self.core.lock().unwrap().wait_load()
+        if self.loading() {
+            self.load()
+        } else {
+            Ok(())
+        }
     }
 
     /// Python's `svc.engine.max_context`: the engine's context size.
     fn engine_max_context(&self) -> u64 {
-        self.core.lock().unwrap().engine.max_context()
+        self.engine.max_context()
     }
 
     /// Python's `getattr(svc.engine, "unloaded", False)`: an engine that ended without being
     /// unloaded. An engine that does not report it reads as loaded, the Python default.
     fn engine_unloaded(&self) -> bool {
-        self.core.lock().unwrap().engine.unloaded()
+        self.engine.unloaded()
     }
 
     /// The engine's start-up `INFO` facts as strings. [`EngineFacts::info`] hands them on as JSON
@@ -466,7 +480,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     /// Python's `hasattr(svc.engine, "restart")`: the console's `/props` reports `models_autoload`.
     fn supports_restart(&self) -> bool {
-        self.core.lock().unwrap().engine.supports_restart()
+        self.engine.supports_restart()
     }
 
     /// The model's template caps, as llama.cpp's `/props` names them (Python's `caps`).
@@ -476,14 +490,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     fn apply_template(&self, req: &Value) -> Result<String, String> {
         // Python's `RawRoutes._apply_template` renders through the service's dialect and template.
-        let mut core = self.core.lock().unwrap();
-        core.apply_template(req)
+        self.unit_apply_template(req)
     }
 
     fn count_tokens(&self, req: &Value) -> Result<usize, String> {
         // Python's `RawRoutes._count_tokens` counts through the service's dialect and template.
-        let mut core = self.core.lock().unwrap();
-        core.count_tokens(req)
+        self.unit_count_tokens(req)
     }
 
     fn run_raw(
@@ -494,13 +506,10 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         self.unit_run_raw(args, emit)
     }
 
-    /// Python's chat routes' `svc.prepare(...)`: prepare one chat request over the core — the
-    /// same lock [`RouterUnit::run`] takes, taken before it. The handler prepares on the granted
-    /// replica after the load, exactly as `handler_chat.py` does, and hands the settled
-    /// [`ChatPrepared`] back through [`RouterUnit::run`]; all three chat routes share this seam.
+    /// Python's chat routes' `svc.prepare(...)`: prepare one chat request over the core without
+    /// holding `core.lock()` across template rendering, BPE encoding, or media downloads/encodes.
     fn prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
-        let mut core = self.core.lock().unwrap();
-        core.prepare(args)
+        self.unit_prepare(args)
     }
 
     /// Python's handler-level `kw.update(self.svc.dialect.format_kwargs(response_format))`

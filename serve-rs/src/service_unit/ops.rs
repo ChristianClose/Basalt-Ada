@@ -108,4 +108,121 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
         run.emit_tail(emit);
         Ok(())
     }
+
+    /// Phased `load()` over `ServiceCore`: acquires `fifo` and runs `run_ensure_loaded_body`
+    /// without holding `core.lock()`, so `/health`, `/status`, `/metrics`, and `load_progress`
+    /// never stall behind a 30-90s model load.
+    pub(super) fn unit_load(&self) -> Result<(), ServerFailure> {
+        let fifo = {
+            let mut core = self.core.lock().unwrap();
+            core.last_request_at = Some(crate::service_core::now());
+            if core.external_sleep {
+                return Err(ServerFailure::GpuBusy(
+                    "the model was put to sleep externally; POST /wake before using it".into(),
+                ));
+            }
+            if let Some(e) = &core.boot_error {
+                return Err(ServerFailure::EngineStartError {
+                    message: e.message().to_string(),
+                    log: e.log().map(str::to_string),
+                    shown: e.shown(),
+                });
+            }
+            if !core.external_sleep
+                && core.loaded()
+                && !core.vision_down()
+                && !core.engine.asleep()
+            {
+                return Ok(());
+            }
+            Arc::clone(&core.fifo)
+        };
+        if !fifo.acquire_timeout(LOAD_FIFO_TIMEOUT) {
+            return Err(ServerFailure::QueueTimeout("waiting for the model's turn".into()));
+        }
+        let (kind, snap, on_loaded, early) = {
+            let mut core = self.core.lock().unwrap();
+            if core.external_sleep {
+                (
+                    LoadKind::Weights,
+                    None,
+                    None,
+                    Some(Err(ServerFailure::GpuBusy(
+                        "the model was put to sleep externally; POST /wake before using it".into(),
+                    ))),
+                )
+            } else if let Some(e) = &core.boot_error {
+                (
+                    LoadKind::Weights,
+                    None,
+                    None,
+                    Some(Err(ServerFailure::EngineStartError {
+                        message: e.message().to_string(),
+                        log: e.log().map(str::to_string),
+                        shown: e.shown(),
+                    })),
+                )
+            } else if core.loaded() && !vision_down_of(core.vision.as_ref()) && !core.engine.asleep() {
+                (LoadKind::Weights, None, None, Some(Ok(())))
+            } else {
+                let kind = if core.engine.asleep() {
+                    LoadKind::Wake
+                } else {
+                    LoadKind::Weights
+                };
+                core.set_load_state(true, kind);
+                (kind, Some(core.load_snapshot()), core.on_loaded.clone(), None)
+            }
+        };
+        if let Some(res) = early {
+            fifo.release();
+            return res;
+        }
+        let snap = snap.expect("load snapshot");
+        let out = run_ensure_loaded_body(&snap);
+        {
+            let mut core = self.core.lock().unwrap();
+            core.set_load_state(false, kind);
+            match &out {
+                Ok(()) => {
+                    core.last_request_at = Some(crate::service_core::now());
+                }
+                Err(e) => {
+                    if core.booting {
+                        let kept = match e {
+                            ServerFailure::EngineStartError { .. } => e.clone(),
+                            other => ServerFailure::EngineStartError {
+                                message: other.message().to_string(),
+                                log: None,
+                                shown: false,
+                            },
+                        };
+                        core.boot_error = Some(kept);
+                    }
+                }
+            }
+        }
+        if out.is_ok() {
+            if let Some(f) = on_loaded {
+                f();
+            }
+        }
+        fifo.release();
+        out
+    }
+
+    pub(super) fn unit_prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {
+        let ctx = self.core.lock().unwrap().prepare_ctx();
+        ctx.prepare_with(args, &mut || self.unit_load())
+    }
+
+    pub(super) fn unit_count_tokens(&self, req: &Value) -> Result<usize, String> {
+        let ctx = self.core.lock().unwrap().prepare_ctx();
+        ctx.count_tokens_with(req, &mut || self.unit_load())
+    }
+
+    pub(super) fn unit_apply_template(&self, req: &Value) -> Result<String, String> {
+        let ctx = self.core.lock().unwrap().prepare_ctx();
+        ctx.apply_template(req)
+    }
 }

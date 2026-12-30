@@ -3,6 +3,8 @@
 #[allow(unused_imports)]
 use serde_json::{Map, Value};
 #[allow(unused_imports)]
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+#[allow(unused_imports)]
 use std::sync::{Arc, Mutex};
 #[allow(unused_imports)]
 use std::time::Duration;
@@ -23,7 +25,7 @@ use crate::router::{RouterUnit, TotalsResetError};
 #[allow(unused_imports)]
 use crate::service_core::{CoreTokenizer, EngineFacts, LoadKind, Outcome, PassPrompt, ServiceCore};
 #[allow(unused_imports)]
-use crate::service_load::TRIM_FIFO_WAIT_S;
+use crate::service_load::{run_ensure_loaded_body, vision_down_of, LOAD_FIFO_TIMEOUT, TRIM_FIFO_WAIT_S};
 #[allow(unused_imports)]
 use crate::service_raw::{RawItem, RawRunArgs};
 #[allow(unused_imports)]

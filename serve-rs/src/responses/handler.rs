@@ -319,6 +319,7 @@ pub async fn responses(
         // Python's `stream_tools=bool(req.get("stream"))`.
         stream_tools: stream,
         pin_session: pin_session_from(&headers),
+        embeddings: prepared.embeddings,
     };
 
     if stream {

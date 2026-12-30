@@ -21,6 +21,7 @@
 //!   Python. The museglimmer template is the one user.
 #![allow(dead_code)] // TODO(p5-dialects + p4-router-service): the concrete dialects and the service render through it.
 
+use std::sync::Arc;
 use minijinja::value::{Kwargs, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, Value as MjValue};
 use serde_json::{Map, Value};
@@ -40,13 +41,16 @@ impl std::fmt::Display for TemplateRequestError {
 
 impl std::error::Error for TemplateRequestError {}
 
-/// The model's chat template. Python's `ChatTemplate`.
-pub struct ChatTemplate {
+struct ChatTemplateInner {
     env: Environment<'static>,
     /// The template's Jinja source (Python's `ChatTemplate.source`): what the console's `/props`
     /// reports as the model's `chat_template`.
     source: String,
 }
+
+/// The model's chat template. Python's `ChatTemplate`.
+#[derive(Clone)]
+pub struct ChatTemplate(Arc<ChatTemplateInner>);
 
 /// Python's `tojson` filter (serve/frontend.py:64):
 /// `json.dumps(x, ensure_ascii=…, indent=…, separators=…, sort_keys=…)`. Each keyword argument is
@@ -381,16 +385,16 @@ impl ChatTemplate {
         });
         env.add_template_owned("chat".to_string(), re_express_generation(source))
             .map_err(request_error)?;
-        Ok(Self {
+        Ok(Self(Arc::new(ChatTemplateInner {
             env,
             source: source.to_string(),
-        })
+        })))
     }
 
     /// The template's source text (Python's `ChatTemplate.source`), which the console's `/props`
     /// reports as the model's `chat_template`.
     pub fn source(&self) -> &str {
-        &self.source
+        &self.0.source
     }
 
     /// Python's `ChatTemplate.render`: `(messages, tools, add_generation_prompt, **kwargs)`.
@@ -418,6 +422,7 @@ impl ChatTemplate {
                 message: format!("the context does not convert: {e}"),
             })?;
         let template = self
+            .0
             .env
             .get_template("chat")
             .map_err(request_error)?;

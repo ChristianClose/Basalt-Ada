@@ -18,6 +18,7 @@ fn the_chat_run_seam_default_refuses() {
         live: None,
         stream_tools: false,
         pin_session: false,
+        embeddings: None,
     };
     let result = unit.run(args, &mut |_| ServiceFlow::Continue);
     match result {

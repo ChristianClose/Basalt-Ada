@@ -52,6 +52,8 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
     /// back through the core would deadlock on itself, while the engine keeps its read state
     /// behind a lock of its own.
     pub(super) engine: Arc<dyn EngineFacts>,
+    /// Lock-free mirror of `(core.loading, core.load_kind)` so status/health readers never block on `core.lock()`.
+    pub(super) load_state: Arc<(AtomicBool, AtomicU8)>,
 }
 
 impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
@@ -60,6 +62,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
         // The engine handle is taken before the core moves behind its mutex: the prompt-progress
         // read goes straight to the engine, never through the lock a running turn holds.
         let engine = Arc::clone(&core.engine);
+        let load_state = Arc::clone(&core.load_state);
         let core = Arc::new(Mutex::new(core));
         // Python's `Service.__init__`: `self.monitor = Monitor(self)`.
         let monitor = Monitor::new(Arc::new(CoreHost(Arc::clone(&core))));
@@ -69,6 +72,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
             vision_card,
             telemetry: Mutex::new(None),
             engine,
+            load_state,
         }
     }
 

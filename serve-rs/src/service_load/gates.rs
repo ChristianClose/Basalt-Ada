@@ -94,6 +94,202 @@ pub(super) fn run_before_load_hook(cmd: &str, timeout: Duration) -> Result<(), S
     }
 }
 
+pub(crate) struct LoadSnapshot {
+    pub(crate) model: String,
+    pub(crate) engine: Arc<dyn crate::service_core::EngineFacts>,
+    pub(crate) vision: Option<Arc<Mutex<crate::vision::Vision>>>,
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) before_load: Option<String>,
+    pub(crate) min_free_vram_mib: i64,
+    pub(crate) gpu_index: i64,
+    pub(crate) booting: bool,
+    pub(crate) start_tries: Option<i64>,
+    pub(crate) vram_reserve: Option<i64>,
+}
+
+pub(crate) fn vision_down_of(vision: Option<&Arc<Mutex<crate::vision::Vision>>>) -> bool {
+    let Some(vision) = vision else {
+        return false;
+    };
+    !vision.lock().unwrap_or_else(|e| e.into_inner()).alive()
+}
+
+pub(super) fn restart_vision_of(vision: Option<&Arc<Mutex<crate::vision::Vision>>>) {
+    if vision_down_of(vision) {
+        println!("[server] restarting the vision encoder");
+        if let Some(vision) = vision {
+            vision.lock().unwrap_or_else(|e| e.into_inner()).restart();
+        }
+    }
+}
+
+pub(super) fn free_vram_mib_of(gpu_index: i64) -> Option<u64> {
+    let nv = Nvml::new(gpu_index.max(0) as u32);
+    if !nv.ok() {
+        return None;
+    }
+    let (_total, free, _used) = nv.memory_info()?;
+    Some(free >> 20)
+}
+
+pub(super) fn wake_vram_check_of(parked: Option<&HashMap<u32, u64>>) -> Option<String> {
+    let parked = match parked {
+        Some(p) if !p.is_empty() => p,
+        _ => return None,
+    };
+    let deadline = now() + WAKE_VRAM_WAIT_S;
+    loop {
+        let mut short: HashMap<u32, (u64, u64)> = HashMap::new();
+        for (g, need) in parked {
+            if let Some(free) = vram::free_mib(*g) {
+                if free < *need {
+                    short.insert(*g, (*need, free));
+                }
+            }
+        }
+        if short.is_empty() {
+            return None;
+        }
+        if now() >= deadline {
+            let gpus: Vec<u32> = short.keys().copied().collect();
+            let held = vram::holders(Some(&gpus), None);
+            let what: Vec<String> = short
+                .iter()
+                .map(|(g, (n, f))| format!("GPU {g} needs {n} MiB and has {f} MiB free"))
+                .collect();
+            let mut out = what.join("; ");
+            if !held.is_empty() {
+                out.push_str(&format!("; held by {held}"));
+            }
+            out.push_str(" - the model stays asleep until that is free");
+            return Some(out);
+        }
+        std::thread::sleep(VRAM_WAIT_BEAT);
+    }
+}
+
+pub(super) fn wake_engine_of(
+    engine: &Arc<dyn crate::service_core::EngineFacts>,
+    vram_reserve: Option<i64>,
+) -> Result<bool, ServerFailure> {
+    let t = now();
+    let check = |parked: Option<&HashMap<u32, u64>>| -> Option<String> { wake_vram_check_of(parked) };
+    match engine.wake(&check) {
+        Err(ServerFailure::WakeBlocked(e)) => {
+            println!("[server] error: the model cannot wake: {e}");
+            Err(ServerFailure::GpuBusy(format!("the model cannot wake: {e}")))
+        }
+        Err(e) => {
+            let log = engine.log_path();
+            match log {
+                Some(log) => println!("[server] warning: waking the model failed ({e}); loading it again now, log {log}"),
+                None => println!("[server] warning: waking the model failed ({e}); loading it again now"),
+            }
+            Ok(false)
+        }
+        Ok(()) => {
+            println!(
+                "[server] model awake in {:.1} s (driver restore {:.1} s)",
+                now() - t,
+                engine.restore_s()
+            );
+            if let Some(reserve) = vram_reserve {
+                if let Err(e) = engine.apply_vram_reserve(reserve) {
+                    println!("[server] warning: VRAM reserve of {reserve} MiB not applied ({e})");
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+pub(crate) fn run_ensure_loaded_body(snap: &LoadSnapshot) -> Result<(), ServerFailure> {
+    if snap.stopping.load(Ordering::SeqCst) {
+        return Err(ServerFailure::EngineDied("the server is stopping".into()));
+    }
+    let woke = if !snap.engine.asleep() {
+        true
+    } else {
+        wake_engine_of(&snap.engine, snap.vram_reserve)?
+    };
+    if snap.engine.alive().unwrap_or(true) {
+        restart_vision_of(snap.vision.as_ref());
+        return Ok(());
+    }
+    if let Some(cmd) = &snap.before_load {
+        println!("[server] before_load: {cmd}");
+        if let Err(e) = run_before_load_hook(cmd, Duration::from_secs(120)) {
+            println!("[server] warning: before_load command failed ({e}), loading anyway");
+        }
+    }
+    snap.engine.reap()?;
+    if snap.min_free_vram_mib > 0 {
+        let mut free = free_vram_mib_of(snap.gpu_index);
+        let deadline = now() + FREE_VRAM_WAIT_S;
+        while free.is_some() && free.unwrap() < snap.min_free_vram_mib as u64 && now() < deadline {
+            std::thread::sleep(VRAM_WAIT_BEAT);
+            free = free_vram_mib_of(snap.gpu_index);
+        }
+        if free.is_some_and(|free| free < snap.min_free_vram_mib as u64) {
+            let free = free.unwrap_or(0);
+            let gpus = [snap.gpu_index.max(0) as u32];
+            let held = vram::holders(Some(&gpus), None);
+            let tail = if held.is_empty() { String::new() } else { format!("; held by {held}") };
+            return Err(ServerFailure::GpuBusy(format!(
+                "the GPU is in use by another program: {free} MiB of VRAM free, the model needs {} (min_free_vram_mib){tail} - it stays unloaded until that is free",
+                snap.min_free_vram_mib
+            )));
+        }
+    }
+    restart_vision_of(snap.vision.as_ref());
+    if snap.stopping.load(Ordering::SeqCst) {
+        return Err(ServerFailure::EngineDied("the server is stopping".into()));
+    }
+    let again = snap.engine.known_ctx() != 0;
+    if again && woke {
+        if snap.engine.unloaded() {
+            println!("[server] loading the model again");
+        } else {
+            let mut note = snap.engine.death_note();
+            if note.is_empty() {
+                note = match snap.engine.exit_code() {
+                    Some(code) => format!("the engine stopped (exit code {code})"),
+                    None => "the engine stopped (exit code None)".to_string(),
+                };
+            }
+            match snap.engine.log_path() {
+                Some(log) => println!("[server] warning: {note}, restarting it, log {log}"),
+                None => println!("[server] warning: {note}, restarting it"),
+            }
+        }
+    }
+    let tries = if snap.booting { Some(1) } else { snap.start_tries };
+    match snap.engine.restart(tries) {
+        Ok(()) => {}
+        Err(ServerFailure::EngineStartError { message, log, .. }) => {
+            println!("[server] error: {} did not load: {message}", snap.model);
+            if let Some(log) = log.as_deref() {
+                println!("[server] engine log: {log}");
+            }
+            return Err(ServerFailure::EngineStartError {
+                message,
+                log,
+                shown: true,
+            });
+        }
+        Err(e) => return Err(e),
+    }
+    if again {
+        println!("[server] engine running again");
+    }
+    if let Some(reserve) = snap.vram_reserve {
+        if let Err(e) = snap.engine.apply_vram_reserve(reserve) {
+            println!("[server] warning: VRAM reserve of {reserve} MiB not applied ({e})");
+        }
+    }
+    Ok(())
+}
+
 /// The model lifecycle: the load/wake/ensure cluster and its helpers — the rest of
 /// `serve/service_load.py` (`ServiceLoad`) that the request gates above only precede. The engine's
 /// lifecycle commands are defaulted seams on [`EngineFacts`](crate::service_core::EngineFacts); the
@@ -101,32 +297,42 @@ pub(super) fn run_before_load_hook(cmd: &str, timeout: Duration) -> Result<(), S
 ///
 /// Python's tests are the authority; the mirrors are in this module's test block.
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
+    pub(crate) fn load_snapshot(&self) -> LoadSnapshot {
+        LoadSnapshot {
+            model: self.model.clone(),
+            engine: Arc::clone(&self.engine),
+            vision: self.vision.clone(),
+            stopping: Arc::clone(&self.stopping),
+            before_load: self.before_load.clone(),
+            min_free_vram_mib: self.min_free_vram_mib,
+            gpu_index: self.gpu_index,
+            booting: self.booting,
+            start_tries: self.start_tries,
+            vram_reserve: self.vram_reserve,
+        }
+    }
+
+    pub(crate) fn set_load_state(&mut self, loading: bool, kind: LoadKind) {
+        self.loading = loading;
+        self.load_kind = kind;
+        let kind_u8 = if kind == LoadKind::Wake { 1 } else { 0 };
+        self.load_state.1.store(kind_u8, Ordering::Release);
+        self.load_state.0.store(loading, Ordering::Release);
+    }
+
     /// Python's `_vision_down`: the vision encoder is attached but its process died.
     pub fn vision_down(&self) -> bool {
-        let Some(vision) = self.vision.as_ref() else {
-            return false;
-        };
-        !vision.lock().unwrap_or_else(|e| e.into_inner()).alive()
+        vision_down_of(self.vision.as_ref())
     }
 
     pub(super) fn restart_vision_if_down(&self) {
-        if self.vision_down() {
-            println!("[server] restarting the vision encoder");
-            if let Some(vision) = self.vision.as_ref() {
-                vision.lock().unwrap_or_else(|e| e.into_inner()).restart();
-            }
-        }
+        restart_vision_of(self.vision.as_ref());
     }
 
     /// Python's `free_vram_mib`: free VRAM on the first GPU from NVML; None when unreadable (nothing
     /// is then refused).
     pub fn free_vram_mib(&self) -> Option<u64> {
-        let nv = Nvml::new(self.gpu_index.max(0) as u32);
-        if !nv.ok() {
-            return None;
-        }
-        let (_total, free, _used) = nv.memory_info()?;
-        Some(free >> 20)
+        free_vram_mib_of(self.gpu_index)
     }
 
     /// Python's `stop`: shutdown has begun, a request still in flight no longer restarts the engine.
@@ -179,184 +385,20 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     }
 
     /// Python's `_wake_vram_check`: whether the VRAM a sleeping engine's state needs is free again on
-    /// each card; None if so (or unknown), else who holds it. `parked` maps each card's gpu index to
-    /// the MiB its state needs. The driver restores the state at its old addresses, so each card's
-    /// memory has to be there as it was.
+    /// each card; None if so (or unknown), else who holds it.
     pub fn wake_vram_check(&self, parked: Option<&HashMap<u32, u64>>) -> Option<String> {
-        let parked = match parked {
-            Some(p) if !p.is_empty() => p,
-            _ => return None,
-        };
-        let deadline = now() + WAKE_VRAM_WAIT_S;
-        loop {
-            let mut short: HashMap<u32, (u64, u64)> = HashMap::new();
-            for (g, need) in parked {
-                if let Some(free) = vram::free_mib(*g) {
-                    if free < *need {
-                        short.insert(*g, (*need, free));
-                    }
-                }
-            }
-            if short.is_empty() {
-                return None;
-            }
-            if now() >= deadline {
-                let gpus: Vec<u32> = short.keys().copied().collect();
-                let held = vram::holders(Some(&gpus), None);
-                // Python's `"; ".join(f"GPU {g} needs {n} MiB and has {f} MiB free" ...)`.
-                let what: Vec<String> = short
-                    .iter()
-                    .map(|(g, (n, f))| format!("GPU {g} needs {n} MiB and has {f} MiB free"))
-                    .collect();
-                let mut out = what.join("; ");
-                if !held.is_empty() {
-                    out.push_str(&format!("; held by {held}"));
-                }
-                out.push_str(" - the model stays asleep until that is free");
-                return Some(out);
-            }
-            std::thread::sleep(VRAM_WAIT_BEAT);
-        }
+        wake_vram_check_of(parked)
     }
 
-    /// Python's `_wake`: wake a sleeping engine (caller holds the fifo). `Ok(false)`: the wake failed
-    /// and the engine was ended, so the caller loads it again at once, with no wait; the one line here
-    /// says so. `Err(GpuBusy)`: nothing was touched, it stays asleep until the memory is free.
+    /// Python's `_wake`: wake a sleeping engine (caller holds the fifo).
     pub fn wake_engine(&self) -> Result<bool, ServerFailure> {
-        let t = now();
-        let check = |parked: Option<&HashMap<u32, u64>>| -> Option<String> { self.wake_vram_check(parked) };
-        match self.engine.wake(&check) {
-            // Python's `except WakeBlocked`: nothing was touched, it stays asleep.
-            Err(ServerFailure::WakeBlocked(e)) => {
-                println!("[server] error: the model cannot wake: {e}");
-                Err(ServerFailure::GpuBusy(format!("the model cannot wake: {e}")))
-            }
-            // Python's `except (ValueError, EngineDied)`: the wake failed, load it again. Any other
-            // Err stands in for those two (they both take this path).
-            Err(e) => {
-                let log = self.engine.log_path();
-                match log {
-                    Some(log) => println!("[server] warning: waking the model failed ({e}); loading it again now, log {log}"),
-                    None => println!("[server] warning: waking the model failed ({e}); loading it again now"),
-                }
-                Ok(false)
-            }
-            Ok(()) => {
-                println!(
-                    "[server] model awake in {:.1} s (driver restore {:.1} s)",
-                    now() - t,
-                    self.engine.restore_s()
-                );
-                // Python's reapply of a POST /v1/vram that came while it slept.
-                if let Some(reserve) = self.vram_reserve {
-                    if let Err(e) = self.engine.apply_vram_reserve(reserve) {
-                        println!("[server] warning: VRAM reserve of {reserve} MiB not applied ({e})");
-                    }
-                }
-                Ok(true)
-            }
-        }
+        wake_engine_of(&self.engine, self.vram_reserve)
     }
 
     /// Python's `_ensure_loaded`: the load/wake body (caller holds the fifo).
     pub(super) fn ensure_loaded_body(&mut self) -> Result<(), ServerFailure> {
-        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(ServerFailure::EngineDied("the server is stopping".into()));
-        }
-        // Python's `woke = asleep is not True or self._wake()`: a running engine is already woke.
-        let woke = if !self.engine.asleep() {
-            true
-        } else {
-            self.wake_engine()?
-        };
-        if self.loaded() {
-            self.restart_vision_if_down();
-            return Ok(());
-        }
-        if let Some(cmd) = &self.before_load {
-            println!("[server] before_load: {cmd}");
-            if let Err(e) = run_before_load_hook(cmd, Duration::from_secs(120)) {
-                println!("[server] warning: before_load command failed ({e}), loading anyway");
-            }
-        }
-        // Python's `reap = getattr(engine, "reap", None); if callable(reap): reap()`. The Rust engine
-        // always has reap (the trait default is a no-op), so it is always called; an EngineStuck is
-        // genuinely still exiting and propagates (Python's honest answer).
-        self.engine.reap()?;
-        if self.min_free_vram_mib > 0 {
-            let mut free = self.free_vram_mib();
-            // Python's 15s window: memory just released elsewhere may take a moment.
-            let deadline = now() + FREE_VRAM_WAIT_S;
-            while free.is_some() && free.unwrap() < self.min_free_vram_mib as u64 && now() < deadline {
-                std::thread::sleep(VRAM_WAIT_BEAT);
-                free = self.free_vram_mib();
-            }
-            if free.is_some_and(|free| free < self.min_free_vram_mib as u64) {
-                let free = free.unwrap_or(0);
-                let gpus = [self.gpu_index.max(0) as u32];
-                let held = vram::holders(Some(&gpus), None);
-                let tail = if held.is_empty() { String::new() } else { format!("; held by {held}") };
-                return Err(ServerFailure::GpuBusy(format!(
-                    "the GPU is in use by another program: {free} MiB of VRAM free, the model needs {} (min_free_vram_mib){tail} - it stays unloaded until that is free",
-                    self.min_free_vram_mib
-                )));
-            }
-        }
-        // first: a GPU encoder takes its VRAM before the engine sizes its cache
-        self.restart_vision_if_down();
-        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            // shutdown began while the hook or the VRAM wait ran
-            return Err(ServerFailure::EngineDied("the server is stopping".into()));
-        }
-        // Python's `again = bool(known_ctx)`: a first load says nothing, the load bars do.
-        let again = self.engine.known_ctx() != 0;
-        if again && woke {
-            // (nor the load after a failed wake: _wake said it)
-            if self.engine.unloaded() {
-                println!("[server] loading the model again");
-            } else {
-                let mut note = self.engine.death_note();
-                if note.is_empty() {
-                    note = match self.engine.exit_code() {
-                        Some(code) => format!("the engine stopped (exit code {code})"),
-                        None => "the engine stopped (exit code None)".to_string(),
-                    };
-                }
-                match self.engine.log_path() {
-                    Some(log) => println!("[server] warning: {note}, restarting it, log {log}"),
-                    None => println!("[server] warning: {note}, restarting it"),
-                }
-            }
-        }
-        // Python's `tries = 1 if self.booting else self.start_tries`; `restart(tries) if tries else restart()`.
-        let tries = if self.booting { Some(1) } else { self.start_tries };
-        match self.engine.restart(tries) {
-            Ok(()) => {}
-            Err(ServerFailure::EngineStartError { message, log, .. }) => {
-                // a line, not a traceback; the router does not print it again
-                println!("[server] error: {} did not load: {message}", self.model);
-                if let Some(log) = log.as_deref() {
-                    println!("[server] engine log: {log}");
-                }
-                // Python's `e.shown = True`: the swap does not print the same engine error twice.
-                return Err(ServerFailure::EngineStartError {
-                    message,
-                    log,
-                    shown: true,
-                });
-            }
-            Err(e) => return Err(e),
-        }
-        if again {
-            println!("[server] engine running again");
-        }
-        // reapply the last reserve
-        if let Some(reserve) = self.vram_reserve {
-            if let Err(e) = self.engine.apply_vram_reserve(reserve) {
-                println!("[server] warning: VRAM reserve of {reserve} MiB not applied ({e})");
-            }
-        }
-        Ok(())
+        let snap = self.load_snapshot();
+        run_ensure_loaded_body(&snap)
     }
 
     /// Python's `ensure_loaded`: start the engine if it is not running, after the before_load hook and
@@ -368,7 +410,6 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             ));
         }
         if let Some(e) = &self.boot_error {
-            // Python's `EngineStartError(str(self.boot_error), self.boot_error.log)`.
             return Err(ServerFailure::EngineStartError {
                 message: e.message().to_string(),
                 log: e.log().map(str::to_string),
@@ -378,25 +419,21 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         if self.loaded() && !self.vision_down() && !self.engine.asleep() {
             return Ok(());
         }
-        // Python's `load_kind = "wake" if asleep else "weights"`; `loading = True`.
-        self.load_kind = if self.engine.asleep() { LoadKind::Wake } else { LoadKind::Weights };
-        self.loading = true;
-        // Python's `finally: self.loading = False`.
-        let out = self.ensure_loaded_body();
-        self.loading = false;
+        let kind = if self.engine.asleep() { LoadKind::Wake } else { LoadKind::Weights };
+        self.set_load_state(true, kind);
+        let snap = self.load_snapshot();
+        let out = run_ensure_loaded_body(&snap);
+        self.set_load_state(false, kind);
         match out {
             Ok(()) => {
                 if let Some(f) = &self.on_loaded {
                     f();
                 }
-                // A cold load can outlast the idle timeout: refresh it before releasing the fifo.
                 self.last_request_at = Some(now());
                 Ok(())
             }
             Err(e) => {
                 if self.booting {
-                    // the requests queued behind it get this, not a second try
-                    // Python's `boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))`.
                     let kept = match &e {
                         ServerFailure::EngineStartError { .. } => e.clone(),
                         other => ServerFailure::EngineStartError {

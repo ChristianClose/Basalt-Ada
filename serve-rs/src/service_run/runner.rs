@@ -20,6 +20,7 @@ pub(crate) fn run_chat_unit<
         live,
         stream_tools,
         pin_session,
+        embeddings,
     } = args;
     let mut text_prompt = None;
     let mut ids_prompt = Vec::new();
@@ -57,7 +58,7 @@ pub(crate) fn run_chat_unit<
         stream_tools,
         pin_session,
     };
-    run_chat_impl(CoreAccess::Shared(core), req, emit)
+    run_chat_impl(CoreAccess::Shared(core), req, embeddings, emit)
 }
 
 impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> ServiceCore<T> {
@@ -69,13 +70,14 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
         req: RunRequest,
         emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
     ) -> Result<(), SoloFailure> {
-        run_chat_impl(CoreAccess::Direct(self), req, emit)
+        run_chat_impl(CoreAccess::Direct(self), req, None, emit)
     }
 }
 
 fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
     mut access: CoreAccess<'_, T>,
     req: RunRequest,
+    emb_guard: Option<Arc<EmbeddingsGuard>>,
     emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
 ) -> Result<(), SoloFailure> {
     if let Some(live) = &req.live {
@@ -199,7 +201,10 @@ fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
 
         let marks = core.marks().map_err(setup_failure)?;
         let stop_ids = core.stop_ids();
-        let emb: Option<String> = core.embeddings.borrow().clone();
+        let emb: Option<String> = emb_guard
+            .as_ref()
+            .map(|g| g.0.clone())
+            .or_else(|| core.embeddings.borrow_mut().take());
         let engine: Arc<dyn EngineFacts> = Arc::clone(&core.engine);
         let path: Option<String> = core.request_ctx.path.clone();
         let path_ref: &str = path.as_deref().unwrap_or("");
