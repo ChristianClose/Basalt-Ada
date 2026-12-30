@@ -108,7 +108,7 @@ use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use serde_json::{json, Map, Value};
 
 /// Bind address used when neither the config nor `--host`/`--port` says otherwise.
@@ -120,6 +120,12 @@ const ENGINE_BIN_RELPATH: &str = "bin/basalt";
 /// The value reported for the serving service in `/health`.
 const SERVICE_NAME: &str = "basalt-rs";
 
+/// clap's command line, kept for `--help` — its doc comments are the operator-facing
+/// description of the twelve options that predate the flag table — and for
+/// `--print-engine-args`, the one launch option data/flags.toml genuinely lacks (Python
+/// has no such flag). The values are not read from here: the flag table's namespace is
+/// the source of truth (server.py:582-590), and clap's parser stops at the first word it
+/// does not know, so `split_rust_only_words` scans the two words out by hand.
 #[derive(Parser)]
 #[command(name = "basalt-server", about = "Basalt OpenAI-compatible inference server")]
 struct Cli {
@@ -178,6 +184,66 @@ struct Cli {
     /// engines' own reserve plus a margin.
     #[arg(long = "model-cache-mib", value_name = "MIB")]
     model_cache_mib: Option<i64>,
+}
+
+/// Split the two words the flag table does not know off the command line, so the table
+/// parser never sees them. `--print-engine-args` is this server's own convenience — Python
+/// has no such flag; the table's `[server]` section is its whole launch surface — and
+/// `--help`/`-h` print the options and exit, as they always have. They are scanned for by
+/// hand because clap's parser stops at the first word it does not know: with the table's
+/// flags on the command line, `--max-queue 5 --print-engine-args` would lose the second
+/// word to clap (its `ignore_errors` swallows the error but not the stop). The scan is
+/// positional — a word is taken wherever it sits, and the rest ride on untouched.
+fn split_rust_only_words(words: &[String]) -> (bool, bool, Vec<String>) {
+    let mut print_engine_args = false;
+    let mut help = false;
+    let mut rest = Vec::with_capacity(words.len());
+    for word in words {
+        match word.as_str() {
+            "--print-engine-args" => print_engine_args = true,
+            "--help" | "-h" => help = true,
+            _ => rest.push(word.clone()),
+        }
+    }
+    (print_engine_args, help, rest)
+}
+
+/// server.py:619-641: the API key's bootstrap over the namespace's `api_key` and
+/// `api_key_file`, both of which default to "" (data/flags.toml). An empty `--api-key`
+/// would silently disable authentication, so the words are scanned for one before anything
+/// else — `argv` is the first model's combined words, Python's `used_argv = settings[0][1]`
+/// (server.py:618), the config file's included. The key file is the alternative to
+/// `--api-key`, not a second source: giving both is refused. `Err` is the message the start
+/// aborts on.
+fn api_key_text(argv: &[String], api_key: &str, api_key_file: &str) -> Result<String, String> {
+    for (i, word) in argv.iter().enumerate() {
+        let empty_value =
+            word == "--api-key" && i + 1 < argv.len() && argv[i + 1].trim().is_empty();
+        if empty_value || word.trim() == "--api-key=" {
+            return Err("--api-key is empty (give a key, or leave it out)".to_string());
+        }
+    }
+    if !api_key_file.is_empty() {
+        if !api_key.is_empty() {
+            return Err("give --api-key or --api-key-file, not both".to_string());
+        }
+        return security::api_key_from_file(api_key_file);
+    }
+    Ok(api_key.to_string())
+}
+
+/// The `--port` the namespace holds, as the u16 the socket binds. The table's default is
+/// 8080 (data/flags.toml), and the config file's `server.port` reached the namespace
+/// through its own words, so this is Python's `a.port` — `check_listener(a.host, a.port,
+/// "--port")` at server.py:660 — with the range check clap's `Option<u16>` used to make at
+/// parse time. `Err` stops the start.
+fn port_of(a: &config::Namespace) -> Result<u16, String> {
+    let value = a
+        .get("port")
+        .and_then(Value::as_i64)
+        .unwrap_or(DEFAULT_PORT as i64);
+    u16::try_from(value)
+        .map_err(|_| format!("--port: port number out of range 0-65535 (got {value})"))
 }
 
 /// Python's server.py:523-524: the margin of available RAM kept free above the engines' own reserve
@@ -287,7 +353,6 @@ struct AppState {
     cors_origins: Vec<String>,
     /// Every non-IP name this server answers to (the bind address and `--allowed-host`), for the
     /// Origin/Host checks the page routes make. The counterpart of `shared.host_names`.
-    #[allow(dead_code)] // staged: the foreign/own-page dispatch reads this
     host_names: Vec<String>,
     /// The router that owns each model's service — the counterpart of server.py's `router`. The
     /// model routes and the coupled status/props/control routes drive it.
@@ -355,13 +420,38 @@ fn startup_totals_path(
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt().with_env_filter(log_filter()).init();
-    let cli = Cli::parse();
+    // Review item 7: the flag table is the source of truth for the launch options. Python
+    // builds its parser from data/flags.toml (server.py:582) and reads the options every
+    // model shares off the first model's namespace — `a = settings[0][0]` (server.py:590):
+    // "the options every model shares read the same in each". The table is embedded in the
+    // binary (flag_table.rs's include_str), so this needs no source checkout at run time,
+    // and the config file's `server` section reaches the namespace through its own words,
+    // which keeps command line > config file > the table's defaults.
+    let cli_words: Vec<String> = std::env::args().skip(1).collect();
+    let (print_engine_args, help, words) = split_rust_only_words(&cli_words);
+    if help {
+        let _ = Cli::command().print_help();
+        return;
+    }
+    let parser = config::build_parser();
+    let settings = match config::model_settings(&parser, &words, None, None) {
+        Ok(settings) => settings,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let a = &settings[0].args;
 
-    let config_path = cli.config.clone().unwrap_or_else(|| {
-        eprintln!("[server] error: --config FILE is required");
-        std::process::exit(2);
-    });
-    let config_path = Path::new(&config_path);
+    let config_path = a
+        .get("config")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            eprintln!("[server] error: --config FILE is required");
+            std::process::exit(2);
+        });
+    let config_path = Path::new(config_path);
 
     let cfg = match config::load(config_path) {
         Ok(cfg) => cfg,
@@ -377,7 +467,10 @@ async fn main() {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let engine_bin = resolve_engine_bin(&cli.engine_bin, &config_dir);
+    let engine_bin = resolve_engine_bin(
+        &a.get("engine_bin").and_then(Value::as_str).map(str::to_string),
+        &config_dir,
+    );
 
     // Build every model's engine command line and resolve its vision encoder up front, so a bad
     // config — a malformed engine flag, a missing vision projector or sidecar binary — fails before
@@ -402,16 +495,26 @@ async fn main() {
         planned.push((model.clone(), args, vision));
     }
 
-    if cli.print_engine_args {
+    if print_engine_args {
         print_engine_commands(&engine_bin, &planned);
         return;
     }
 
-    let host = cli
-        .host
-        .or_else(|| cfg.server.host.clone())
-        .unwrap_or_else(|| DEFAULT_HOST.to_string());
-    let port = cli.port.or(cfg.server.port).unwrap_or(DEFAULT_PORT);
+    // server.py:658-660 binds `a.host`/`a.port`: the namespace already holds the config
+    // file's `server.host`/`server.port` (its words) under the command line's, so the
+    // `cli.host.or(cfg.server.host)` chain this replaces is the namespace's own merge.
+    let host = a
+        .get("host")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_HOST)
+        .to_string();
+    let port = match port_of(a) {
+        Ok(port) => port,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
 
     // The server's log ring (Python's `shared.logs`): each engine's stderr feeds it as `eng` as the
     // engines start, and the /api/logs route answers its window. One ring, shared with every pump.
@@ -484,6 +587,13 @@ async fn main() {
     // reads (Python's `s.engine.spawn` at server.py:554).
     let reserve_args: Vec<Vec<String>> =
         planned.iter().map(|(_, args, _)| args.clone()).collect();
+    // The model cache's budget, copied out of the namespace so the boot task owns a plain
+    // i64: the table's default is 0 (data/flags.toml), which is what `--model-cache-mib`
+    // not given reads as — the same 0 the old `cli.model_cache_mib.unwrap_or(0)` read.
+    let model_cache_mib = a
+        .get("model_cache_mib")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
@@ -608,7 +718,7 @@ async fn main() {
         // Python's server.py:812-813: the model cache, once every model is registered — a model is
         // parked when the router switches to another, so it needs two or more. `set_cache` is what
         // makes `has_cache()` true, and the park guard below only runs with one.
-        let cache_mib = cli.model_cache_mib.unwrap_or(0);
+        let cache_mib = model_cache_mib;
         if cache_mib != 0 && router.services().len() > 1 {
             let mut cache_args: config::Namespace = Map::new();
             cache_args.insert("model_cache_mib".to_string(), json!(cache_mib));
@@ -640,40 +750,29 @@ async fn main() {
         }
     };
 
-    let gbnf = match cli.gbnf_grammar.as_str() {
-        "on" => true,
-        "off" => false,
-        other => {
-            eprintln!("[server] error: --gbnf-grammar: on or off (got {other:?})");
-            std::process::exit(2);
-        }
-    };
+    // Python reads this flag as `a.gbnf_grammar == "on"` (server.py:400). The parser has
+    // already checked the choice — data/flags.toml gives gbnf-grammar `choices = ["on",
+    // "off"]` — so anything that is not "on", the unset Null included, is off, as the
+    // table's default reads and the old `default_value = "off"` made it.
+    let gbnf = a.get("gbnf_grammar").and_then(Value::as_str) == Some("on");
     // The engine-flag probe that decides `grammar_engine` lands with the start-up work; the server
     // always starts its engine with `--grammar on`, so the engine understands the grammar key.
     let grammar_engine = true;
 
-    // The API key, the CORS origins and the allowed hosts — server.py's bootstrap. An empty
-    // `--api-key` would silently disable authentication, so it is refused before anything else.
-    if let Some(key) = &cli.api_key {
-        if key.trim().is_empty() {
-            eprintln!("[server] error: --api-key is empty (give a key, or leave it out)");
+    // The API key, the CORS origins and the allowed hosts — server.py's bootstrap
+    // (server.py:619-641). The empty-key refusal, the key file as the alternative to
+    // `--api-key` and the both-given refusal run over the namespace's values and the words
+    // they came from, as Python's `used_argv = settings[0][1]` (server.py:618) does.
+    let key_text = match api_key_text(
+        &settings[0].argv,
+        a.get("api_key").and_then(Value::as_str).unwrap_or(""),
+        a.get("api_key_file").and_then(Value::as_str).unwrap_or(""),
+    ) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
             std::process::exit(2);
         }
-    }
-    let key_text = match (&cli.api_key_file, &cli.api_key) {
-        (Some(_), Some(_)) => {
-            eprintln!("[server] error: give --api-key or --api-key-file, not both");
-            std::process::exit(2);
-        }
-        (Some(file), None) => match security::api_key_from_file(file) {
-            Ok(line) => line,
-            Err(e) => {
-                eprintln!("[server] error: {e}");
-                std::process::exit(2);
-            }
-        },
-        (None, Some(key)) => key.clone(),
-        (None, None) => String::new(),
     };
     let api_key = match security::api_key_of(Some(&Value::String(key_text))) {
         Ok(key) => key,
@@ -682,10 +781,17 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    // `--cors-origin` and `--allowed-host`, parsed the way server.py parses them. A parse error is
-    // printed once (server.py strips the prefix its `fail` would add back).
+    // `--cors-origin` and `--allowed-host`, parsed the way server.py parses them (its
+    // `origins_of(a.cors_origin, …)` and `allowed_hosts_of(a.allowed_host)` at
+    // server.py:644-646): the namespace's list is the config file's values with the command
+    // line's over them — parse_settings' append merge — where the old clap fields carried
+    // the command line's alone. A parse error is printed once (server.py strips the prefix
+    // its `fail` would add back).
     let cors_origins = {
-        let origins = Value::Array(cli.cors_origin.iter().map(|o| Value::String(o.clone())).collect());
+        let origins = a
+            .get("cors_origin")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new()));
         match security::origins_of(Some(&origins), "--cors-origin", true) {
             Ok(o) => o,
             Err(e) => {
@@ -695,7 +801,10 @@ async fn main() {
         }
     };
     let allowed_hosts = {
-        let hosts = Value::Array(cli.allowed_host.iter().map(|h| Value::String(h.clone())).collect());
+        let hosts = a
+            .get("allowed_host")
+            .cloned()
+            .unwrap_or(Value::Array(Vec::new()));
         match security::allowed_hosts_of(Some(&hosts)) {
             Ok(h) => h,
             Err(e) => {
@@ -710,18 +819,18 @@ async fn main() {
 
     // server.py's `shared.config_text = ConfigText(shared.config_editor)` (server.py:684): the
     // console's config editor over the server's config file. The CLI arguments the editor reads
-    // are Python's `sys.argv[1:]`; the served-names and cards seams stay the editor's own
-    // defaults here, as they do for a server started without them.
-    let cli_words: Vec<String> = std::env::args().skip(1).collect();
+    // are Python's `sys.argv[1:]` — `cli_words`, the command line as typed, before the two
+    // words the table does not know were split off it; the served-names and cards seams stay
+    // the editor's own defaults here, as they do for a server started without them.
     let config_text = Arc::new(config_text::ConfigText::new(config_edit::ConfigEditor::new(
-        cli.config.as_deref(),
+        a.get("config").and_then(Value::as_str),
         cli_words.clone(),
-        cli.engine_bin.as_deref(),
+        a.get("engine_bin").and_then(Value::as_str),
     )));
     // server.py's `shared.settings_view = settings_view(a.config, sys.argv[1:])` (server.py:616):
     // what the server was started with, for GET /api/salty/config. Python lets a failing read
     // crash the start; here the route answers its 409 while the view is None.
-    let settings_view = config::settings_view(cli.config.as_deref(), &cli_words).ok();
+    let settings_view = config::settings_view(a.get("config").and_then(Value::as_str), &cli_words).ok();
 
     let state = Arc::new(AppState {
         logs: logs.clone(),
@@ -731,7 +840,9 @@ async fn main() {
         tokenizers,
         router,
         grammar: GrammarOptions {
-            enabled: !cli.no_grammar,
+            // Python's server.py:426 reads `a.grammar` — data/flags.toml's on-off flag, on
+            // by default, `--no-grammar` turning it off.
+            enabled: a.get("grammar").and_then(Value::as_bool).unwrap_or(true),
             gbnf: gbnf && grammar_engine,
             engine: grammar_engine,
         },
@@ -1930,6 +2041,95 @@ mod tests {
         );
         // A name with nothing to slug raises, as Python's totals_path_for_model does.
         assert!(startup_totals_path(Some("/m/c.totals.json"), true, " / ").is_err());
+    }
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Review item 7's guard: every flag of the table's `[server]` section reaches the
+    /// namespace `main` reads its launch options from — all 81 of them, at Python's defaults
+    /// when nothing is given. The table is embedded in the binary (flag_table.rs's
+    /// `include_str`), so this reads the same words the server does.
+    #[test]
+    fn every_server_flag_reaches_the_namespace_at_its_default() {
+        let parser = config::build_parser();
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        assert_eq!(settings.len(), 1, "no config file: model_settings returns one namespace");
+        let a = &settings[0].args;
+        // Python's defaults for flags the server reads today, spelled out so that neither a
+        // change to the table nor one to build_parser can move both sides together.
+        for (key, expected) in [
+            ("host", json!("127.0.0.1")),
+            ("port", json!(8080)),
+            ("grammar", json!(true)),
+            ("api_key", json!("")),
+            ("api_key_file", json!("")),
+            ("model_cache_mib", json!(0)),
+            ("max_loaded_models", json!(1)),
+            ("max_queue", json!(0)),
+        ] {
+            assert_eq!(a.get(key), Some(&expected), "{key} is not at its Python default");
+        }
+        // Every [server] flag of data/flags.toml has its key in the namespace.
+        let server = flag_table::load().get("server").expect("the [server] section");
+        let mut count = 0;
+        for (name, _entry) in server {
+            let dest = name.replace('-', "_");
+            assert!(a.contains_key(&dest), "the namespace has no {dest} (from --{name})");
+            count += 1;
+        }
+        assert_eq!(count, 81, "the [server] section grew or shrank");
+    }
+
+    /// The two words the flag table does not know are split off the command line before the
+    /// table parser sees them, wherever they sit; everything else rides on untouched.
+    #[test]
+    fn the_rust_only_words_are_split_off_before_the_table_sees_them() {
+        let (print, help, rest) = split_rust_only_words(&words(&[
+            "--config", "x.json", "--print-engine-args", "--max-queue", "5",
+        ]));
+        assert!(print && !help);
+        assert_eq!(rest, words(&["--config", "x.json", "--max-queue", "5"]));
+        let (print, help, rest) = split_rust_only_words(&words(&["-h", "--host", "0.0.0.0"]));
+        assert!(!print && help);
+        assert_eq!(rest, words(&["--host", "0.0.0.0"]));
+        let (print, _help, rest) =
+            split_rust_only_words(&words(&["--script", "s.py", "--print-engine-args"]));
+        assert!(print);
+        assert_eq!(rest, words(&["--script", "s.py"]));
+    }
+
+    /// server.py:619-641 over the namespace's values: an empty `--api-key` is refused by
+    /// scanning the words (the config file's included — Python's `used_argv`), the key file
+    /// is the alternative to `--api-key` and not a second source, and an absent key reads as
+    /// the table's default, "".
+    #[test]
+    fn an_empty_api_key_is_refused_by_scanning_the_words() {
+        assert_eq!(
+            api_key_text(&words(&["--config", "x.json", "--api-key", ""]), "", "").unwrap_err(),
+            "--api-key is empty (give a key, or leave it out)"
+        );
+        assert!(api_key_text(&words(&["--api-key=   "]), "", "").is_err());
+        assert!(api_key_text(&words(&["--api-key="]), "", "").is_err());
+        assert_eq!(api_key_text(&[], "secret", "").unwrap(), "secret");
+        assert_eq!(api_key_text(&[], "", "").unwrap(), "");
+        assert_eq!(
+            api_key_text(&[], "secret", "keyfile").unwrap_err(),
+            "give --api-key or --api-key-file, not both"
+        );
+    }
+
+    /// The `--port` the namespace holds, as the u16 the socket binds: the table's default
+    /// when absent, and a value outside the range refused the way clap's `u16` refused it.
+    #[test]
+    fn the_port_reads_off_the_namespace() {
+        let mut a = config::Namespace::new();
+        assert_eq!(port_of(&a).unwrap(), 8080, "absent: the table's default");
+        a.insert("port".to_string(), json!(9090));
+        assert_eq!(port_of(&a).unwrap(), 9090);
+        a.insert("port".to_string(), json!(99999));
+        assert!(port_of(&a).is_err());
     }
 
     /// A `MakeWriter` that collects everything written to it, so a test can assert on

@@ -45,13 +45,6 @@ const FLAG_CONV_DISK_MIB: &str = "--conversation-cache-disk-mib";
 /// Engine flag naming the conversation-cache directory.
 const FLAG_CONV_DIR: &str = "--conversation-cache-dir";
 
-/// The `server` section of the config file.
-#[derive(Default)]
-pub struct ServerSection {
-    pub host: Option<String>,
-    pub port: Option<u16>,
-}
-
 /// One entry of the config's `models` list, resolved far enough to build its engine command line.
 #[derive(Clone)]
 pub struct ConfiguredModel {
@@ -75,7 +68,6 @@ pub struct Config {
     pub models: Vec<ConfiguredModel>,
     /// The shared top-level `engine` section, in config order.
     pub engine: Map<String, Value>,
-    pub server: ServerSection,
 }
 
 /// What a model's `vision` setting means for the encoder the server builds for it: no encoder, the
@@ -417,14 +409,6 @@ pub fn from_text(raw: &str, config_dir: &Path) -> Result<Config, String> {
         None | Some(_) => Map::new(),
     };
 
-    let server = match root.get("server").and_then(Value::as_object) {
-        Some(obj) => ServerSection {
-            host: obj.get("host").and_then(Value::as_str).map(str::to_string),
-            port: obj.get("port").and_then(Value::as_u64).map(|p| p as u16),
-        },
-        None => ServerSection::default(),
-    };
-
     let models_value = root
         .get("models")
         .and_then(Value::as_array)
@@ -487,7 +471,6 @@ pub fn from_text(raw: &str, config_dir: &Path) -> Result<Config, String> {
         version,
         models,
         engine,
-        server,
     })
 }
 
@@ -3093,7 +3076,10 @@ pub fn parse_known_args(parser: &Parser, words: &[String]) -> Result<(Namespace,
 #[derive(Debug)]
 pub struct Parsed {
     pub args: Namespace,
-    #[allow(dead_code)] // staged: the config console echoes the parsed command words.
+    /// The words the namespace's values came from — the config file's and the command
+    /// line's combined. Python's `used_argv = settings[0][1]` (server.py:618); the API-key
+    /// bootstrap scans it for an empty `--api-key` (server.py:619-623). The config console
+    /// will echo the parsed command words through it too.
     pub argv: Vec<String>,
     pub file_words: Vec<String>,
     pub cli_words: Vec<String>,
