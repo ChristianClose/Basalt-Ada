@@ -210,7 +210,11 @@ struct ModelInfo {
 /// server's lifetime; the chat milestone drives requests through them.
 struct AppState {
     models: Vec<ModelInfo>,
-    engines: Vec<engine::Engine>,
+    /// Each engine, appended as it reaches READY — empty while its model is still starting, which
+    /// is why this is shared rather than a plain `Vec` built before the socket opens. The chat
+    /// routes read their engine facts off the router's granted replica; this is what the raw
+    /// routes' bias check reads, and it tolerates a model whose engine has not arrived.
+    engines: Arc<std::sync::Mutex<Vec<engine::Engine>>>,
     /// Each model's tokenizer, index-aligned with `models`/`engines`, so the chat handler can decode the
     /// engine's tokens.
     tokenizers: Vec<Arc<tokenizer::Tokenizer>>,
@@ -355,11 +359,36 @@ async fn main() {
     let logs = Arc::new(logbuf::LogBuffer::new());
     logbuf::install_srv_tee(logs.clone()); // the server's own output joins the ring as "srv" (Python's TeeStream)
 
-    // Start each model's engine and load its tokenizer, collecting what the API reports about it.
+    // The facts that come off the CONFIG rather than off an engine — each model's name and its
+    // tokenizer — are read here, before the socket opens, so the model list, `/v1/models` and the
+    // tokenizer routes answer while the engines are still loading. Python's `Registry` slots are
+    // built from the config the same way (`server.py:678`), before its `register()` thread runs.
     let mut models = Vec::with_capacity(planned.len());
-    let mut engines = Vec::with_capacity(planned.len());
     let mut tokenizers = Vec::with_capacity(planned.len());
-    let mut services: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(planned.len());
+    let mut registry_entries = Vec::with_capacity(planned.len());
+    for (model, _args, _vision) in &planned {
+        models.push(ModelInfo {
+            name: model.model_name.clone(),
+        });
+        tokenizers.push(Arc::new(load_tokenizer(model)));
+        // Python's `Registry.__init__` entries: `(name, model file name, configured max_context)`.
+        // No entry states a configured context here, so each slot reports the engine's own.
+        registry_entries.push((
+            model.model_name.clone(),
+            model
+                .pack
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            None::<u64>,
+        ));
+    }
+    // The engines themselves, appended as each one reaches READY. Shared so a request that resolves
+    // a model can read its engine's facts the moment they exist; `None` until then, which is the
+    // graceful "nothing to check against yet" the bias check already documents.
+    let engines: Arc<std::sync::Mutex<Vec<engine::Engine>>> =
+        Arc::new(std::sync::Mutex::new(Vec::with_capacity(planned.len())));
+
     // server.py:776: the base of the lifetime counters' file. `--totals-file` is not a flag yet (the
     // launch-options item), so this is Python's default — `<config>.totals.json` beside the config,
     // or None when neither is set. Several models each keep their own file (server.py:777-782), and
@@ -367,7 +396,36 @@ async fn main() {
     let totals_base = totals::totals_path_of(None, config_path.to_str());
     let multi = planned.len() > 1;
     let mut totals_owner: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (model, args, vision_plan) in planned {
+    // The router that owns every model's service; the status/props/control routes drive it. It is
+    // built EMPTY here and each model is registered as its engine reaches READY (Python's
+    // `Router([], …)` at server.py:685 — before its socket opens and before its `register()` thread
+    // at :855), so the socket can open while the models are still loading.
+    let router = match router::Router::new(Vec::new(), router::RouterConfig::default()) {
+        Ok(router) => router,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
+    // Python's `Registry` (server.py:678), attached before anything is registered: the slots are
+    // known from the config, so `/health` and the starting guard report how far the start has got
+    // instead of the server simply not answering.
+    let registry = Arc::new(startup::Registry::new(registry_entries));
+    router.attach_registry(Arc::clone(&registry));
+
+    // Python's `register()` (server.py:731-831), run as a background task: each engine is started,
+    // its service built and registered through `add_service` the moment it reaches READY. The
+    // socket opens before this runs, so a client that connects during a slow multi-model boot
+    // reaches `/health` — which now reports the start's progress — instead of a refused connection.
+    // The three handles the task needs are cloned here because the served state keeps its own.
+    let logs_for_boot = logs.clone();
+    let engines_for_boot = Arc::clone(&engines);
+    let router_for_boot = Arc::clone(&router);
+    let boot = async move {
+        let logs = logs_for_boot;
+        let engines = engines_for_boot;
+        let router = router_for_boot;
+        for (index, (model, args, vision_plan)) in planned.into_iter().enumerate() {
         tracing::info!("starting engine for {} …", model.model_name);
         match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
             Ok(eng) => {
@@ -446,12 +504,21 @@ async fn main() {
                 }
                 // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
                 let vision_card = config::vision_card_of(&model).map(|card| card as i64);
-                services.push(Arc::new(service_unit::ServiceUnit::new(core, vision_card)));
-                models.push(ModelInfo {
-                    name: model.model_name.clone(),
-                });
-                engines.push(eng);
-                tokenizers.push(Arc::new(tokenizer));
+                // Register the model: from now on requests are served by it, and the registry slot
+                // marks it ready (Python's `router.add_service(s, i, pool)`, server.py:801). No
+                // replicas: the pool's per-card plans land with the router-config item.
+                router.add_service(
+                    Arc::new(service_unit::ServiceUnit::new(core, vision_card)),
+                    index,
+                    Vec::new(),
+                );
+                // Index-aligned with `models`/`tokenizers`: the loop is sequential and both were
+                // built in config order, so this push lands at the resolved model's index.
+                engines
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(eng);
+                let _ = tokenizer;
             }
             Err(e) => {
                 eprintln!("[server] error: {}: {e}", model.model_name);
@@ -472,7 +539,16 @@ async fn main() {
                 std::process::exit(2);
             }
         }
-    }
+        }
+        registry.finish();
+        // server.py:816-818, after the registration loop: one hardware sampler over the cards of
+        // every model — it reads the cards off the registered services, so it cannot start before
+        // the first one is registered — and then the park guard when a model cache exists.
+        router.start_telemetry();
+        if router.has_cache() {
+            router.start_guard();
+        }
+    };
 
     let gbnf = match cli.gbnf_grammar.as_str() {
         "on" => true,
@@ -542,26 +618,6 @@ async fn main() {
     // flag sets them, so Python's `shared.trusted_origins` is always [] too.
     let host_names: Vec<String> = security::host_names_for(&host, &allowed_hosts, &[]).into_iter().collect();
 
-    // The router that owns every model's service; the status/props/control routes drive it.
-    let router = match router::Router::new(services, router::RouterConfig::default()) {
-        Ok(router) => router,
-        Err(e) => {
-            eprintln!("[server] error: {e}");
-            std::process::exit(2);
-        }
-    };
-    // server.py's `router.start_telemetry()`: one hardware sampler over the cards of every model,
-    // mirrored onto the engines — the services' reports read it through `set_telemetry`.
-    router.start_telemetry();
-
-    // server.py:817-818's `if router.cache is not None: router.start_guard()`: keep the machine's
-    // RAM above the floor while models are parked. The cache only exists when a model-cache budget
-    // was configured, so this stays dormant until one is — exactly as Python is without
-    // --model-cache-mib (the router's config lands with the `--model-cache-mib` flag itself).
-    if router.has_cache() {
-        router.start_guard();
-    }
-
     // server.py's `shared.config_text = ConfigText(shared.config_editor)` (server.py:684): the
     // console's config editor over the server's config file. The CLI arguments the editor reads
     // are Python's `sys.argv[1:]`; the served-names and cards seams stay the editor's own
@@ -606,6 +662,12 @@ async fn main() {
         }
     };
     tracing::info!("ready: http://{addr}/v1");
+
+    // The engines start now that the socket is open (review items 2 and 3): Python binds at
+    // server.py:687 and only then starts its `register()` thread (:855), so a client that reaches
+    // the server during a slow boot gets `/health` and the start's progress rather than a refused
+    // connection.
+    tokio::spawn(boot);
 
     // The peer address rides with every request: the console's config editor reads it as
     // handler.py reads `self.client_address` (its `on_this_machine`/`may_save` calls).
@@ -1836,6 +1898,72 @@ mod tests {
         );
     }
 
+    /// **Review items 2 and 3: the server answers while its models are still starting.** The
+    /// socket used to open only after every engine had reached READY, so a client that connected
+    /// during a slow multi-model boot got a refused connection and `/health` — the route that
+    /// exists to report a load in progress — could never be reached. The router now exists empty
+    /// with a registry attached, so the start's progress is reportable and `/health` answers from
+    /// the first moment the port is open.
+    #[tokio::test]
+    async fn the_server_answers_before_any_engine_has_started() {
+        // The router as main() builds it: no services, the config's slots attached.
+        let router = router::Router::new(Vec::new(), router::RouterConfig::default())
+            .expect("an empty router builds");
+        let registry = Arc::new(startup::Registry::new(vec![(
+            "m".to_string(),
+            "m.basalt".to_string(),
+            None,
+        )]));
+        router.attach_registry(Arc::clone(&registry));
+        assert!(
+            router.registering(),
+            "the server reports itself as still registering"
+        );
+        let text = router.starting_text();
+        assert!(
+            text.contains("0 of 1"),
+            "the start's progress names the one model still to come; got {text:?}"
+        );
+
+        // A served state over that router, with no engine behind it — the state a request meets
+        // during the boot.
+        let state = Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo {
+                name: "m".to_string(),
+            }],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tokenizers: Vec::new(),
+            router: Arc::clone(&router),
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            config_text: None,
+            settings_view: None,
+        });
+        let (status, body, _) = routed(state.clone(), "GET", "/health").await;
+        assert_eq!(
+            status,
+            200,
+            "/health answers while the engine is still loading; got {body}"
+        );
+        assert_eq!(body["loaded"], json!(false), "nothing is loaded yet");
+        // The model list comes from the config's slots, so it is already there.
+        let (status, models, _) = routed(state, "GET", "/v1/models").await;
+        assert_eq!(status, 200, "the model list answers during the boot");
+        assert_eq!(
+            models["data"].as_array().map(|rows| rows.len()).unwrap_or(0),
+            1,
+            "the configured model is listed before its engine starts; got {models}"
+        );
+
+        // Once the start is over the server stops reporting itself as registering.
+        registry.finish();
+        assert!(!router.registering(), "the registration is finished");
+    }
+
     /// An empty router — these test states carry no models, so there are no services to route.
     fn empty_router() -> Arc<router::Router> {
         router::Router::new(Vec::new(), router::RouterConfig::default())
@@ -1847,7 +1975,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models,
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: empty_router(),
             grammar: GrammarOptions::default(),
@@ -1970,7 +2098,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models: Vec::new(),
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: empty_router(),
             grammar: GrammarOptions::default(),
@@ -2123,7 +2251,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models: Vec::new(),
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),
@@ -2199,7 +2327,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models: Vec::new(),
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),
@@ -2848,7 +2976,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models: Vec::new(),
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),
@@ -3349,7 +3477,7 @@ mod tests {
             models: vec![ModelInfo {
                 name: name.to_string(),
             }],
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),
@@ -3568,7 +3696,7 @@ mod tests {
             models: vec![ModelInfo {
                 name: name.to_string(),
             }],
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),
@@ -3725,7 +3853,7 @@ mod tests {
             logs: Arc::new(logbuf::LogBuffer::new()),
             ui_state: std::sync::OnceLock::new(),
             models: vec![ModelInfo { name: name.to_string() }],
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: vec![Arc::new(test_tokenizer())],
             router: built,
             grammar: GrammarOptions::default(),
@@ -3852,7 +3980,7 @@ mod tests {
                 .iter()
                 .map(|name| ModelInfo { name: name.to_string() })
                 .collect(),
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router: built,
             grammar: GrammarOptions::default(),

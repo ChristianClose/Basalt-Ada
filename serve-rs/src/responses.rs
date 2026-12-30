@@ -4106,7 +4106,7 @@ mod route_tests {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
             }],
-            engines: vec![],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: vec![],
             router: crate::router::Router::new(Vec::new(), crate::router::RouterConfig::default())
                 .expect("an empty router builds"),

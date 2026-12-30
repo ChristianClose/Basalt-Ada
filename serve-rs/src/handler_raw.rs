@@ -1111,7 +1111,7 @@ mod disconnect_tests {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
             }],
-            engines: vec![],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: vec![],
             router: Arc::clone(&router),
             grammar: crate::GrammarOptions::default(),
@@ -1227,7 +1227,7 @@ mod disconnect_tests {
             models: vec![crate::ModelInfo {
                 name: "m".into(),
             }],
-            engines: vec![],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: vec![],
             router: Arc::clone(&router),
             grammar: crate::GrammarOptions::default(),
@@ -1497,11 +1497,13 @@ pub async fn completions(
     // The logit bias is checked against the engine's vocabulary facts. Before the engine has started
     // there is nothing to check against, so it passes through unchecked, as Python's `checked_bias`
     // does with an unstarted engine.
-    let info = state.engines.get(index).map(|engine| engine.info());
-    let batch = state
-        .engines
-        .get(index)
-        .map_or(0, |engine| engine.batch());
+    let (info, batch) = {
+        let engine_slot = state.engines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            engine_slot.get(index).map(|engine| engine.info()),
+            engine_slot.get(index).map_or(0, |engine| engine.batch()),
+        )
+    };
     match crate::logit_bias::checked(request.get("logit_bias"), info.as_ref(), batch) {
         Ok(bias) => {
             sampling.insert(crate::logit_bias::REQUEST_KEY.to_string(), json!(bias));

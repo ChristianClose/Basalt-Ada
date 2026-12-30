@@ -2825,7 +2825,7 @@ mod tests {
             models: vec![ModelInfo {
                 name: "m".to_string(),
             }],
-            engines: Vec::new(),
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
             tokenizers: Vec::new(),
             router,
             grammar: super::super::GrammarOptions::default(),
