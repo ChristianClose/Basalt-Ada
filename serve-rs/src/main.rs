@@ -171,6 +171,65 @@ struct Cli {
     /// A host name a page of another site may use the model from. Repeatable.
     #[arg(long = "allowed-host", value_name = "HOST")]
     allowed_host: Vec<String>,
+
+    /// MiB of switched-away models the router parks, least recently used out first (0: off).
+    /// Needs two or more models in the config: a model is parked when the router switches to
+    /// another. `--model-cache-mib` also ends a parked model once available RAM drops under the
+    /// engines' own reserve plus a margin.
+    #[arg(long = "model-cache-mib", value_name = "MIB")]
+    model_cache_mib: Option<i64>,
+}
+
+/// Python's server.py:523-524: the margin of available RAM kept free above the engines' own reserve
+/// while models are parked, and the reserve assumed when a model's engine sets none.
+const RAM_FLOOR_BEAT_MIB: i64 = 1024;
+const RAM_RESERVE_DEFAULT_MIB: i64 = 2048;
+
+/// Python's server.py:542-560 `model_cache_plan`: the model cache's budget and RAM floor in MiB.
+/// Pure — the budget, each model engine's `--ram-reserve-mib` (`None` when it sets none) and the
+/// machine's total RAM go in; `Err` is the message the start aborts on. The floor is the highest
+/// reserve of any model plus the margin, so the cache ends a parked model before the engines' own
+/// RAM guard acts.
+fn model_cache_plan(
+    cache_mib: i64,
+    reserves: &[Option<i64>],
+    total_mib: Option<u64>,
+) -> Result<(i64, i64), String> {
+    if cache_mib == 0 {
+        return Ok((0, 0));
+    }
+    // `max(RAM_RESERVE_DEFAULT_MIB if r is None else r for r in reserves)`.
+    let reserve = reserves
+        .iter()
+        .map(|r| r.unwrap_or(RAM_RESERVE_DEFAULT_MIB))
+        .max()
+        .unwrap_or(RAM_RESERVE_DEFAULT_MIB);
+    let floor = reserve + RAM_FLOOR_BEAT_MIB;
+    if let Some(total) = total_mib {
+        if cache_mib > total as i64 - floor {
+            return Err(format!(
+                "--model-cache-mib {cache_mib} is more than this machine can park: {total} MiB of RAM, \
+                 {floor} MiB of it kept free (ram-reserve-mib {reserve})"
+            ));
+        }
+    }
+    Ok((cache_mib, floor))
+}
+
+/// The `--ram-reserve-mib` an engine's command line sets (`None` when it sets none). Python reads
+/// the same flag off each service's spawn arguments at server.py:554.
+fn ram_reserve_of(args: &[String]) -> Option<i64> {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if word != "--ram-reserve-mib" {
+            continue;
+        }
+        if let Some(value) = words.next() {
+            return value.parse::<i64>().ok();
+        }
+        return None;
+    }
+    None
 }
 
 /// The server's grammar options — the counterpart of the `grammar`, `gbnf_grammar` and
@@ -421,6 +480,10 @@ async fn main() {
     let logs_for_boot = logs.clone();
     let engines_for_boot = Arc::clone(&engines);
     let router_for_boot = Arc::clone(&router);
+    // Each model's engine command line, for the `--ram-reserve-mib` the model cache's RAM floor
+    // reads (Python's `s.engine.spawn` at server.py:554).
+    let reserve_args: Vec<Vec<String>> =
+        planned.iter().map(|(_, args, _)| args.clone()).collect();
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
@@ -542,6 +605,32 @@ async fn main() {
         }
         }
         registry.finish();
+        // Python's server.py:812-813: the model cache, once every model is registered — a model is
+        // parked when the router switches to another, so it needs two or more. `set_cache` is what
+        // makes `has_cache()` true, and the park guard below only runs with one.
+        let cache_mib = cli.model_cache_mib.unwrap_or(0);
+        if cache_mib != 0 && router.services().len() > 1 {
+            let mut cache_args: config::Namespace = Map::new();
+            cache_args.insert("model_cache_mib".to_string(), json!(cache_mib));
+            let reserves: Vec<Option<i64>> = reserve_args.iter().map(|a| ram_reserve_of(a)).collect();
+            let (cache, floor) = match start_checks::check_model_cache(&cache_args, router.services().len())
+                .and_then(|()| model_cache_plan(cache_mib, &reserves, service_sleep::meminfo_mib("MemTotal")))
+            {
+                Ok(plan) => plan,
+                Err(e) => {
+                    eprintln!("[server] error: {e}");
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = router.set_cache(cache, floor) {
+                eprintln!("[server] error: {e}");
+                std::process::exit(2);
+            }
+            println!(
+                "[server] parking: up to {cache} MiB of switched-away models, least recently used out \
+                 first; ends one when RAM available drops under {floor} MiB"
+            );
+        }
         // server.py:816-818, after the registration loop: one hardware sampler over the cards of
         // every model — it reads the cards off the registered services, so it cannot start before
         // the first one is registered — and then the park guard when a model cache exists.
@@ -2353,6 +2442,73 @@ mod tests {
             config_text: None,
             settings_view: None,
         })
+    }
+
+    /// **Review item 8: the model cache's plan.** Python's `model_cache_plan` (server.py:542-560)
+    /// turns the budget, the models' own `--ram-reserve-mib` and the machine's RAM into the cache
+    /// and the RAM floor. The router carried `RouterConfig::default()` — `cache_mib: 0` — so in
+    /// production the cache never existed, `has_cache()` was false and the park guard never started.
+    #[test]
+    fn the_model_cache_plan_floors_under_the_highest_reserve() {
+        // Off: no cache, no floor.
+        assert_eq!(model_cache_plan(0, &[Some(4096)], Some(32_768)), Ok((0, 0)));
+        // The floor is the highest reserve of any model plus the margin, so the cache ends a parked
+        // model before the engines' own RAM guard acts.
+        assert_eq!(
+            model_cache_plan(8192, &[Some(1024), Some(4096), Some(2048)], Some(32_768)),
+            Ok((8192, 4096 + RAM_FLOOR_BEAT_MIB)),
+            "the highest reserve sets the floor"
+        );
+        // A model whose engine sets no reserve is assumed to keep the default one.
+        assert_eq!(
+            model_cache_plan(8192, &[Some(512), None], Some(32_768)),
+            Ok((8192, RAM_RESERVE_DEFAULT_MIB + RAM_FLOOR_BEAT_MIB)),
+            "a missing reserve falls back to the default"
+        );
+        // A machine whose total is unknown is not checked against.
+        assert_eq!(
+            model_cache_plan(1_000_000, &[Some(1024)], None),
+            Ok((1_000_000, 1024 + RAM_FLOOR_BEAT_MIB)),
+            "an unknown total refuses nothing"
+        );
+    }
+
+    /// A budget the machine cannot park refuses the start, naming the numbers (server.py:555-557).
+    #[test]
+    fn a_model_cache_bigger_than_the_machine_can_park_refuses_the_start() {
+        let err = model_cache_plan(30_000, &[Some(2048)], Some(32_768)).unwrap_err();
+        assert_eq!(
+            err,
+            "--model-cache-mib 30000 is more than this machine can park: 32768 MiB of RAM, 3072 MiB \
+             of it kept free (ram-reserve-mib 2048)",
+            "the refusal names the budget, the RAM, the floor and the reserve"
+        );
+        // Exactly the room available is enough; one MiB over is not.
+        assert_eq!(
+            model_cache_plan(32_768 - 3072, &[Some(2048)], Some(32_768)),
+            Ok((29_696, 3072))
+        );
+    }
+
+    /// The `--ram-reserve-mib` the floor reads comes off each engine's own command line
+    /// (server.py:554).
+    #[test]
+    fn the_ram_reserve_is_read_off_each_engine_command_line() {
+        assert_eq!(
+            ram_reserve_of(&["--serve".to_string(), "--ram-reserve-mib".to_string(), "3072".to_string()]),
+            Some(3072)
+        );
+        assert_eq!(
+            ram_reserve_of(&["--serve".to_string(), "--ctx-size".to_string(), "4096".to_string()]),
+            None,
+            "an engine that sets no reserve has none"
+        );
+        // A trailing flag with no value, and a value that is not a number, are both "none".
+        assert_eq!(ram_reserve_of(&["--ram-reserve-mib".to_string()]), None);
+        assert_eq!(
+            ram_reserve_of(&["--ram-reserve-mib".to_string(), "many".to_string()]),
+            None
+        );
     }
 
     /// **Review item 6: a model's `sampling` block reaches the requests it serves.** The whole
