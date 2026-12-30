@@ -35,6 +35,7 @@ mod flags;
 mod frontend;
 mod gemma4;
 mod glm5next;
+mod gpu_pool;
 mod grammar;
 mod handler_body;
 mod handler_console;
@@ -710,6 +711,35 @@ async fn main() {
         .iter()
         .map(|s| s.args.get("more_samplers").and_then(Value::as_str) == Some("on"))
         .collect();
+    // Python's `plan_of` (server.py:196-201) reads each model's own `gpu-mode`, `gpu` and engine
+    // words: a `gpu-mode pool` model resolves one engine plan per GPU (`pool_plans`,
+    // server.py:144-159) and `replica_configs` (server.py:162-189) gives each replica its own
+    // CUDA view, engine log and conversation cache. Copy the per-model halves out here so the
+    // boot task owns plain data, as the three lists above do.
+    let pool_modes: Vec<bool> = settings
+        .iter()
+        .map(|s| {
+            vision::gpu_text(s.args.get("gpu_mode").unwrap_or(&Value::Null)) == "pool"
+        })
+        .collect();
+    let gpu_values: Vec<Value> = settings
+        .iter()
+        .map(|s| s.args.get("gpu").cloned().unwrap_or(Value::Null))
+        .collect();
+    let plan_words: Vec<Vec<String>> = settings
+        .iter()
+        .map(|s| {
+            let mut words = s.file_words.clone();
+            words.extend(s.cli_words.iter().cloned());
+            words
+        })
+        .collect();
+    // Python's `a.max_running_cards` (server.py:265-273): a per-card slot list ("max-running":
+    // "16,8") is a pool setting; config.rs parses it into this key.
+    let max_running_lists: Vec<Value> = settings
+        .iter()
+        .map(|s| s.args.get("max_running_cards").cloned().unwrap_or(Value::Null))
+        .collect();
     // Python's server.py:740: `known = engine_flags_of(engine_bin) if engine_bin else None` — the
     // engine's own flag list (`--list-flags`; no GPU), which the --more-samplers capability
     // warning reads. An `Err` gives up the start as Python's `give_up(str(e))` does.
@@ -923,21 +953,106 @@ async fn main() {
         } else {
             vision_plan
         };
+        // Python's server.py:769-770: `configs = replica_configs(cfgs[i])` — a `gpu-mode pool`
+        // model resolves one engine plan per GPU (`pool_plans`, server.py:144-159) and each
+        // replica gets its own CUDA view, engine log and conversation cache (`replica_configs`,
+        // server.py:162-189). Python's `check_settings` already refused pool + mock engine
+        // (start_checks.rs), and `plan_of` skips the engine for a mock (server.py:197).
+        let pool_specs: Vec<gpu_pool::ReplicaSpec> =
+            if pool_modes.get(index).copied().unwrap_or(false) && !mock_engine {
+                let gpu_value = gpu_values.get(index).cloned().unwrap_or(Value::Null);
+                let words = plan_words.get(index).cloned().unwrap_or_default();
+                let mut run =
+                    vision::real_plan_run as fn(&[String]) -> Result<vision::PlanRun, String>;
+                let plans = match gpu_pool::pool_plans(
+                    &mut run,
+                    &engine_bin.to_string_lossy(),
+                    &model.pack.to_string_lossy(),
+                    &gpu_value,
+                    &words,
+                ) {
+                    Ok(plans) => plans,
+                    Err(e) => {
+                        eprintln!("[server] error: {}: {e}", model.model_name);
+                        std::process::exit(2);
+                    }
+                };
+                // Python's check_model (server.py:265-273): a per-card slot list ("max-running":
+                // "16,8") is a pool setting — one count per card, in gpu order, and the count must
+                // match the plan's.
+                let cards: Option<Vec<i64>> =
+                    match max_running_lists.get(index).cloned().unwrap_or(Value::Null) {
+                        Value::Array(items) if !items.is_empty() => {
+                            let counts: Option<Vec<i64>> =
+                                items.iter().map(Value::as_i64).collect();
+                            match counts {
+                                Some(counts) if counts.len() == plans.len() => Some(counts),
+                                _ => {
+                                    eprintln!(
+                                        "[server] error: {}: max-running names {} counts for {} pool cards: give one per card, in the order of gpu",
+                                        model.model_name,
+                                        items.len(),
+                                        plans.len()
+                                    );
+                                    std::process::exit(2);
+                                }
+                            }
+                        }
+                        _ => None,
+                    };
+                // Python's check_model (server.py:286-290) adds `--gpu`, `--gpu-mode` and
+                // `--gpu-share` to `cfg["args"]` only OUTSIDE a pool, so the pool's base words
+                // carry none of them; each replica adds its own `--gpu 0` (server.py:172).
+                let base_args = gpu_pool::strip_gpu_flags(&args);
+                let base = gpu_pool::ReplicaBase {
+                    plans: &plans,
+                    args: &base_args,
+                    items: banner_items
+                        .get(index)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
+                    log: None,
+                    max_running_cards: cards.as_deref(),
+                };
+                match gpu_pool::replica_configs(&base, &gpu_pool::random_nonce()) {
+                    Ok(specs) => specs,
+                    Err(e) => {
+                        eprintln!("[server] error: {}: {e}", model.model_name);
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                // Python's check_model (server.py:265-267): a per-card slot list without
+                // gpu-mode pool is a refusal.
+                if !mock_engine {
+                    if let Value::Array(items) =
+                        max_running_lists.get(index).cloned().unwrap_or(Value::Null)
+                    {
+                        if !items.is_empty() {
+                            let joined: Vec<String> = items.iter().map(Value::to_string).collect();
+                            eprintln!(
+                                "[server] error: {}: max-running {}: one count per card needs gpu-mode pool; other modes take one number",
+                                model.model_name,
+                                joined.join(",")
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                Vec::new()
+            };
         // Python's server.py:407-424, before the engine starts: the model's startup line — its
         // items less the shared ones, the sampling defaults and the vision item — then the lines
         // its skipped top-level settings name, then the lazy notice. A mock engine prints none of
         // it (server.py:401 gates the whole block).
         if !mock_engine {
-            let mut shown = banner_shown(
+            let shown_base = banner_shown(
                 banner_items.get(index).map(Vec::as_slice).unwrap_or(&[]),
                 &banner_shared,
             );
-            shown.extend(config::sampling_items(&sampling_defaults));
-            if let Some(item) =
-                vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }))
-            {
-                shown.push(item);
-            }
+            let sampling_items = config::sampling_items(&sampling_defaults);
+            let vision_item =
+                vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }));
             // server.py:409-412: a repetition penalty with nothing else filtering it warns first.
             if config::unfiltered_penalty(&sampling_defaults) {
                 eprintln!(
@@ -951,21 +1066,52 @@ async fn main() {
                     )
                 );
             }
-            println!(
-                "{}",
-                config::model_line(&model.model_name, banner_width, &shown)
-            );
-            for line in banner_start_lines(
-                banner_skipped.get(index).map(Vec::as_slice).unwrap_or(&[]),
-            ) {
-                println!("{line}");
-            }
-            // server.py:423-424: `--lazy` on a single-model start says the model is unloaded.
-            if lazy && !multi {
+            if pool_specs.is_empty() {
+                let mut shown = shown_base;
+                shown.extend(sampling_items);
+                if let Some(item) = vision_item {
+                    shown.push(item);
+                }
                 println!(
                     "{}",
-                    console::tagged("model", "unloaded, the first request loads it")
+                    config::model_line(&model.model_name, banner_width, &shown)
                 );
+                for line in banner_start_lines(
+                    banner_skipped.get(index).map(Vec::as_slice).unwrap_or(&[]),
+                ) {
+                    println!("{line}");
+                }
+                // server.py:423-424: `--lazy` on a single-model start says the model is unloaded.
+                if lazy && !multi {
+                    println!(
+                        "{}",
+                        console::tagged("model", "unloaded, the first request loads it")
+                    );
+                }
+            } else {
+                // Python's build_model prints one line per replica (server.py:410-415 over
+                // replica_configs' `items`/`start_lines`, server.py:187-188): the model's items
+                // plus the replica's tag, then the plan's own notes. The skipped-flag lines do
+                // not print for a pool — replica_configs replaces `start_lines` with the notes
+                // (server.py:187), dropping what check_model staged (server.py:291-292).
+                for spec in &pool_specs {
+                    // spec.items is the replica's Python `cfg["items"]`: the model's items plus
+                    // the replica's tag (server.py:188). The printed line drops the shared items
+                    // and adds the sampling defaults and the vision item, as build_model does for
+                    // every model (server.py:407-424).
+                    let mut shown = banner_shown(&spec.items, &banner_shared);
+                    shown.extend(sampling_items.iter().cloned());
+                    if let Some(item) = &vision_item {
+                        shown.push(item.clone());
+                    }
+                    println!(
+                        "{}",
+                        config::model_line(&model.model_name, banner_width, &shown)
+                    );
+                    for line in &spec.start_lines {
+                        println!("{line}");
+                    }
+                }
             }
         }
         // Python's server.py:426-428: grammar on an engine without --grammar is a warning, not a
@@ -998,12 +1144,7 @@ async fn main() {
             );
             more_samplers = false;
         }
-        let mut args = args;
-        if more_samplers {
-            // server.py:436-437: the engine's own switch, appended to its words.
-            args.push("--more-samplers".to_string());
-            args.push("on".to_string());
-        }
+        let mut args = args; // moved into the engine jobs below; the pool's replicas carry their own words
         // Python's server.py:438-441: `--gbnf-grammar on` on an engine without --grammar is a
         // warning too — a grammar request gets a 400. The same `!grammar_engine` reading as the
         // grammar warning above.
@@ -1018,8 +1159,65 @@ async fn main() {
                 );
             }
         }
+        // Python's server.py:770: `replicas = [build_model(m, cfg, logs, ...) for cfg in configs]`
+        // — one engine per replica; a plain model is one replica (its words as configured). Each
+        // replica's words carry `--gpu 0` and its own CUDA view (server.py:171-172 via
+        // child_env, vision.py:919-927), and its engine log and conversation cache are per card.
+        let mut jobs: Vec<(
+            Vec<String>,
+            Option<PathBuf>,
+            Option<std::collections::BTreeMap<String, String>>,
+            Option<(Value, Vec<i64>)>,
+        )> = Vec::new();
+        if pool_specs.is_empty() {
+            if more_samplers {
+                // server.py:436-437: the engine's own switch, appended to its words.
+                args.push("--more-samplers".to_string());
+                args.push("on".to_string());
+            }
+            jobs.push((args, None, None, None));
+        } else {
+            for spec in &pool_specs {
+                let mut job_args = spec.args.clone();
+                if more_samplers {
+                    job_args.push("--more-samplers".to_string());
+                    job_args.push("on".to_string());
+                }
+                // Python's child_env (vision.py:919-927): the replica sees only its own card and
+                // carries the pool's RAM-table share token. The child inherits the server's
+                // environment; these are the overrides on top of it.
+                let env = vision::child_env(
+                    &json!({ "gpu": spec.devices, "ram_table_share": spec.share.clone() }),
+                    &std::collections::BTreeMap::new(),
+                );
+                jobs.push((
+                    job_args,
+                    spec.log.clone(),
+                    Some(env),
+                    Some((spec.devices.clone(), spec.gpu_smi.clone())),
+                ));
+            }
+        }
+        // Python's build_model loads the model's tokenizer per replica (server.py:447-455); the
+        // replicas share one pack, so it loads once here and clones into each service.
+        let tokenizer = load_tokenizer(&model);
+        // server.py:489 — a numbered sidecar's card, which the pool's placement reads; every
+        // replica of one model carries the same one.
+        let vision_card = config::vision_card_of(&model).map(|card| card as i64);
+        let mut started: Vec<(engine::Engine, service_core::ServiceCore<tokenizer::Tokenizer>)> =
+            Vec::new();
         tracing::info!("starting engine for {} …", model.model_name);
-        match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
+        for (job_index, (job_args, job_log, job_env, job_gpu)) in jobs.into_iter().enumerate() {
+        match engine::start(
+            &engine_bin,
+            &job_args,
+            Some(&config_dir),
+            job_log.as_deref(),
+            logs.clone(),
+            job_env.as_ref(),
+        )
+        .await
+        {
             Ok(eng) => {
                 tracing::info!(
                     "{} ready: context {} (can_stop {})",
@@ -1027,8 +1225,9 @@ async fn main() {
                     eng.max_context(),
                     eng.can_stop()
                 );
-                // The chat handler decodes the engine's tokens with the tokenizer stored in the model pack.
-                let tokenizer = load_tokenizer(&model);
+                // The chat handler decodes the engine's tokens with the tokenizer stored in the
+                // model pack; it loads once above and clones into each replica's service.
+                let tokenizer = tokenizer.clone();
                 // The service the router drives for this model: the engine and the tokenizer as its
                 // seams, the model's dialect from its pack, and the sampling defaults computed above
                 // the engine's start (server.py:404).
@@ -1047,7 +1246,7 @@ async fn main() {
                 let media_cache = media_cache_flags.get(index).copied().unwrap_or(false);
                 // Python's server.py:416-422: the model's encoder — the drop above already decided
                 // whether a sidecar stays (`--lazy` on a single-model start).
-                let mut vision = match build_vision(vision_plan, &eng, media_cache) {
+                let mut vision = match build_vision(vision_plan.clone(), &eng, media_cache) {
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("[server] error: {}: {e}", model.model_name);
@@ -1064,7 +1263,7 @@ async fn main() {
                     tokenizer.clone(),
                     dialect,
                     &model.model_name,
-                    Some(sampling_defaults),
+                    Some(sampling_defaults.clone()),
                 )
                 // Python's server.py:471-473: `Service(..., Lazy(lambda:
                 // dialect.template(template)))` — the service renders the model's chat template.
@@ -1089,13 +1288,28 @@ async fn main() {
                         video_max_tokens_of(flags.video_max_tokens, dialect_video),
                     );
                 }
+                // Python's server.py:452-455 with `gpus_in_play` (vision.py): a replica's own
+                // cards — its engine plan's devices and smi — decide the GPU its VRAM checks and
+                // the pool's placement read. A plain model keeps the default 0.
+                if let Some((devices, gpu_smi)) = job_gpu {
+                    let cards_cfg = json!({ "gpu": devices, "gpu_smi": gpu_smi });
+                    core.gpu_index =
+                        vision::gpus_in_play(&cards_cfg).first().copied().unwrap_or(0) as i64;
+                }
                 // server.py:786-789: the launch's prices, off settings[0]'s namespace — set
                 // before the saved counters load, so a price the command line names is not
-                // restored over the file's.
+                // restored over the file's. Python sets them on `s` alone (server.py:786-789);
+                // until the accounting port lands, a replica records on itself, so every replica
+                // carries the prices.
                 apply_launch_pricing(&mut core, &pricing);
                 // server.py:776-782 (review item 10): this model's totals file, and the saved
                 // lifetime counters + pricing read back at startup. `pricing_cli` names the cost
                 // flags the command line gives (config.py:410-414); those win over the file's.
+                // Python's server.py:786-796 sets them on `s` — the pool's FIRST replica; a
+                // replica shares the primary's accounting, so the saved counters are the
+                // primary's alone (the accounting indirection is deferred; see
+                // `ServiceCore::share_model_state`).
+                if job_index == 0 {
                 let totals_path =
                     match startup_totals_path(totals_base.as_deref(), multi, &model.model_name) {
                         Ok(path) => path,
@@ -1145,11 +1359,12 @@ async fn main() {
                     // server.py:796: `s.load_totals(pricing_cli)`.
                     core.load_totals(Some(&pricing_cli));
                 }
+                }
                 // server.py:823-824 with open_when_ready (:103-120): `--open` opens the page
                 // after the first model's weights land — once, chained over whatever on_loaded
                 // already is. A mock or lazy start has no load under way and opens at once
                 // (below, after the registry finishes).
-                if open && index == 0 && !(mock_engine || lazy) {
+                if open && index == 0 && job_index == 0 && !(mock_engine || lazy) {
                     let url =
                         format!("http://{}:{}/", security::url_host(&host_for_boot), port_for_boot);
                     let previous = core.on_loaded.clone();
@@ -1164,23 +1379,9 @@ async fn main() {
                         }
                     }));
                 }
-                // server.py:489 — a numbered sidecar's card, which the pool's placement reads.
-                let vision_card = config::vision_card_of(&model).map(|card| card as i64);
-                // Register the model: from now on requests are served by it, and the registry slot
-                // marks it ready (Python's `router.add_service(s, i, pool)`, server.py:801). No
-                // replicas: the pool's per-card plans land with the router-config item.
-                router.add_service(
-                    Arc::new(service_unit::ServiceUnit::new(core, vision_card)),
-                    index,
-                    Vec::new(),
-                );
-                // Index-aligned with `models`/`tokenizers`: the loop is sequential and both were
-                // built in config order, so this push lands at the resolved model's index.
-                engines
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(eng);
-                let _ = tokenizer;
+                // The replica's engine and service; the sharing, the registration and the engine
+                // list happen once every replica of the model has started (below the loop).
+                started.push((eng, core));
             }
             Err(e) => {
                 eprintln!("[server] error: {}: {e}", model.model_name);
@@ -1201,6 +1402,32 @@ async fn main() {
                 std::process::exit(2);
             }
         }
+        }
+        // Python's server.py:774-775: `for replica in replicas[1:]: replica.share_model_state(s)`
+        // — every replica records the pool's GPUs and takes the primary's status lock.
+        if let Some(((_, primary_core), rest)) = started.split_first_mut() {
+            for (_, replica_core) in rest {
+                replica_core.share_model_state(primary_core);
+            }
+        }
+        // Python's server.py:771-772 and 801: `s = replicas[0]`, `pool = replicas if
+        // len(replicas) > 1 else []`, `router.add_service(s, i, pool)` — the pool rides
+        // `add_service`'s replicas argument (router.rs:1560-1575), the production seam into the
+        // router's `pools`. A plain model is its own single-replica model: `Vec::new()`.
+        let mut units: Vec<Arc<dyn router::RouterUnit>> = Vec::with_capacity(started.len());
+        for (eng, core) in started {
+            let unit = Arc::new(service_unit::ServiceUnit::new(core, vision_card));
+            // Python's router keeps every replica's engine (`add_service` extends its engines,
+            // router.rs:1575); this list feeds the console's engine views.
+            engines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(eng);
+            units.push(unit);
+        }
+        let primary = units.remove(0);
+        let pool = if units.len() > 1 { units } else { Vec::new() };
+        router.add_service(primary, index, pool);
         }
         registry.finish();
         // Python's server.py:812-813: the model cache, once every model is registered — a model is

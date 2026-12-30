@@ -79,7 +79,7 @@ pub struct Config {
 /// engine's own (`--vision dynamic`), or a `basalt-vision` sidecar with its spawn already resolved.
 /// Resolving the sidecar at config time — as Python's `vision_config` runs inside `model_config` —
 /// is what lets a missing projector or sidecar binary fail before any engine is spawned.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum VisionPlan {
     /// `vision` is off or absent: the service carries no encoder.
     Off,

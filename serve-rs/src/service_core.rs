@@ -1359,6 +1359,25 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
 }
 
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
+    /// Share request bookkeeping across replicas of one model (Python's `Service.share_model_state`,
+    /// serve/service.py:40-49): each side records its own GPU as the pool's (`pool_gpu`,
+    /// service.py:42-43) and the replica takes the primary's status lock (service.py:44) — the
+    /// lock the Monitor and the totals save take, so a pool's replicas serialise their totals
+    /// writes instead of racing on the one file.
+    ///
+    /// DEFERRED (service.py:45-48): Python also points the replica's `accounting`, `history`,
+    /// `monitor` and `request_ctx` at the primary. `accounting` is the indirection this crate
+    /// defers (see the note above `status_lock`); `history` is a per-core `VecDeque` and the
+    /// `monitor` lives on the `ServiceUnit` — sharing them needs those behind an `Arc`, which
+    /// lands with the accounting port. Until then a replica keeps its own history and monitor,
+    /// and requests it serves record on the replica (whose totals are not saved: only the
+    /// primary carries `totals_path`, server.py:786-796).
+    pub fn share_model_state(&mut self, primary: &mut ServiceCore<T>) {
+        self.pool_gpu = Some(self.gpu_index);
+        primary.pool_gpu = Some(primary.gpu_index);
+        self.status_lock = Arc::clone(&primary.status_lock);
+    }
+
     /// Python's `ServiceCore.__init__` with its default arguments. The `template`/`vision` arguments and
     /// the runtime state are deferred (see the section note); `grammar` takes `GRAMMAR_DEFAULT` (true) and
     /// `video_max_tokens` `VIDEO_MAX_TOKENS` (8192).
@@ -3345,6 +3364,25 @@ mod service_core_state_tests {
 
     fn core() -> ServiceCore<ByteTokenizer> {
         ServiceCore::new(engine(), ByteTokenizer, qwen(), "m", None)
+    }
+
+    #[test]
+    fn share_model_state_shares_the_status_lock_and_the_pool_gpus() {
+        // Python's `Service.share_model_state` (serve/service.py:40-49): each side records its
+        // own GPU as the pool's, and the replica takes the primary's status lock.
+        let mut primary = core();
+        let mut replica = core();
+        primary.gpu_index = 3;
+        replica.gpu_index = 7;
+        assert_eq!(primary.pool_gpu, None);
+        assert_eq!(replica.pool_gpu, None);
+        replica.share_model_state(&mut primary);
+        assert_eq!(replica.pool_gpu, Some(7));
+        assert_eq!(primary.pool_gpu, Some(3));
+        assert!(
+            std::sync::Arc::ptr_eq(&replica.status_lock, &primary.status_lock),
+            "the replica shares the primary's status lock"
+        );
     }
 
     fn jmap(v: Value) -> Map<String, Value> {

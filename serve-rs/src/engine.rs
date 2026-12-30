@@ -607,6 +607,11 @@ struct SpawnConfig {
     engine_bin: PathBuf,
     args: Vec<String>,
     cwd: Option<PathBuf>,
+    /// Python's `child_env` (vision.py:919-927) for this engine: the environment overrides the
+    /// child spawns with — a pool replica's CUDA view and RAM-table share token (server.py:770's
+    /// replicas carry `gpu`/`ram_table_share` per card). `None` inherits the server's
+    /// environment untouched, which is every non-pool engine's start.
+    env: Option<BTreeMap<String, String>>,
     /// Python's `self.log_path` (`process.py:296`): the engine's log file path, `None` when the
     /// engine runs without one — its stderr then rides the log ring. The log file itself — the
     /// rotation, the stamped writer and the narrator that fills `load_status` — lands with that
@@ -1965,6 +1970,7 @@ async fn spawn_engine(
     args: &[String],
     cwd: Option<&Path>,
     logs: Arc<crate::logbuf::LogBuffer>,
+    env: Option<&BTreeMap<String, String>>,
 ) -> Result<Spawned, String> {
     let mut command = Command::new(engine_bin);
     command
@@ -1975,6 +1981,11 @@ async fn spawn_engine(
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = cwd {
         command.current_dir(dir);
+    }
+    if let Some(env) = env {
+        // Python's `child_env` overrides (vision.py:919-927) on the inherited environment: a pool
+        // replica's CUDA view (`CUDA_VISIBLE_DEVICES`) and RAM-table share token.
+        command.envs(env);
     }
 
     // ETXTBSY ("Text file busy", os error 26): the engine binary was just written by this
@@ -2071,6 +2082,7 @@ impl Engine {
             &self.spawn.args,
             self.spawn.cwd.as_deref(),
             Arc::clone(&self.logs),
+            self.spawn.env.as_ref(),
         )
         .await
         {
@@ -2560,12 +2572,13 @@ pub async fn start(
     cwd: Option<&Path>,
     log: Option<&Path>,
     logs: Arc<crate::logbuf::LogBuffer>,
+    env: Option<&BTreeMap<String, String>>,
 ) -> Result<Engine, String> {
     let Spawned {
         mut child,
         stdin,
         stdout_rx,
-    } = spawn_engine(engine_bin, args, cwd, Arc::clone(&logs)).await?;
+    } = spawn_engine(engine_bin, args, cwd, Arc::clone(&logs), env).await?;
 
     let mut receiver = stdout_rx;
     let (max_context, can_stop, info) = match wait_for_ready(&mut receiver).await {
@@ -2597,6 +2610,7 @@ pub async fn start(
             args: args.to_vec(),
             cwd: cwd.map(PathBuf::from),
             log: log.map(PathBuf::from),
+            env: env.cloned(),
         }),
         logs: Arc::clone(&logs),
         sleep_lock: Arc::new(std::sync::Mutex::new(())),
@@ -3282,6 +3296,7 @@ mod tests {
                 args: Vec::new(),
                 cwd: None,
                 log: None,
+                env: None,
             }),
             logs: Arc::new(crate::logbuf::LogBuffer::new()),
             sleep_lock: Arc::new(std::sync::Mutex::new(())),
@@ -3395,6 +3410,7 @@ mod tests {
                     args: Vec::new(),
                     cwd: None,
                     log: None,
+                    env: None,
                 }),
                 logs: Arc::new(crate::logbuf::LogBuffer::new()),
                 sleep_lock: Arc::new(std::sync::Mutex::new(())),
@@ -3498,7 +3514,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_generate_bridge_serves_tokens_from_a_thread_that_carries_no_runtime() {
         let double = engine_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -3700,7 +3716,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_serves_tokens_through_the_generate_bridge() {
         let double = engine_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -3774,7 +3790,7 @@ mod tests {
         const ALL_BUSY_POLL: Duration = Duration::from_millis(5);
 
         let (double, log_path) = batch_double(REQUESTS, REPLY_BASE, STOP_TOKEN);
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the batch-capable engine double starts and reports READY");
         assert_eq!(
@@ -4242,7 +4258,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_answers_control_commands_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -4292,7 +4308,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_sleeps_and_wakes_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -4358,7 +4374,7 @@ while True:
         // The failed wake, on any machine: an engine that never slept has no GPU state to restore —
         // the driver refuses, the engine is ended, and its death note is the failed wake (Python's
         // `wake` failure path), exactly as a state that cannot come back ends it.
-        let other = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let other = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("a second engine double starts");
         let died = EngineFacts::wake(&other, &|_parked| None)
@@ -4394,7 +4410,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_unloads_over_its_command_channel() {
         let double = control_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -4421,7 +4437,7 @@ while True:
         // The terminate rung: a double that ignores QUIT is terminated, not killed — SIGTERM is
         // enough, and the unload succeeds (Python's escalation, over a real child).
         let stubborn = stubborn_double();
-        let other = start(&stubborn, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let other = start(&stubborn, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the stubborn double starts");
         EngineFacts::unload(&other).expect("the stubborn engine unloads via the terminate rung");
@@ -4434,7 +4450,7 @@ while True:
         // child is gone. The reap collects it; the unload flag stays false (Python: reap is not an
         // unload), and the engine now reads as closed — a further close is the no-op.
         let reaped_double = control_double();
-        let reaped = start(&reaped_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let reaped = start(&reaped_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the reaped double starts");
         let _ = reaped.child.lock().await.start_kill();
@@ -4447,7 +4463,7 @@ while True:
         // gone), no state back — and then unloaded, as Python's `discard` does.
         if suspend::available() {
             let parked_double = control_double();
-            let parked = start(&parked_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+            let parked = start(&parked_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
                 .await
                 .expect("the parked double starts");
             EngineFacts::sleep(&parked, &|| Ok(()))
@@ -4509,7 +4525,7 @@ while sys.stdin.readline():
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_reports_its_run_figures_from_real_replies() {
         let double = progress_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the progress double starts and reports READY");
 
@@ -4614,7 +4630,7 @@ while sys.stdin.readline():
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_production_engine_feeds_its_console_from_real_slot_lines() {
         let double = console_double();
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the console double starts and reports READY");
 
@@ -4734,7 +4750,7 @@ while True:
     async fn the_production_engine_lifecycle_seams_work_over_a_real_child() {
         let logs = Arc::new(crate::logbuf::LogBuffer::new());
         let double = control_double();
-        let engine = start(&double, &[], None, None, Arc::clone(&logs))
+        let engine = start(&double, &[], None, None, Arc::clone(&logs), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -4800,7 +4816,7 @@ while True:
         // The retry path: a double whose second launch exits before READY. Python's restart retries
         // such a start RESTART_RETRY_S apart; the wait is shortened here.
         let (flaky, flaky_marker) = counting_double(2, 0);
-        let flaky_engine = start(&flaky, &[], None, None, Arc::clone(&logs))
+        let flaky_engine = start(&flaky, &[], None, None, Arc::clone(&logs), None)
             .await
             .expect("the flaky double starts on its first launch");
         flaky_engine
@@ -4826,7 +4842,7 @@ while True:
         // The settings refusal: a double whose second launch exits SETTINGS_REFUSED_EXIT. Python's
         // restart does not retry a refusal — it raises as it is.
         let (refusing, refusing_marker) = counting_double(0, 2);
-        let refusing_engine = start(&refusing, &[], None, None, Arc::clone(&logs))
+        let refusing_engine = start(&refusing, &[], None, None, Arc::clone(&logs), None)
             .await
             .expect("the refusing double starts on its first launch");
         refusing_engine
@@ -4851,7 +4867,7 @@ while True:
         // log_path reads back the engine's log: an engine started with one reports it.
         let log_path =
             std::env::temp_dir().join(format!("basalt_lifecycle_log_{}.log", std::process::id()));
-        let logged = start(&double, &[], None, Some(&log_path), Arc::clone(&logs))
+        let logged = start(&double, &[], None, Some(&log_path), Arc::clone(&logs), None)
             .await
             .expect("the logged engine double starts");
         assert_eq!(
@@ -4869,7 +4885,7 @@ while True:
             "the QUIT ended the engine with 0"
         );
         // A signal death reads as Python's negative returncode.
-        let signaled = start(&double, &[], None, None, Arc::clone(&logs))
+        let signaled = start(&double, &[], None, None, Arc::clone(&logs), None)
             .await
             .expect("a third engine double starts");
         signaled.signal_child(libc::SIGKILL).await;
@@ -4898,7 +4914,7 @@ while True:
     async fn the_production_engine_answers_its_queue_depth_and_window_figures() {
         let logs = Arc::new(crate::logbuf::LogBuffer::new());
         let double = control_double();
-        let engine = start(&double, &[], None, None, Arc::clone(&logs))
+        let engine = start(&double, &[], None, None, Arc::clone(&logs), None)
             .await
             .expect("the engine double starts and reports READY");
 
@@ -5229,7 +5245,7 @@ while True:
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_batched_lifetime_reader_holds_stdout_so_a_chat_request_waits() {
         let (double, _log) = batch_double(1, 100, 257);
-        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
             .await
             .expect("the batch-capable engine double starts and reports READY");
         assert!(
@@ -5316,7 +5332,7 @@ for raw in sys.stdin:
         }
 
         let engine =
-            start(&script_path, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+            start(&script_path, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
                 .await
                 .expect("the stop double starts and reports READY");
 
@@ -5421,6 +5437,7 @@ while True:
             None,
             None,
             Arc::new(crate::logbuf::LogBuffer::new()),
+            None,
         )
         .await
         .expect("the disconnect double starts and reports READY");

@@ -1634,7 +1634,7 @@ fn vision_dir() -> PathBuf {
 
 /// How to start the `basalt-vision` encoder: its command line and its environment. The restart tuple — Python's
 /// `spawn` is `(args, log, env)`; the log is the encoder's stderr, which this build sends to `/dev/null`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SpawnSpec {
     /// The encoder's command line: the binary and its arguments, exactly as it will be `exec`'d.
     pub args: Vec<String>,
