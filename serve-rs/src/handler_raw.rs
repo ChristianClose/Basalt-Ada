@@ -1200,6 +1200,123 @@ mod disconnect_tests {
             "the cancelled run released the turn for the next request"
         );
     }
+
+    /// The same disconnect at the kobold/horde generate path (handoff 5.4). `kobold_generate_core`
+    /// used to be a synchronous function wrapped in `blocking(...)`, so a client that left could not
+    /// stop the generation: `block_in_place` ran it to completion and the model's turn stayed held
+    /// until the whole reply was written. It now runs the generation through `run_unless_dropped`
+    /// exactly like `/v1/completions`, so dropping this handler future sets the run's cancel and
+    /// releases the turn. Replace that call with the old inline `blocking(...)` and nothing sets the
+    /// cancel on the drop: the run never sees it, and this test fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_the_kobold_handler_cancels_the_run_and_releases_its_turn() {
+        let entered = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let unit: Arc<dyn RouterUnit> = Arc::new(CancelUnit {
+            entered: Arc::clone(&entered),
+            saw_cancel: Arc::clone(&saw_cancel),
+            done: Arc::clone(&done),
+        });
+
+        let config = RouterConfig {
+            max_queue: 8,
+            ..RouterConfig::default()
+        };
+        let router = Router::new(vec![Arc::clone(&unit)], config).expect("one model builds a router");
+        let state = Arc::new(AppState {
+            models: vec![crate::ModelInfo {
+                name: "m".into(),
+                max_context: 4096,
+            }],
+            engines: vec![],
+            tokenizers: vec![],
+            router: Arc::clone(&router),
+            grammar: crate::GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            logs: Arc::new(crate::logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            config_text: None,
+            settings_view: None,
+        });
+
+        // The handler, wrapped in the timeout that stands in for the client leaving: it drops the
+        // handler future 100 ms in, as a disconnecting horde worker does.
+        let handle = tokio::spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                kobold_generate(
+                    State(state),
+                    HeaderMap::new(),
+                    Bytes::from(r#"{"model":"m","prompt":"hi"}"#),
+                ),
+            )
+            .await
+        });
+
+        // Wait for the handler to take the model's turn and enter the run.
+        let mut waited = 0;
+        while !entered.load(Ordering::SeqCst) && waited < 600 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "the handler enters the run within 3 s"
+        );
+
+        // The next request's turn queues behind the one the handler holds.
+        let next_turn = router.join(
+            &unit,
+            &JoinOpts {
+                generation: true,
+                ..JoinOpts::default()
+            },
+        );
+        assert!(
+            matches!(router.wait(&next_turn, Some(0.0)), Ok(false)),
+            "the next turn queues behind the handler's turn"
+        );
+
+        // The client leaves: the timeout drops the handler, which must cancel the run.
+        let outcome = handle.await.expect("the handler task finishes");
+        assert!(
+            outcome.is_err(),
+            "the handler future was dropped by the timeout (the disconnect)"
+        );
+
+        // The run ends because the cancel was set, not because it ran out of beats.
+        let mut waited = 0;
+        while !done.load(Ordering::SeqCst) && waited < 600 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        assert!(done.load(Ordering::SeqCst), "the run ended after the drop");
+        assert!(
+            saw_cancel.load(Ordering::SeqCst),
+            "the run ended because cancel was set, not because it ran out of beats"
+        );
+
+        // The cancelled run released the model's turn: the queued next turn got it.
+        let mut granted = false;
+        let mut waited = 0;
+        while waited < 600 {
+            if matches!(router.wait(&next_turn, Some(0.0)), Ok(true)) {
+                granted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            waited += 1;
+        }
+        router.leave(&next_turn);
+        router.stop();
+        assert!(
+            granted,
+            "the cancelled kobold run released the turn for the next request"
+        );
+    }
 }
 
 /// The status, the error body's `error` and whether the answer carries Retry-After that a lifecycle
@@ -1640,7 +1757,7 @@ pub async fn kobold_generate(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    kobold_generate_core(&state, &headers, &body, "/api/v1/generate", false)
+    kobold_generate_core(&state, &headers, &body, "/api/v1/generate", false).await
 }
 
 /// The streaming sibling of [`kobold_generate`]: `/api/extra/generate/stream` answers SSE.
@@ -1649,10 +1766,10 @@ pub async fn kobold_generate_stream(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    kobold_generate_core(&state, &headers, &body, "/api/extra/generate/stream", true)
+    kobold_generate_core(&state, &headers, &body, "/api/extra/generate/stream", true).await
 }
 
-fn kobold_generate_core(
+async fn kobold_generate_core(
     state: &AppState,
     headers: &HeaderMap,
     body: &[u8],
@@ -1750,7 +1867,7 @@ fn kobold_generate_core(
         },
     );
     guard.turn = Some(Arc::clone(&turn));
-    if let Err(failure) = blocking(|| wait_for_turn(&state.router, &turn)) {
+    if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return server_failure_response(&failure, state.router.stopping());
     }
     // The granted replica (Python's `self.svc = self.turn.replica`).
@@ -1768,12 +1885,27 @@ fn kobold_generate_core(
         cancel: Arc::new(WakeEvent::new()),
         live: Some(Arc::clone(&live)),
     };
-    let mut items: Vec<RawItem> = Vec::new();
-    let mut emit = |item: RawItem| -> ServiceFlow {
-        items.push(item);
-        ServiceFlow::Continue
+    // The run goes to the blocking pool and owns everything it touches, the turn guard included: a
+    // client that leaves drops this future, which sets `cancel` and ends the run, and the turn is
+    // held until the run has really ended. This is the wire `/v1/completions` and the chat routes
+    // already use (handoff 5.4): a horde worker that disconnects stops the generation at its next
+    // cancel check instead of holding the model's turn until the whole reply is written.
+    let cancel = Arc::clone(&args.cancel);
+    let ran = run_unless_dropped(&cancel, move || {
+        let _guard = guard;
+        let mut items: Vec<RawItem> = Vec::new();
+        let result = unit.run_raw(args, &mut |item: RawItem| -> ServiceFlow {
+            items.push(item);
+            ServiceFlow::Continue
+        });
+        (result, items)
+    })
+    .await;
+    let (result, items) = match ran {
+        Ok(outcome) => outcome,
+        Err(failure) => return server_failure_response(&failure, state.router.stopping()),
     };
-    if let Err(failure) = blocking(|| unit.run_raw(args, &mut emit)) {
+    if let Err(failure) = result {
         return render_raw_failure(&failure);
     }
     // The stop string the text keeps: koboldcpp leaves it in only with `trim_stop` false. Read off the
