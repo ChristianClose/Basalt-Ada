@@ -16,6 +16,21 @@ mod tests {
         Value::String(v.to_string())
     }
 
+    #[test]
+    fn custom_tag_and_unmark_matchers_are_cached_across_calls() {
+        let tags = vec![
+            ("<|custom_a|>".to_string(), "\u{F0E10}".to_string()),
+            ("<|custom_b|>".to_string(), "\u{F0E11}".to_string()),
+        ];
+        let m1 = matcher_for(&tags);
+        let m2 = matcher_for(&tags);
+        assert!(Arc::ptr_eq(&m1, &m2), "matcher_for reuses cached Arc<TagMatcher>");
+
+        let u1 = unmark_matcher_for(&tags);
+        let u2 = unmark_matcher_for(&tags);
+        assert!(Arc::ptr_eq(&u1, &u2), "unmark_matcher_for reuses cached Arc<UnmarkMatcher>");
+    }
+
     /// The nasty tag sets + samples of test_quoted_tool_tags.py::test_custom_and_overlapping_tags_parity.
     fn parity_tag_sets() -> Vec<Vec<(String, String)>> {
         vec![

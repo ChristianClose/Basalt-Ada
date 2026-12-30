@@ -29,7 +29,7 @@
 // until the service renders a prompt through a dialect; the tests below pin the contract meanwhile.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
 use indexmap::IndexMap;
 use regex::{Captures, Regex};
@@ -271,16 +271,36 @@ fn base_literal_pairs() -> Vec<(String, String)> {
     LITERAL_TAGS.iter().map(|(t, m)| ((*t).to_string(), m.to_string())).collect()
 }
 
-static BASE_LITERAL_PAIRS: LazyLock<Vec<(String, String)>> = LazyLock::new(base_literal_pairs);
-static LITERAL_MATCHER: LazyLock<TagMatcher> = LazyLock::new(|| tag_matcher(&BASE_LITERAL_PAIRS));
+const MATCHER_CACHE_CAP: usize = 64;
 
-/// Python's `_matcher_for`: the cached literal matcher for the base tag set, a fresh compile otherwise.
-fn matcher_for(tags: &[(String, String)]) -> TagMatcher {
+static BASE_LITERAL_PAIRS: LazyLock<Vec<(String, String)>> = LazyLock::new(base_literal_pairs);
+static LITERAL_MATCHER: LazyLock<Arc<TagMatcher>> =
+    LazyLock::new(|| Arc::new(tag_matcher(&BASE_LITERAL_PAIRS)));
+static TAG_MATCHER_CACHE: LazyLock<RwLock<HashMap<Vec<(String, String)>, Arc<TagMatcher>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Python's `_matcher_for`: cached `Arc<TagMatcher>` for both the base tag set and custom dialect
+/// tag tables, avoiding per-request trie regex compilation and cloning.
+fn matcher_for(tags: &[(String, String)]) -> Arc<TagMatcher> {
     if tags == &*BASE_LITERAL_PAIRS {
-        LITERAL_MATCHER.clone()
-    } else {
-        tag_matcher(tags)
+        return Arc::clone(&LITERAL_MATCHER);
     }
+    {
+        let cache = TAG_MATCHER_CACHE.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = cache.get(tags) {
+            return Arc::clone(hit);
+        }
+    }
+    let compiled = Arc::new(tag_matcher(tags));
+    let mut cache = TAG_MATCHER_CACHE.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(hit) = cache.get(tags) {
+        return Arc::clone(hit);
+    }
+    if cache.len() >= MATCHER_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(tags.to_vec(), Arc::clone(&compiled));
+    compiled
 }
 
 /// A compiled mark→tag matcher (Python's `_unmark_matcher` result).
@@ -317,15 +337,31 @@ fn unmark_matcher(tags: &[(String, String)]) -> UnmarkMatcher {
     }
 }
 
-static LITERAL_UNMARK: LazyLock<UnmarkMatcher> =
-    LazyLock::new(|| unmark_matcher(&BASE_LITERAL_PAIRS));
+static LITERAL_UNMARK: LazyLock<Arc<UnmarkMatcher>> =
+    LazyLock::new(|| Arc::new(unmark_matcher(&BASE_LITERAL_PAIRS)));
+static UNMARK_MATCHER_CACHE: LazyLock<RwLock<HashMap<Vec<(String, String)>, Arc<UnmarkMatcher>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
-fn unmark_matcher_for(tags: &[(String, String)]) -> UnmarkMatcher {
+fn unmark_matcher_for(tags: &[(String, String)]) -> Arc<UnmarkMatcher> {
     if tags == &*BASE_LITERAL_PAIRS {
-        LITERAL_UNMARK.clone()
-    } else {
-        unmark_matcher(tags)
+        return Arc::clone(&LITERAL_UNMARK);
     }
+    {
+        let cache = UNMARK_MATCHER_CACHE.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(hit) = cache.get(tags) {
+            return Arc::clone(hit);
+        }
+    }
+    let compiled = Arc::new(unmark_matcher(tags));
+    let mut cache = UNMARK_MATCHER_CACHE.write().unwrap_or_else(|p| p.into_inner());
+    if let Some(hit) = cache.get(tags) {
+        return Arc::clone(hit);
+    }
+    if cache.len() >= MATCHER_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(tags.to_vec(), Arc::clone(&compiled));
+    compiled
 }
 
 // ------------------------------------------------------------------------- marking
