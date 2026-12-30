@@ -726,12 +726,12 @@ pub struct Engine {
     /// fed by a lifetime reader for the engine's whole life. `None` on a solo engine, whose
     /// requests build a fresh run each.
     shared_run: Arc<std::sync::Mutex<Option<Arc<EngineRun>>>>,
-    /// The server's tokio runtime, captured at [`start`]. [`EngineFacts::alive`] is the one engine
-    /// seam that reaches the async child, so it is the one that must cross onto a runtime — and the
-    /// threads that call it are not all runtime workers: the telemetry sampler's and the VRAM
-    /// worker's are bare threads with no runtime context of their own. Python's `Engine.alive` is a
-    /// plain `proc.poll()` and crosses nothing; this handle is what lets the seam bridge from those
-    /// threads instead of panicking on `Handle::current()`.
+    /// The server's tokio runtime, captured at [`start`]. Every engine seam that reaches the async
+    /// child has to cross onto a runtime, and the threads that call them are not all runtime
+    /// workers: the telemetry sampler's, the VRAM worker's and the park guard's are bare threads
+    /// with no runtime context of their own. [`Engine::block_on_server`] is the one crossing; this
+    /// handle is what lets it bridge from those threads instead of panicking on `Handle::current()`
+    /// with "there is no reactor running". Python's engine methods cross nothing at all.
     rt: Arc<tokio::runtime::Handle>,
 }
 
@@ -776,6 +776,32 @@ impl Engine {
                 Err(_) => !value.is_empty(),
             },
             None => false,
+        }
+    }
+
+    /// Cross onto the server's runtime and block on `work`, from whichever kind of thread this is.
+    ///
+    /// The engine's child is tokio-async, so every seam that reaches it has to name a runtime, and
+    /// the threads that call these seams are not all runtime workers: the telemetry sampler's, the
+    /// VRAM worker's and the park guard's are bare threads with no runtime context of their own. A
+    /// worker blocks in place, yielding itself so the lifetime reader and the per-request feeder
+    /// keep driving the engine while the exchange waits; a bare thread enters the handle [`start`]
+    /// captured in [`Engine::rt`] and blocks on it, instead of panicking on `Handle::current()`
+    /// with "there is no reactor running". Python's engine methods cross nothing at all —
+    /// `proc.poll()`, `proc.pid` — so this is the tokio crossing that stands in for both kinds of
+    /// caller.
+    ///
+    /// The `work` receives the handle to block on; its return value must not borrow it. On a bare
+    /// thread the handle's context is entered as well, so a `work` that reaches the async child
+    /// through `Handle::current()` of its own accord — [`Engine::generate_blocking`] does — finds a
+    /// runtime there instead of panicking.
+    fn block_on_server<T>(&self, work: impl FnOnce(&tokio::runtime::Handle) -> T) -> T {
+        match tokio::runtime::Handle::try_current() {
+            Ok(_) => tokio::task::block_in_place(|| work(&tokio::runtime::Handle::current())),
+            Err(_) => {
+                let _entered = self.rt.enter();
+                work(&self.rt)
+            }
         }
     }
 }
@@ -1094,7 +1120,7 @@ async fn feed_run_batched(
 // channel directly: the exchange holds `request_lock` for its whole duration, so — exactly as a
 // request's read loop does — no other reader is on the channel and the reply cannot be confused
 // with a request's lines. The alive check is inlined rather than routed through `EngineFacts::alive`
-// so the `block_in_place` the seam enters below does not nest.
+// so the runtime crossing the seam enters below does not nest.
 // ---------------------------------------------------------------------------
 
 /// The reply prefixes and the timeouts of the control commands, mirroring the `timeout` defaults of
@@ -1135,12 +1161,12 @@ impl Engine {
         timeout_s: f64,
         retire_on_timeout: bool,
     ) -> Result<String, ControlFailure> {
-        tokio::task::block_in_place(move || {
+        self.block_on_server(move |runtime| {
             // Serialise against generation and the other control commands: the engine answers one
             // control command at a time, and holding the lock is what keeps this exchange's reply off
             // the interleaving path of a request's lines.
-            let _request_guard = tokio::runtime::Handle::current().block_on(self.request_lock.lock());
-            tokio::runtime::Handle::current().block_on(async {
+            let _request_guard = runtime.block_on(self.request_lock.lock());
+            runtime.block_on(async {
                 // Python: `if not self.alive(): raise EngineDied("the engine is not running")`.
                 if !matches!(self.child.lock().await.try_wait(), Ok(None)) {
                     return Err(ControlFailure::Engine(ServerFailure::EngineDied(
@@ -1283,11 +1309,11 @@ impl Engine {
 
     /// Python's `_kill_silent` (`process.py:848`): end the child and wait for it, ignoring a child
     /// already going or one that outlives the wait — `restart()`/`close()` handles one still
-    /// exiting. The `block_in_place` carries the child lock across the synchronous seam exactly as
+    /// exiting. The runtime crossing carries the child lock across the synchronous seam exactly as
     /// [`EngineFacts::alive`] does.
     fn kill_silent(&self) {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+        self.block_on_server(|runtime| {
+            runtime.block_on(async {
                 let mut child = self.child.lock().await;
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
@@ -1407,8 +1433,12 @@ impl EngineFacts for Engine {
         // a runtime". `block_in_place` tells the runtime this worker is blocking, so the bridge's
         // `block_on` calls and the Condvar wait inside `generate_once` run while the lifetime reader
         // and the per-request feeder drive the engine on the other workers. The encode seam makes the
-        // same crossing from a dedicated blocking thread.
-        tokio::task::block_in_place(move || self.generate_blocking(pass, emit))
+        // same crossing from a dedicated blocking thread. [`Engine::block_on_server`] makes the
+        // crossing from a bare thread too — entering its runtime context, which is what the
+        // `Handle::current()` calls inside the bridge below need — so this seam does not depend on
+        // its caller's position. The bridge drives its own `block_on` per pipe access, so the
+        // crossing hands it the context rather than wrapping it in a future of its own.
+        self.block_on_server(move |_runtime| self.generate_blocking(pass, emit))
     }
 
     /// Python's `Engine.alive`: whether the engine's process is still running. `ServiceCore::loaded`
@@ -1420,16 +1450,9 @@ impl EngineFacts for Engine {
     /// engine; a bare thread blocks directly on the runtime [`start`] captured in [`Engine::rt`].
     /// Python's `Engine.alive` is a plain `proc.poll()`; this is the tokio crossing that stands in.
     fn alive(&self) -> Option<bool> {
-        Some(match tokio::runtime::Handle::try_current() {
-            Ok(_) => tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    matches!(self.child.lock().await.try_wait(), Ok(None))
-                })
-            }),
-            Err(_) => self
-                .rt
-                .block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) }),
-        })
+        Some(self.block_on_server(|runtime| {
+            runtime.block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) })
+        }))
     }
 
     /// Python's `engine.can_sleep`: whether the driver can suspend the process at all — the same read
@@ -1562,8 +1585,8 @@ impl EngineFacts for Engine {
         // Python: `with self.sleep_lock:` — reentrant into close; the locked inner method stands in
         // for the reentrancy, as in `sleep`/`wake`.
         let _sleep_guard = self.sleep_guard();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
+        self.block_on_server(|runtime| {
+            runtime
                 .block_on(async { self.close_locked().await })
                 .map_err(ServerFailure::EngineStuck)
         })?;
@@ -1576,9 +1599,7 @@ impl EngineFacts for Engine {
     fn close(&self) -> Result<(), String> {
         // Python: `with self.sleep_lock: self._close()`.
         let _sleep_guard = self.sleep_guard();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async { self.close_locked().await })
-        })
+        self.block_on_server(|runtime| runtime.block_on(async { self.close_locked().await }))
     }
 
     /// Python's `Engine.discard()` (`process.py:636`): end a parked engine without giving its GPU
@@ -1586,8 +1607,8 @@ impl EngineFacts for Engine {
     /// and its RAM-only conversations are lost. Then the unload, as Python's does.
     fn discard(&self) -> Result<(), String> {
         let _sleep_guard = self.sleep_guard();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+        self.block_on_server(|runtime| {
+            runtime.block_on(async {
                 // Python: `if self.asleep and self.proc is not None: self.asleep = False;
                 //          proc.kill(); proc.wait(20)` — best effort. A parked engine gets no QUIT
                 // (its CUDA state is gone) and no state back; it is killed where it sleeps.
@@ -1609,8 +1630,8 @@ impl EngineFacts for Engine {
     /// own end; an already-closed engine has no child left.
     fn reap(&self) -> Result<(), ServerFailure> {
         let _sleep_guard = self.sleep_guard();
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+        self.block_on_server(|runtime| {
+            runtime.block_on(async {
                 // Python: `if self.proc is not None and not self.alive(): self._reaped =
                 //          self.proc; self.close()`. The `_reaped` returncode — kept for the
                 // death note — awaits that port.
@@ -1696,9 +1717,7 @@ impl EngineFacts for Engine {
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
     /// unload's accounting.
     fn pid(&self) -> Option<u32> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async { self.child.lock().await.id() })
-        })
+        self.block_on_server(|runtime| runtime.block_on(async { self.child.lock().await.id() }))
     }
 
     /// Python's `engine.held_mib()`: the RAM the engine's process holds besides file-backed pages —
@@ -1820,9 +1839,8 @@ impl EngineFacts for Engine {
         // Python: `with self.sleep_lock: self._restart(tries)`.
         let _sleep_guard = self.sleep_guard();
         let tries = tries.unwrap_or(RESTART_TRIES);
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(async { self.restart_body(tries).await })
+        self.block_on_server(|runtime| {
+            runtime.block_on(async { self.restart_body(tries).await })
         })
     }
 
@@ -1861,8 +1879,8 @@ impl EngineFacts for Engine {
     /// reads `exit_code` only for an engine that ended mid-request (its `unloaded` branch precedes
     /// it), the path where the two agree.
     fn exit_code(&self) -> Option<i64> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+        self.block_on_server(|runtime| {
+            runtime.block_on(async {
                 let mut child = self.child.lock().await;
                 // Python: `proc.wait(timeout=5)` — an already-ended child reads its status at once.
                 match child.try_wait() {
@@ -2252,8 +2270,9 @@ impl Engine {
 }
 
 impl Engine {
-    /// The blocking body of [`EngineFacts::generate`], run inside `block_in_place` on a runtime worker
-    /// (the wrapper above explains why). Python's `ProcessEngine.generate` driving `_generate_once`:
+    /// The blocking body of [`EngineFacts::generate`], run inside the runtime crossing
+    /// [`Engine::block_on_server`] (the wrapper above explains why). Python's
+    /// `ProcessEngine.generate` driving `_generate_once`:
     /// bridge one pass to [`generate_once`] over the live engine. The pass's prompt, cap, sampling and
     /// events become the [`SoloRequest`]/[`SoloEngine`] the run reads; the engine's stdin and child are
     /// reached through the synchronous adapters above, and the lifetime reader's stdout channel is
@@ -2739,7 +2758,7 @@ impl Engine {
         }
     }
 
-    /// The child's PID without the `block_in_place` the sync `pid()` carries — for the lifecycle
+    /// The child's PID without the runtime crossing the sync `pid()` carries — for the lifecycle
     /// exchanges that already run inside a `block_on`.
     async fn child_pid(&self) -> Option<u32> {
         self.child.lock().await.id()
@@ -2766,8 +2785,8 @@ impl Engine {
     /// Python's `Engine._close` under the sleep lock (`process.py:875`): end the engine — QUIT,
     /// then terminate, then kill, 20 s each (Python's `QUIT_S`; its `QUIT_DISK_S` variant waits on
     /// the engine's arguments, which this engine does not retain yet) — and `EngineStuck` if it
-    /// still runs. Runs inside the caller's `block_in_place`, so every child exchange here is plain
-    /// async — no nested `block_in_place`.
+    /// still runs. Runs inside the caller's runtime crossing, so every child exchange here is
+    /// plain async — no nested crossing.
     async fn close_locked(&self) -> Result<(), String> {
         // Python: `proc = self.proc; if proc is None: return` — an engine already closed (its
         // `ended` flag stands in for Python's cleared `proc`) has no child left to end.
@@ -3434,6 +3453,92 @@ mod tests {
         // A thread that is none of the runtime's workers — exactly the telemetry sampler's position.
         let probe = std::thread::spawn(move || EngineFacts::alive(&engine));
         assert_eq!(probe.join().expect("the probe thread returns"), Some(true));
+    }
+
+    /// The same crossing for the engine's control commands. The VRAM worker's thread is bare, and it
+    /// reaches `control_command` through `apply_vram`; `block_in_place` and `Handle::current()` both
+    /// panic off a runtime worker, which poisoned the service's core mutex and took every later
+    /// request with it. The engine answers the command, figures and all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_control_command_answers_from_a_thread_that_carries_no_runtime() {
+        let (engine, sender) = engine_with(HashMap::new()).await;
+        // A solo engine reads its reply off the stdout channel directly, so the answer is queued here
+        // for the worker to collect.
+        sender
+            .send(EngineLine::Other("VRAM vram_free_mib=4096".to_string()))
+            .await
+            .unwrap();
+        let probe = std::thread::spawn(move || EngineFacts::vram(&engine, Some(2048)));
+        let reply = probe
+            .join()
+            .expect("the worker thread returns rather than panicking")
+            .expect("the engine answers the VRAM command");
+        assert_eq!(
+            reply.get("vram_free_mib").and_then(Value::as_i64),
+            Some(4096)
+        );
+    }
+
+    /// The same crossing for `pid`, which the sleep's RAM check and `held_mib` read from a thread the
+    /// server did not spawn as a runtime worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pid_answers_from_a_thread_that_carries_no_runtime() {
+        let engine = engine_with(HashMap::new()).await.0;
+        let probe = std::thread::spawn(move || EngineFacts::pid(&engine));
+        assert!(
+            probe.join().expect("the probe thread returns").is_some(),
+            "a running engine has a pid"
+        );
+    }
+
+    /// The same crossing for the generate bridge. `generate_blocking` reaches the engine's pipes
+    /// through `Handle::current()` of its own accord, so a bare thread has to carry the runtime's
+    /// context for those calls to resolve — entering it is what [`Engine::block_on_server`] does.
+    /// Without that, the bridge panics on the caller's thread instead of serving the tokens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_generate_bridge_serves_tokens_from_a_thread_that_carries_no_runtime() {
+        let double = engine_double();
+        let engine = start(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()))
+            .await
+            .expect("the engine double starts and reports READY");
+
+        // The thread that is none of the runtime's workers, exactly the VRAM worker's position. The
+        // pass is built inside it: `EnginePass`'s text variant carries a `&mut PromptText`, whose
+        // boxed tokenizer is not `Send`, so the pass cannot cross the thread boundary itself.
+        let probe = {
+            let engine = engine.clone();
+            std::thread::spawn(move || {
+                let cancel = Arc::new(crate::engine_control::WakeEvent::new());
+                let ids = [1u32, 2, 3];
+                let mut pass = EnginePass {
+                    prompt: PassPrompt::Ids(&ids),
+                    cap: 8,
+                    sampling: None,
+                    cancel: &cancel,
+                    stop_soon: None,
+                    embeddings: None,
+                    session: None,
+                    stamps: None,
+                    pin_session: false,
+                };
+                let mut tokens: Vec<i64> = Vec::new();
+                let mut emit = |item: SoloYield| -> SoloFlow {
+                    if let SoloYield::Token(token) = item {
+                        tokens.push(token.id);
+                    }
+                    SoloFlow::Continue
+                };
+                let result = EngineFacts::generate(&engine, &mut pass, &mut emit);
+                (result.is_ok(), tokens)
+            })
+        };
+        let (served, tokens) = probe
+            .join()
+            .expect("the worker thread returns rather than panicking");
+        assert!(served, "the generate bridge failed from a bare thread");
+        assert_eq!(tokens, vec![65, 66], "the engine's tokens come out through the seam");
+
+        engine.shutdown().await;
     }
 
     /// The reply loop over the engine's real channel: each `ENC OK` becomes the encoder's `OK` line,
