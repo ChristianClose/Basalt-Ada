@@ -1329,6 +1329,10 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// Python's `idle_unload_s` (config): the seconds an idle model is unloaded after, 0 when the
     /// operator has not set one. The sleep refusal's hint reads it to point at the flag.
     pub idle_unload_s: f64,
+    /// Python's `idle_sleep_s` (server.py:478's `svc.idle_sleep_s = a.idle_sleep or 0`): the
+    /// seconds an idle model sleeps after, 0 when the operator has not set one.
+    #[allow(dead_code)] // staged: service_load's start_idle_sleep task reads it; the task is not ported.
+    pub idle_sleep_s: f64,
     /// The failed start-up's error, kept for the requests queued behind it (Python's `boot_error`):
     /// they get its `EngineStartError` instead of a second try.
     pub boot_error: Option<ServerFailure>,
@@ -1436,6 +1440,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             external_sleep: false,
             sleep_refused_at: None,
             idle_unload_s: 0.0,
+            idle_sleep_s: 0.0,
             boot_error: None,
             load_kind: LoadKind::default(),
             loading: false,

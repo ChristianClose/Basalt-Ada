@@ -338,9 +338,9 @@ struct GrammarOptions {
     /// `--gbnf-grammar on` (ANDed with the engine's grammar support, as `service_core.py` does): a
     /// request may hold its own GBNF text or schema.
     gbnf: bool,
-    /// The engine understands the request's grammar key. The server always starts its engine with
-    /// `--grammar on` (`config::engine_args`), so this is true until the engine-flag probe
-    /// `serve/server.py` runs lands with the start-up work.
+    /// The engine understands the request's grammar key: server.py:473's
+    /// `grammar_engine=bool(a.mock_engine or has_grammar)`, `has_grammar` being the engine-flag
+    /// probe's answer (server.py:425: `known is not None and "--grammar" in known`).
     engine: bool,
 }
 
@@ -666,6 +666,21 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // Python's server.py:425: `has_grammar = known is not None and "--grammar" in known` — the
+    // engine's own flag list decides whether the engine understands the grammar key. server.py:473's
+    // `grammar_engine=bool(a.mock_engine or has_grammar)` reads it per model below, and the
+    // server-level GrammarOptions reads settings[0]'s.
+    let has_grammar = known.as_ref().is_some_and(|flags| flags.contains("--grammar"));
+    // Python's server.py:470-486: each model's service flags, read off its own namespace
+    // (server.py:766's `m = checked[i][0]`). Copied out here so the boot task owns plain data,
+    // as `sampling_launches` and `more_samplers_flags` above do.
+    let service_flags: Vec<ModelServiceFlags> = settings
+        .iter()
+        .map(|s| model_service_flags(&s.args, has_grammar))
+        .collect();
+    // Python's server.py:405: `a.lazy` — a shared launch option, read off settings[0]'s namespace
+    // like every one of them (server.py:590's `a = settings[0][0]`).
+    let lazy = a.get("lazy").and_then(Value::as_bool).unwrap_or(false);
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
@@ -679,6 +694,24 @@ async fn main() {
         let launch = sampling_launches.get(index).cloned().unwrap_or_default();
         let sampling_defaults = sampling_defaults_for(&model, &launch);
         let mut more_samplers = more_samplers_flags.get(index).copied().unwrap_or(false);
+        // Python's server.py:470-486: this model's service flags, read off its own namespace
+        // (server.py:766's `m = checked[i][0]`), copied out before the boot task above.
+        let flags = service_flags.get(index).cloned();
+        // Python's server.py:426-428: grammar on an engine without --grammar is a warning, not a
+        // refusal — requests go without one. `!flags.grammar_engine` is exactly Python's "not
+        // a.mock_engine and not has_grammar" (server.py:425, :473): the mock branch sets
+        // has_grammar = True, so neither warning fires under it.
+        if let Some(flags) = &flags {
+            if flags.grammar && !flags.grammar_engine {
+                eprintln!(
+                    "{}",
+                    console::tagged(
+                        "warning",
+                        "grammar is on but this engine has no --grammar; requests go without one"
+                    )
+                );
+            }
+        }
         if !more_samplers {
             if let Some(message) = more_samplers_refusal(&sampling_defaults) {
                 eprintln!("[server] error: {}: {message}", model.model_name);
@@ -700,6 +733,20 @@ async fn main() {
             args.push("--more-samplers".to_string());
             args.push("on".to_string());
         }
+        // Python's server.py:438-441: `--gbnf-grammar on` on an engine without --grammar is a
+        // warning too — a grammar request gets a 400. The same `!grammar_engine` reading as the
+        // grammar warning above.
+        if let Some(flags) = &flags {
+            if flags.gbnf_grammar && !flags.grammar_engine {
+                eprintln!(
+                    "{}",
+                    console::tagged(
+                        "warning",
+                        "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"
+                    )
+                );
+            }
+        }
         tracing::info!("starting engine for {} …", model.model_name);
         match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
             Ok(eng) => {
@@ -715,6 +762,9 @@ async fn main() {
                 // seams, the model's dialect from its pack, and the sampling defaults computed above
                 // the engine's start (server.py:404).
                 let dialect = load_dialect(&model);
+                // server.py:474's second link: the dialect's own video budget, read before the
+                // dialect moves into the service.
+                let dialect_video = dialect.video_max_tokens() as i64;
                 // Python's server.py:464-470: the model's chat template — the pack's exported one,
                 // else the bundled one — which the service renders chat prompts through.
                 let template = load_chat_template(&model, dialect.uses_template_source());
@@ -728,6 +778,24 @@ async fn main() {
                         .cloned()
                         .unwrap_or(Value::Bool(false)),
                 );
+                // Python's server.py:405-406: `--lazy` on a single-model start drops a sidecar
+                // image encoder (drop_sidecar_vision, :326-332) — only a sidecar holds VRAM
+                // before the first request. The engine's words keep their `--vision-external`
+                // exactly as Python's `cfg["args"]` does (model_config added it before the drop).
+                // The deferred-load half of `--lazy` is an open design question: `engine::start`
+                // conflates the spawn and the READY wait, so this engine still starts loaded.
+                let vision_plan = if lazy_drops_sidecar(lazy, multi, &vision_plan) {
+                    eprintln!(
+                        "{}",
+                        console::tagged(
+                            "warning",
+                            "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"
+                        )
+                    );
+                    config::VisionPlan::Off
+                } else {
+                    vision_plan
+                };
                 let vision = match build_vision(vision_plan, &eng, media_cache) {
                     Ok(v) => v,
                     Err(e) => {
@@ -753,6 +821,15 @@ async fn main() {
                 // switch for the request-side gate that refuses tfs/xtc/dynatemp/smoothing when it
                 // is off; the gate itself is a handler port and lands with the request-side items.
                 core.more_samplers = more_samplers;
+                // server.py:470-486: the per-model service flags onto the service; the video
+                // budget is the resolved fallback chain (server.py:474), not the raw launch value.
+                if let Some(flags) = &flags {
+                    apply_model_service_flags(
+                        &mut core,
+                        flags,
+                        video_max_tokens_of(flags.video_max_tokens, dialect_video),
+                    );
+                }
                 // server.py:790-796 (review item 10): this model's totals file, and the saved
                 // lifetime counters + pricing read back at startup. `pricing_cli` stays empty until
                 // the --cost-* flags land, so a saved price is always restored here — exactly what
@@ -859,9 +936,12 @@ async fn main() {
     // "off"]` — so anything that is not "on", the unset Null included, is off, as the
     // table's default reads and the old `default_value = "off"` made it.
     let gbnf = a.get("gbnf_grammar").and_then(Value::as_str) == Some("on");
-    // The engine-flag probe that decides `grammar_engine` lands with the start-up work; the server
-    // always starts its engine with `--grammar on`, so the engine understands the grammar key.
-    let grammar_engine = true;
+    // server.py:473: `grammar_engine=bool(a.mock_engine or has_grammar)` — `has_grammar` is the
+    // engine-flag probe's answer (server.py:425, computed above); a mock engine's own flags stand
+    // in for a real engine's. The namespace read here is settings[0]'s, as every shared launch
+    // option is (server.py:590's `a = settings[0][0]`).
+    let grammar_engine =
+        a.get("mock_engine").and_then(Value::as_bool).unwrap_or(false) || has_grammar;
 
     // The API key, the CORS origins and the allowed hosts — server.py's bootstrap
     // (server.py:619-641). The empty-key refusal, the key file as the alternative to
@@ -882,6 +962,20 @@ async fn main() {
         Ok(key) => key,
         Err(e) => {
             eprintln!("[server] error: {e}: give a key, or leave --api-key out");
+            std::process::exit(2);
+        }
+    };
+    // server.py:624-626 and :652: a body cap under 1 MiB is refused before the socket opens, and
+    // `shared.max_payload = a.max_payload_mib << 20` is the stack's body limit — threaded through
+    // `build_router_limited` below. The table's default is 256 (data/flags.toml).
+    let max_payload = match max_payload_bytes(
+        a.get("max_payload_mib")
+            .and_then(Value::as_i64)
+            .unwrap_or((MAX_PAYLOAD_BYTES >> 20) as i64),
+    ) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
             std::process::exit(2);
         }
     };
@@ -960,7 +1054,7 @@ async fn main() {
         // "503"]` — so anything that is not "503", the unset Null included, is the 200 default.
         health_loading_503: a.get("health_loading").and_then(Value::as_str) == Some("503"),
     });
-    let app = build_router(state);
+    let app = build_router_limited(state, max_payload);
 
     let addr = format!("{host}:{port}");
     let listener = match tokio::net::TcpListener::bind(&addr).await {
@@ -988,17 +1082,30 @@ async fn main() {
     .expect("server error");
 }
 
-/// The most a request body may hold, in bytes — Python's `shared.max_payload` (startup.py:30's
-/// `256 << 20`, overridable there by `--max-payload-mib`). A body larger than this is a 413 before a
-/// handler reads it further: the HTTP stack's body limit, as handler_body.rs's module note documents
-/// production handlers riding.
+/// The default most a request body may hold, in bytes — Python's `shared.max_payload`
+/// (startup.py:30's `256 << 20`). A body larger than this is a 413 before a handler reads it
+/// further: the HTTP stack's body limit, as handler_body.rs's module note documents production
+/// handlers riding. Production reads the launch's `--max-payload-mib` (data/flags.toml's default
+/// 256) through `max_payload_bytes` into `build_router_limited`; this constant is the table's
+/// default and what the tests' plain `build_router` rides.
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
+/// The server's route table at the default body cap. Test-only: production reads the launch's
+/// `--max-payload-mib` through `max_payload_bytes` into `build_router_limited`.
+#[cfg(test)]
+fn build_router(state: Arc<AppState>) -> Router {
+    build_router_limited(state, MAX_PAYLOAD_BYTES)
+}
+
+/// [`build_router`] with the stack's body cap set explicitly: Python's `shared.max_payload`
+/// (server.py:652's `a.max_payload_mib << 20`), which the launch's `--max-payload-mib` sets and
+/// `max_payload_bytes` refuses under 1 MiB.
+///
 /// The server's route table. A request no route — or no method on a route — claimed is answered by
 /// [`unrouted_fallback`], which mirrors handler.py's `do_GET`/`do_POST` tails (405/501/404). Each
 /// route carries it as its method fallback so a wrong method on a known path gets the same JSON
 /// refusal a client would see for an unknown path, rather than axum's bare 405.
-fn build_router(state: Arc<AppState>) -> Router {
+fn build_router_limited(state: Arc<AppState>, max_payload: usize) -> Router {
     let routed = Router::new()
         .route("/health", get(health).fallback(unrouted_fallback))
         // handler.py:506's alias: `/api/health` is the same health check under the API's name.
@@ -1147,7 +1254,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         // The stack's body limit: a request body past Python's `max_payload` is a 413 at extraction,
         // before a handler reads it (handler_body.rs's module note). Python enforces the same cap in
         // `handler_body.py`'s `_body` and refuses with a 413 there.
-        .layer(DefaultBodyLimit::max(MAX_PAYLOAD_BYTES))
+        .layer(DefaultBodyLimit::max(max_payload))
 }
 
 /// The answer to a request no route (or no method on a route) claimed, mirroring the tails of
@@ -1339,6 +1446,168 @@ fn more_samplers_unsupported(known: &Option<std::collections::HashSet<String>>) 
         None => true,
         Some(flags) => !flags.contains("--more-samplers"),
     }
+}
+
+/// The per-model service flags Python's `build_model` sets on the service (server.py:470-486),
+/// read off the model's own namespace — server.py:766's `m = checked[i][0]`, not settings[0]'s,
+/// because they are per-model. Pure data: the namespace's values in, the service's fields out.
+#[derive(Clone)]
+struct ModelServiceFlags {
+    /// server.py:472 `fit_max_tokens=a.fit_max_tokens`: clamp max_tokens to the remaining
+    /// context instead of refusing with a 400.
+    fit_max_tokens: bool,
+    /// server.py:472 `grammar=a.grammar`.
+    grammar: bool,
+    /// server.py:473 `grammar_engine=bool(a.mock_engine or has_grammar)`.
+    grammar_engine: bool,
+    /// server.py:475 `gbnf_grammar=gbnf_grammar` — server.py:400's `a.gbnf_grammar == "on"`.
+    gbnf_grammar: bool,
+    /// server.py:474's first link: the launch's `--video-max-tokens`, `None` when it sets none.
+    /// The fallback chain resolves where the boot task has the dialect loaded.
+    video_max_tokens: Option<i64>,
+    /// server.py:477 `svc.idle_unload_s = a.idle_unload or 0`.
+    idle_unload_s: f64,
+    /// server.py:478 `svc.idle_sleep_s = a.idle_sleep or 0`.
+    idle_sleep_s: f64,
+    /// server.py:479 `svc.min_free_vram_mib = a.min_free_vram_mib or 0`.
+    min_free_vram_mib: i64,
+    /// server.py:480 `svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0`.
+    reasoning_budget_tokens: i64,
+    /// server.py:481 `svc.reasoning_wrap_up_mode = a.reasoning_wrap_up` (default "model").
+    reasoning_wrap_up_mode: String,
+    /// server.py:482 `svc.answer_room = a.answer_room` — the namespace holds the answer-room
+    /// converter's output: the string "auto" or an integer (config.rs's `ConverterKind::AnswerRoom`).
+    answer_room: service_core::AnswerRoom,
+    /// server.py:483 `svc.reasoning_effort = a.reasoning_effort` (the lower converter; unset: None).
+    reasoning_effort: Option<String>,
+    /// server.py:484 `svc.thinking_loop_tokens = a.thinking_loop_tokens` (default 256).
+    thinking_loop_tokens: i64,
+    /// server.py:485 `svc.thinking_max_codeblocks = a.thinking_max_codeblocks` (default 0).
+    thinking_max_codeblocks: i64,
+    /// server.py:486 `svc.force_call_on_reopen = a.force_call_on_reopen`.
+    force_call_on_reopen: bool,
+}
+
+/// `model_service_flags` over one model's namespace. `has_grammar` is the engine-flag probe's
+/// answer — server.py:425's `known is not None and "--grammar" in known` — which server.py:473's
+/// `grammar_engine=bool(a.mock_engine or has_grammar)` reads with the model's own `--mock-engine`.
+fn model_service_flags(args: &config::Namespace, has_grammar: bool) -> ModelServiceFlags {
+    let mock_engine = args.get("mock_engine").and_then(Value::as_bool).unwrap_or(false);
+    ModelServiceFlags {
+        fit_max_tokens: args
+            .get("fit_max_tokens")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        grammar: args.get("grammar").and_then(Value::as_bool).unwrap_or(true),
+        grammar_engine: mock_engine || has_grammar,
+        gbnf_grammar: args.get("gbnf_grammar").and_then(Value::as_str) == Some("on"),
+        // Python's `or` reads 0 and None alike as absent, so a 0 the table's default holds is
+        // the same as unset; the fallback chain resolves in `video_max_tokens_of`.
+        video_max_tokens: args
+            .get("video_max_tokens")
+            .and_then(Value::as_i64)
+            .filter(|value| *value != 0),
+        idle_unload_s: args.get("idle_unload").and_then(Value::as_f64).unwrap_or(0.0),
+        idle_sleep_s: args.get("idle_sleep").and_then(Value::as_f64).unwrap_or(0.0),
+        min_free_vram_mib: args
+            .get("min_free_vram_mib")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        reasoning_budget_tokens: args
+            .get("reasoning_budget_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        reasoning_wrap_up_mode: args
+            .get("reasoning_wrap_up")
+            .and_then(Value::as_str)
+            .unwrap_or("model")
+            .to_string(),
+        answer_room: answer_room_of(args.get("answer_room")),
+        reasoning_effort: args
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        thinking_loop_tokens: args
+            .get("thinking_loop_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(256),
+        thinking_max_codeblocks: args
+            .get("thinking_max_codeblocks")
+            .and_then(Value::as_i64)
+            .unwrap_or(0),
+        force_call_on_reopen: args
+            .get("force_call_on_reopen")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// server.py:482's `svc.answer_room = a.answer_room`: the namespace holds the answer-room
+/// converter's output — the string "auto" or an integer (config.rs's `ConverterKind::AnswerRoom`,
+/// which stores `Value::String("auto")` or `Value::Number`). Python's `config.answer_room` reads
+/// the same two forms; anything else, the unset Null included, is `Auto`, the table's default.
+fn answer_room_of(value: Option<&Value>) -> service_core::AnswerRoom {
+    match value {
+        Some(Value::Number(number)) => number.as_i64().map_or(
+            service_core::AnswerRoom::Auto,
+            service_core::AnswerRoom::Tokens,
+        ),
+        _ => service_core::AnswerRoom::Auto,
+    }
+}
+
+/// Python's server.py:474 fallback chain: `a.video_max_tokens or dialect.video_max_tokens or
+/// VIDEO_MAX_TOKENS`. `or` reads 0 and None alike as absent, so the launch's value and the
+/// dialect's own budget are each skipped when they are 0.
+fn video_max_tokens_of(launch: Option<i64>, dialect_value: i64) -> i64 {
+    launch
+        .filter(|value| *value != 0)
+        .or_else(|| (dialect_value != 0).then_some(dialect_value))
+        .unwrap_or(vision::VIDEO_MAX_TOKENS as i64)
+}
+
+/// Python's server.py:405-406 with `drop_sidecar_vision` (:326-332): `--lazy` on a
+/// single-model start drops a sidecar image encoder — only a sidecar holds VRAM before the first
+/// request; a dynamic (in-engine) encoder stays, and with several models sharing a config the
+/// sidecars stay too.
+fn lazy_drops_sidecar(lazy: bool, multi: bool, plan: &config::VisionPlan) -> bool {
+    lazy && !multi && matches!(plan, config::VisionPlan::Sidecar(_))
+}
+
+/// Python's server.py:624-626 and :652: `--max-payload-mib` under 1 is refused before the socket
+/// opens, and `shared.max_payload = a.max_payload_mib << 20` is the stack's body limit in bytes.
+/// `Err` is the refusal the start aborts on.
+fn max_payload_bytes(mib: i64) -> Result<usize, String> {
+    if mib < 1 {
+        return Err(format!("--max-payload-mib {mib} must be at least 1"));
+    }
+    Ok((mib as usize) << 20)
+}
+
+/// server.py:470-486: the per-model service flags onto the service. `video_max_tokens` is the
+/// resolved fallback chain (server.py:474), not the raw launch value.
+fn apply_model_service_flags<T>(
+    core: &mut service_core::ServiceCore<T>,
+    flags: &ModelServiceFlags,
+    video_max_tokens: i64,
+) where
+    T: service_core::CoreTokenizer + text::ControlSource + text::DetokSource,
+{
+    core.fit_max_tokens = flags.fit_max_tokens;
+    core.grammar = flags.grammar;
+    core.grammar_engine = flags.grammar_engine;
+    core.gbnf_grammar = flags.gbnf_grammar;
+    core.video_max_tokens = video_max_tokens;
+    core.idle_unload_s = flags.idle_unload_s;
+    core.idle_sleep_s = flags.idle_sleep_s;
+    core.min_free_vram_mib = flags.min_free_vram_mib;
+    core.reasoning_budget_tokens = flags.reasoning_budget_tokens;
+    core.reasoning_wrap_up_mode = flags.reasoning_wrap_up_mode.clone();
+    core.answer_room = flags.answer_room.clone();
+    core.reasoning_effort = flags.reasoning_effort.clone();
+    core.thinking_loop_tokens = flags.thinking_loop_tokens;
+    core.thinking_max_codeblocks = flags.thinking_max_codeblocks;
+    core.force_call_on_reopen = flags.force_call_on_reopen;
 }
 
 /// Print each model's full engine command line (used by `--print-engine-args`).
@@ -2308,6 +2577,240 @@ mod tests {
         assert_eq!(port_of(&a).unwrap(), 9090);
         a.insert("port".to_string(), json!(99999));
         assert!(port_of(&a).is_err());
+    }
+
+    /// Phase 4a: the per-model service flags at the namespace's defaults — Python's defaults for
+    /// server.py:470-486's fields, read with no engine flag list and no `--mock-engine`.
+    #[test]
+    fn the_model_service_flags_read_the_namespace_at_python_defaults() {
+        let parser = config::build_parser();
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        let flags = model_service_flags(&settings[0].args, false);
+        assert!(!flags.fit_max_tokens);
+        assert!(flags.grammar, "the table's default is on");
+        assert!(!flags.grammar_engine, "no engine probe, no mock engine");
+        assert!(!flags.gbnf_grammar);
+        assert_eq!(flags.video_max_tokens, None);
+        assert_eq!(flags.idle_unload_s, 0.0);
+        assert_eq!(flags.idle_sleep_s, 0.0);
+        assert_eq!(flags.min_free_vram_mib, 0);
+        assert_eq!(flags.reasoning_budget_tokens, 0);
+        assert_eq!(flags.reasoning_wrap_up_mode, "model");
+        assert_eq!(flags.answer_room, service_core::AnswerRoom::Auto);
+        assert_eq!(flags.reasoning_effort, None);
+        assert_eq!(flags.thinking_loop_tokens, 256);
+        assert_eq!(flags.thinking_max_codeblocks, 0);
+        assert!(!flags.force_call_on_reopen);
+        // The fallbacks themselves: a namespace that names none of the keys reads the same
+        // defaults — the table's defaults ride on the parsed namespace, and these are what a
+        // hand-built one gets.
+        let bare = model_service_flags(&config::Namespace::new(), false);
+        assert!(bare.grammar);
+        assert!(!bare.grammar_engine);
+        assert_eq!(bare.thinking_loop_tokens, 256);
+        assert_eq!(bare.thinking_max_codeblocks, 0);
+        assert_eq!(bare.reasoning_wrap_up_mode, "model");
+        assert_eq!(bare.answer_room, service_core::AnswerRoom::Auto);
+        assert_eq!(bare.video_max_tokens, None);
+    }
+
+    /// Phase 4a: the words set the flags — every field of server.py:470-486 read off the
+    /// namespace's values, including the `grammar_engine=bool(a.mock_engine or has_grammar)`
+    /// computation with the mock engine standing in for the probe.
+    #[test]
+    fn the_model_service_flags_read_the_words_that_set_them() {
+        let parser = config::build_parser();
+        let cli = words(&[
+            "--fit-max-tokens",
+            "--no-grammar",
+            "--gbnf-grammar",
+            "on",
+            "--video-max-tokens",
+            "4096",
+            "--idle-unload",
+            "30",
+            "--idle-sleep",
+            "60",
+            "--min-free-vram-mib",
+            "512",
+            "--reasoning-budget-tokens",
+            "100",
+            "--reasoning-wrap-up",
+            "bare",
+            "--answer-room",
+            "512",
+            "--reasoning-effort",
+            "high",
+            "--thinking-loop-tokens",
+            "64",
+            "--thinking-max-codeblocks",
+            "6",
+            "--force-call-on-reopen",
+            "--mock-engine",
+        ]);
+        let settings = config::model_settings(&parser, &cli, None, None).expect("settings");
+        let flags = model_service_flags(&settings[0].args, false);
+        assert!(flags.fit_max_tokens);
+        assert!(!flags.grammar, "--no-grammar turns it off");
+        assert!(flags.grammar_engine, "the mock engine's own flags stand in");
+        assert!(flags.gbnf_grammar);
+        assert_eq!(flags.video_max_tokens, Some(4096));
+        assert_eq!(flags.idle_unload_s, 30.0);
+        assert_eq!(flags.idle_sleep_s, 60.0);
+        assert_eq!(flags.min_free_vram_mib, 512);
+        assert_eq!(flags.reasoning_budget_tokens, 100);
+        assert_eq!(flags.reasoning_wrap_up_mode, "bare");
+        assert_eq!(flags.answer_room, service_core::AnswerRoom::Tokens(512));
+        assert_eq!(flags.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(flags.thinking_loop_tokens, 64);
+        assert_eq!(flags.thinking_max_codeblocks, 6);
+        assert!(flags.force_call_on_reopen);
+        // server.py:473's other half: the engine's flag list alone decides `grammar_engine`
+        // when no mock engine is given.
+        let parser = config::build_parser();
+        let settings = config::model_settings(&parser, &[], None, None).expect("settings");
+        assert!(model_service_flags(&settings[0].args, true).grammar_engine);
+        assert!(!model_service_flags(&settings[0].args, false).grammar_engine);
+        assert!(model_service_flags(&settings[0].args, true).grammar_engine);
+    }
+
+    /// The flags reach the service: server.py:470-486's assignments land on the `ServiceCore`,
+    /// with the video budget the resolved fallback chain and not the raw launch value.
+    #[test]
+    fn the_service_flags_reach_the_service() {
+        let mut core = service_core::ServiceCore::new(
+            Arc::new(RowEngine {
+                max_context: 4096,
+                alive: Some(true),
+            }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "qwen4",
+            None,
+        );
+        let mut a = config::Namespace::new();
+        a.insert("fit_max_tokens".to_string(), json!(true));
+        a.insert("grammar".to_string(), json!(false));
+        a.insert("gbnf_grammar".to_string(), json!("on"));
+        a.insert("video_max_tokens".to_string(), json!(4096));
+        a.insert("idle_unload".to_string(), json!(30.0));
+        a.insert("idle_sleep".to_string(), json!(60.0));
+        a.insert("min_free_vram_mib".to_string(), json!(512));
+        a.insert("reasoning_budget_tokens".to_string(), json!(100));
+        a.insert("reasoning_wrap_up".to_string(), json!("bare"));
+        a.insert("answer_room".to_string(), json!(512));
+        a.insert("reasoning_effort".to_string(), json!("high"));
+        a.insert("thinking_loop_tokens".to_string(), json!(64));
+        a.insert("thinking_max_codeblocks".to_string(), json!(6));
+        a.insert("force_call_on_reopen".to_string(), json!(true));
+        let flags = model_service_flags(&a, true);
+        apply_model_service_flags(&mut core, &flags, video_max_tokens_of(flags.video_max_tokens, 0));
+        assert!(core.fit_max_tokens);
+        assert!(!core.grammar);
+        assert!(core.grammar_engine);
+        assert!(core.gbnf_grammar);
+        assert_eq!(core.video_max_tokens, 4096);
+        assert_eq!(core.idle_unload_s, 30.0);
+        assert_eq!(core.idle_sleep_s, 60.0);
+        assert_eq!(core.min_free_vram_mib, 512);
+        assert_eq!(core.reasoning_budget_tokens, 100);
+        assert_eq!(core.reasoning_wrap_up_mode, "bare");
+        assert_eq!(core.answer_room, service_core::AnswerRoom::Tokens(512));
+        assert_eq!(core.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(core.thinking_loop_tokens, 64);
+        assert_eq!(core.thinking_max_codeblocks, 6);
+        assert!(core.force_call_on_reopen);
+        // The fallback chain's last link: no launch value, no dialect budget — 8192.
+        let bare = config::Namespace::new();
+        let bare_flags = model_service_flags(&bare, false);
+        let mut core2 = service_core::ServiceCore::new(
+            Arc::new(RowEngine {
+                max_context: 4096,
+                alive: Some(true),
+            }),
+            text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "qwen4",
+            None,
+        );
+        apply_model_service_flags(&mut core2, &bare_flags, video_max_tokens_of(bare_flags.video_max_tokens, 0));
+        assert_eq!(core2.video_max_tokens, vision::VIDEO_MAX_TOKENS as i64);
+        assert!(!core2.grammar_engine, "the default namespace reads grammar on");
+        assert!(core2.grammar);
+    }
+
+    /// Python's server.py:474 fallback chain: `a.video_max_tokens or dialect.video_max_tokens
+    /// or VIDEO_MAX_TOKENS` — `or` reads 0 and None alike as absent.
+    #[test]
+    fn the_video_max_tokens_fallback_chain_follows_python() {
+        assert_eq!(video_max_tokens_of(Some(4096), 8192), 4096, "the launch's value wins");
+        assert_eq!(video_max_tokens_of(None, 4096), 4096, "else the dialect's own budget");
+        assert_eq!(video_max_tokens_of(Some(0), 4096), 4096, "0 is absent to `or`");
+        assert_eq!(video_max_tokens_of(None, 0), 8192, "else VIDEO_MAX_TOKENS");
+        assert_eq!(video_max_tokens_of(Some(0), 0), 8192);
+    }
+
+    /// server.py:482's `svc.answer_room = a.answer_room` over the namespace's answer-room
+    /// converter output: the string "auto" or an integer; anything else is `Auto`.
+    #[test]
+    fn the_answer_room_reads_auto_and_integers() {
+        assert_eq!(answer_room_of(None), service_core::AnswerRoom::Auto);
+        assert_eq!(answer_room_of(Some(&json!("auto"))), service_core::AnswerRoom::Auto);
+        assert_eq!(answer_room_of(Some(&json!(512))), service_core::AnswerRoom::Tokens(512));
+        assert_eq!(answer_room_of(Some(&json!(0))), service_core::AnswerRoom::Tokens(0));
+    }
+
+    /// Python's server.py:405-406 with `drop_sidecar_vision` (:326-332): `--lazy` drops a
+    /// sidecar encoder only, and only on a single-model start; a dynamic encoder stays.
+    #[test]
+    fn lazy_drops_only_a_sidecar_and_only_when_alone() {
+        let sidecar = config::VisionPlan::Sidecar(vision::SpawnSpec {
+            args: words(&["basalt-vision"]),
+            env: None,
+        });
+        assert!(lazy_drops_sidecar(true, false, &sidecar));
+        assert!(!lazy_drops_sidecar(true, true, &sidecar), "several models keep their sidecars");
+        assert!(!lazy_drops_sidecar(false, false, &sidecar), "without --lazy nothing drops");
+        assert!(!lazy_drops_sidecar(true, false, &config::VisionPlan::Dynamic));
+        assert!(!lazy_drops_sidecar(true, false, &config::VisionPlan::Off));
+    }
+
+    /// Python's server.py:624-626: `--max-payload-mib` under 1 is refused with its message, and
+    /// server.py:652's `shared.max_payload = a.max_payload_mib << 20` is the cap in bytes.
+    #[test]
+    fn the_payload_cap_refuses_below_one_mib() {
+        assert_eq!(max_payload_bytes(256).unwrap(), 256 * 1024 * 1024);
+        assert_eq!(max_payload_bytes(1).unwrap(), 1024 * 1024);
+        assert_eq!(
+            max_payload_bytes(0).unwrap_err(),
+            "--max-payload-mib 0 must be at least 1"
+        );
+        assert_eq!(
+            max_payload_bytes(-3).unwrap_err(),
+            "--max-payload-mib -3 must be at least 1"
+        );
+    }
+
+    /// The cap threads to the stack's body limit: `build_router_limited` refuses a body past it
+    /// with a 413 at extraction, and lets one within it through.
+    #[tokio::test]
+    async fn the_payload_cap_threads_to_the_stack_body_limit() {
+        use tower::ServiceExt; // for `oneshot`
+        let state =
+            state_with_service("basalt", Arc::new(RowEngine { max_context: 4096, alive: Some(true) }));
+        let request = |size: usize| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 4000))))
+                .header("Content-Type", "application/json")
+                .body(Body::from(vec![b'x'; size]))
+                .unwrap()
+        };
+        let resp = build_router_limited(state.clone(), 8).oneshot(request(9)).await.unwrap();
+        assert_eq!(resp.status().as_u16(), 413, "a 9-byte body past an 8-byte cap is a 413");
+        let resp = build_router_limited(state, 8).oneshot(request(8)).await.unwrap();
+        assert_ne!(resp.status().as_u16(), 413, "an 8-byte body within the cap reaches the handler");
     }
 
     /// A `MakeWriter` that collects everything written to it, so a test can assert on
