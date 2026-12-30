@@ -726,6 +726,17 @@ async fn main() {
         .iter()
         .map(|s| s.args.get("gpu").cloned().unwrap_or(Value::Null))
         .collect();
+    // Python's `plan_of` (server.py:196-201) reads each model's own `gpu-mode` and `gpu-share`
+    // too: a plain model's engine plan is resolved with them (server.py:253-285), and its
+    // devices and smi numbers then ride the vision item and the GPU reads.
+    let gpu_mode_values: Vec<Value> = settings
+        .iter()
+        .map(|s| s.args.get("gpu_mode").cloned().unwrap_or(Value::Null))
+        .collect();
+    let gpu_share_values: Vec<Value> = settings
+        .iter()
+        .map(|s| s.args.get("gpu_share").cloned().unwrap_or(Value::Null))
+        .collect();
     let plan_words: Vec<Vec<String>> = settings
         .iter()
         .map(|s| {
@@ -958,6 +969,14 @@ async fn main() {
         // replica gets its own CUDA view, engine log and conversation cache (`replica_configs`,
         // server.py:162-189). Python's `check_settings` already refused pool + mock engine
         // (start_checks.rs), and `plan_of` skips the engine for a mock (server.py:197).
+        // Python's check_model (server.py:253-285): the engine's own plan for this model is
+        // resolved here. Its `devices` replace the model's raw `gpu` setting for the vision
+        // item (server.py:282, :408) and its cards' smi numbers ride the GPU reads
+        // (server.py:285, :487-488). A pool takes the FIRST plan's (server.py:262-263); a
+        // plain model resolves its own (`plan_of`, server.py:196-201). The mock engine
+        // resolves none (server.py:253), so the raw setting stands for it.
+        let mut plan_devices: Option<Value> = None;
+        let mut plan_smi: Option<Vec<i64>> = None;
         let pool_specs: Vec<gpu_pool::ReplicaSpec> =
             if pool_modes.get(index).copied().unwrap_or(false) && !mock_engine {
                 let gpu_value = gpu_values.get(index).cloned().unwrap_or(Value::Null);
@@ -973,10 +992,22 @@ async fn main() {
                 ) {
                     Ok(plans) => plans,
                     Err(e) => {
-                        eprintln!("[server] error: {}: {e}", model.model_name);
+                        // server.py:256-261: a refused plan names the --kv the model's words
+                        // requested, when they asked for one.
+                        eprintln!(
+                            "[server] error: {}: {e}{}",
+                            model.model_name,
+                            kv_hint(&words)
+                        );
                         std::process::exit(2);
                     }
                 };
+                // server.py:262-263, :282, :285: the pool's cfg["gpu"] is the FIRST plan's
+                // devices, and its smi numbers ride the GPU reads.
+                if let Some(first) = plans.first() {
+                    plan_devices = first.get("devices").cloned().filter(|v| !v.is_null());
+                    plan_smi = plan_smi_of(first);
+                }
                 // Python's check_model (server.py:265-273): a per-card slot list ("max-running":
                 // "16,8") is a pool setting — one count per card, in gpu order, and the count must
                 // match the plan's.
@@ -1038,6 +1069,37 @@ async fn main() {
                             std::process::exit(2);
                         }
                     }
+                    // Python's `plan_of` (server.py:196-201) resolves this model's engine plan
+                    // and check_model (server.py:278-285) reads its devices and smi numbers;
+                    // a refused plan stops the start with the --kv hint (server.py:256-261).
+                    let gpu_value = gpu_values.get(index).cloned().unwrap_or(Value::Null);
+                    let words = plan_words.get(index).cloned().unwrap_or_default();
+                    let mode = gpu_mode_values.get(index).cloned().unwrap_or(Value::Null);
+                    let share = gpu_share_values.get(index).cloned().unwrap_or(Value::Null);
+                    let mut run =
+                        vision::real_plan_run as fn(&[String]) -> Result<vision::PlanRun, String>;
+                    match vision::model_plan(
+                        &mut run,
+                        &engine_bin.to_string_lossy(),
+                        &model.pack.to_string_lossy(),
+                        &gpu_value,
+                        &words,
+                        &mode,
+                        &share,
+                    ) {
+                        Ok(plan) => {
+                            plan_devices = plan.get("devices").cloned().filter(|v| !v.is_null());
+                            plan_smi = plan_smi_of(&plan);
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "[server] error: {}: {e}{}",
+                                model.model_name,
+                                kv_hint(&words)
+                            );
+                            std::process::exit(2);
+                        }
+                    }
                 }
                 Vec::new()
             };
@@ -1051,8 +1113,12 @@ async fn main() {
                 &banner_shared,
             );
             let sampling_items = config::sampling_items(&sampling_defaults);
-            let vision_item =
-                vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }));
+            // server.py:282 over :408: the vision item reads the engine plan's devices — the
+            // engine's own choice — and the model's raw `gpu` setting only when no plan exists.
+            let vision_item = vision::vision_item(
+                banner_vision_of(&model).as_ref(),
+                &vision_gpu_cfg(plan_devices.as_ref(), &json!(model.gpu)),
+            );
             // server.py:409-412: a repetition penalty with nothing else filtering it warns first.
             if config::unfiltered_penalty(&sampling_defaults) {
                 eprintln!(
@@ -1290,9 +1356,18 @@ async fn main() {
                 }
                 // Python's server.py:452-455 with `gpus_in_play` (vision.py): a replica's own
                 // cards — its engine plan's devices and smi — decide the GPU its VRAM checks and
-                // the pool's placement read. A plain model keeps the default 0.
+                // the pool's placement read. A plain model reads its own plan's smi numbers when
+                // a plan exists (server.py:285, :487-488), else the model's `gpu` setting; with
+                // neither it keeps the default 0.
                 if let Some((devices, gpu_smi)) = job_gpu {
                     let cards_cfg = json!({ "gpu": devices, "gpu_smi": gpu_smi });
+                    core.gpu_index =
+                        vision::gpus_in_play(&cards_cfg).first().copied().unwrap_or(0) as i64;
+                } else {
+                    let cards_cfg = json!({
+                        "gpu": plan_devices.clone().unwrap_or_else(|| json!(model.gpu)),
+                        "gpu_smi": plan_smi.clone(),
+                    });
                     core.gpu_index =
                         vision::gpus_in_play(&cards_cfg).first().copied().unwrap_or(0) as i64;
                 }
@@ -2203,9 +2278,9 @@ fn banner_start_lines(skipped: &[String]) -> Vec<String> {
 /// The `vision` value server.py:408's `vision_item` reads, from the model's own `vision` setting:
 /// None or "off" carries no encoder (Python's `cfg["vision"]` exists only when vision is on), and
 /// a numbered sidecar's card is the setting read as a number, as the model file's does. The
-/// dynamic branch reads the cards the engine plan chose (Python's `cfg["gpu"]`); with no plan
-/// ported yet it reads the model's `gpu` setting, and an absent one falls to card 0 (vision.rs's
-/// `vision_item`).
+/// dynamic branch reads the cards the engine plan chose — [`vision_gpu_cfg`] feeds it the plan's
+/// devices (server.py:282), with the model's `gpu` setting only as the no-plan fallback, and an
+/// absent one falls to card 0 (vision.rs's `vision_item`).
 fn banner_vision_of(model: &config::ConfiguredModel) -> Option<Value> {
     let mode = model.vision.as_deref()?;
     if mode.is_empty() || mode == "off" {
@@ -2218,6 +2293,43 @@ fn banner_vision_of(model: &config::ConfiguredModel) -> Option<Value> {
         Ok(card) => Some(json!({ "mode": card })),
         Err(_) => Some(json!({ "mode": mode })),
     }
+}
+
+/// Python's check_model (server.py:257-260): a refused plan names the `--kv` the model's own
+/// words requested — `next((v for k, *v in reversed(groups) if k == "--kv"), [])`, so the LAST
+/// `--kv` group wins — and the hint rides the refusal. Empty when the words asked for none.
+fn kv_hint(words: &[String]) -> String {
+    for group in config::engine_groups(words).iter().rev() {
+        if group.first().map(String::as_str) == Some("--kv") {
+            if let Some(value) = group.get(1) {
+                return format!(" (requested --kv {value})");
+            }
+        }
+    }
+    String::new()
+}
+
+/// The cfg server.py:408's `vision_item` reads: Python's check_model (server.py:282) replaces
+/// the model's own `gpu` setting with the engine plan's `devices` — the cards the engine chose,
+/// main first — so the dynamic vision item names the engine's choice, not the setting. The
+/// setting is the fallback only when no plan exists (the mock engine, server.py:253, resolves
+/// none), and a plan without devices falls back like no plan.
+fn vision_gpu_cfg(plan_devices: Option<&Value>, model_gpu: &Value) -> Value {
+    json!({ "gpu": plan_devices.filter(|v| !v.is_null()).unwrap_or(model_gpu) })
+}
+
+/// Python's check_model (server.py:285): `cfg["gpu_smi"] = [c.get("smi", -1) for c in
+/// plan.get("cards") or []]` — the plan's cards' nvidia-smi numbers, -1 where the engine
+/// named none. None when the plan carries no cards at all.
+fn plan_smi_of(plan: &Value) -> Option<Vec<i64>> {
+    plan.get("cards")
+        .and_then(Value::as_array)
+        .map(|cards| {
+            cards
+                .iter()
+                .map(|c| c.get("smi").and_then(Value::as_i64).unwrap_or(-1))
+                .collect()
+        })
 }
 
 /// Python's server.py:624-626 and :652: `--max-payload-mib` under 1 is refused before the socket
@@ -4757,6 +4869,49 @@ mod tests {
             serde_json::from_value(json!({ "tfs": 0.0, "typical": 1.0 })).expect("an object");
         assert_eq!(more_samplers_refusal(&off), None, "0 or 1 is off for both");
         assert_eq!(more_samplers_refusal(&Map::new()), None, "nothing set refuses nothing");
+    }
+
+    // server.py:257-260: a refused plan names the `--kv` the model's own words requested,
+    // when they asked for one.
+    #[test]
+    fn the_kv_hint_names_the_models_requested_kv() {
+        let words: Vec<String> =
+            ["--kv", "q8_0", "--temp"].iter().map(|w| w.to_string()).collect();
+        assert_eq!(kv_hint(&words), " (requested --kv q8_0)");
+        let plain: Vec<String> = ["--temp"].iter().map(|w| w.to_string()).collect();
+        assert_eq!(kv_hint(&plain), "", "no --kv names nothing");
+        // server.py:259 reads the LAST `--kv` group (`reversed(groups)`).
+        let twice: Vec<String> =
+            ["--kv", "q4_0", "--kv", "q8_0"].iter().map(|w| w.to_string()).collect();
+        assert_eq!(kv_hint(&twice), " (requested --kv q8_0)");
+    }
+
+    // server.py:282 over :408: the cfg the vision item reads carries the engine plan's
+    // devices — the engine's own choice — and the model's raw `gpu` setting is only the
+    // fallback (the mock engine, server.py:253, resolves no plan).
+    #[test]
+    fn the_vision_item_reads_the_plan_devices_not_the_raw_setting() {
+        assert_eq!(
+            vision_gpu_cfg(Some(&json!(["2"])), &json!("0")),
+            json!({ "gpu": ["2"] }),
+            "the plan's devices replace the raw setting"
+        );
+        assert_eq!(vision_gpu_cfg(None, &json!("0")), json!({ "gpu": "0" }));
+        assert_eq!(
+            vision_gpu_cfg(Some(&Value::Null), &json!("0")),
+            json!({ "gpu": "0" }),
+            "a plan without devices falls back like no plan"
+        );
+        // The item itself, over the plan's devices: a dynamic vision model on a plan that
+        // chose card 2 names gpu2, not the card the setting asked for.
+        let vision = json!({ "mode": "dynamic" });
+        assert_eq!(
+            vision::vision_item(
+                Some(&vision),
+                &vision_gpu_cfg(Some(&json!(["2"])), &json!(null))
+            ),
+            Some("vision=gpu2".to_string())
+        );
     }
 
     // server.py:432: the capability follows the engine's own flag list.
