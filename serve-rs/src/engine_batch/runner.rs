@@ -108,7 +108,7 @@ pub(super) struct Batched {
     /// plus the tokens an earlier run of this request generated.
     pub(super) n: usize,
     pub(super) out: Vec<PickToken>,
-    pub(super) pending: Vec<PickToken>,
+    pub(super) pending: VecDeque<PickToken>,
     pub(super) extra: Vec<i64>,
     pub(super) meet: Vec<usize>,
     pub(super) epoch: Vec<usize>,
@@ -307,8 +307,7 @@ pub(super) fn flush_pending(
             sync_resume(request.progress, state, request.last, base);
         }
     }
-    while !state.pending.is_empty() {
-        let token = state.pending.remove(0);
+    while let Some(token) = state.pending.pop_front() {
         state.out.push(token.clone());
         if let SoloFlow::Stop = emit(SoloYield::Token(token)) {
             return Err(());

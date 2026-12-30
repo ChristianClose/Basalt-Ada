@@ -125,7 +125,7 @@ pub(super) struct Row {
     pub(super) have: i64,
     pub(super) plan: i64,
     pub(super) start: Option<u64>,
-    pub(super) moves: Vec<(f64, i64)>,
+    pub(super) moves: VecDeque<(f64, i64)>,
     pub(super) phase: Option<(f64, i64)>,
     pub(super) moved: Option<f64>,
     pub(super) cadence: Option<f64>,

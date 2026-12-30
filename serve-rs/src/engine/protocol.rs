@@ -48,7 +48,7 @@ pub(super) const STOP_COMMAND: &str = "STOP\n";
 pub(super) const ENGINE_SILENCE_S: f64 = 300.0;
 
 /// How many parsed lines the engine's stdout task may queue ahead of the reader.
-pub(super) const ENGINE_LINE_CHANNEL_CAPACITY: usize = 64;
+pub(super) const ENGINE_LINE_CHANNEL_CAPACITY: usize = 1024;
 
 /// The penalty window reported for a request that sets a penalty but no `penalty_last_n`. Mirrors
 /// `PENALTY_LAST_N_DEFAULT` in `serve/engine/process.py` (llama.cpp's default).
@@ -88,7 +88,7 @@ pub(super) fn parse_line(line: &str) -> EngineLine {
             .collect();
         return EngineLine::Info(facts);
     }
-    if line == READY_KEYWORD || line.starts_with(&format!("{READY_KEYWORD} ")) {
+    if line == READY_KEYWORD || line.starts_with("READY ") {
         let mut fields = line.split_whitespace();
         fields.next(); // the READY keyword
         let context = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);

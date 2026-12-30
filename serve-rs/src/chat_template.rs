@@ -405,22 +405,95 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         kwargs: &Map<String, Value>,
     ) -> Result<String, TemplateRequestError> {
-        let mut ctx = Map::new();
-        ctx.insert("messages".to_string(), messages.clone());
-        ctx.insert("tools".to_string(), tools.cloned().unwrap_or(Value::Null));
-        ctx.insert(
-            "add_generation_prompt".to_string(),
-            Value::Bool(add_generation_prompt),
-        );
-        for (key, value) in kwargs {
-            ctx.insert(key.clone(), value.clone());
+        struct CtxMap<'a> {
+            step: usize,
+            messages: &'a Value,
+            tools: &'a Value,
+            add_generation_prompt: bool,
+            kwargs: serde_json::map::Iter<'a>,
+            cur_val: Option<&'a Value>,
         }
-        // The context crosses into the template as minijinja values; minijinja::Value is Deserialize,
-        // and the preserve_order feature keeps the dicts ordered like Python's.
-        let ctx: MjValue =
-            serde_json::from_value(Value::Object(ctx)).map_err(|e| TemplateRequestError {
-                message: format!("the context does not convert: {e}"),
-            })?;
+        impl<'de> serde::de::MapAccess<'de> for CtxMap<'de> {
+            type Error = serde_json::Error;
+            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: K,
+            ) -> Result<Option<K::Value>, Self::Error> {
+                use serde::de::IntoDeserializer;
+                let key = match self.step {
+                    0 => {
+                        self.step = 1;
+                        self.cur_val = Some(self.messages);
+                        "messages"
+                    }
+                    1 => {
+                        self.step = 2;
+                        self.cur_val = Some(self.tools);
+                        "tools"
+                    }
+                    2 => {
+                        self.step = 3;
+                        self.cur_val = None;
+                        "add_generation_prompt"
+                    }
+                    _ => match self.kwargs.next() {
+                        Some((k, v)) => {
+                            self.cur_val = Some(v);
+                            k.as_str()
+                        }
+                        None => return Ok(None),
+                    },
+                };
+                seed.deserialize(key.into_deserializer()).map(Some)
+            }
+            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: V,
+            ) -> Result<V::Value, Self::Error> {
+                use serde::de::IntoDeserializer;
+                match self.cur_val.take() {
+                    Some(v) => seed.deserialize(v),
+                    None => seed.deserialize(self.add_generation_prompt.into_deserializer()),
+                }
+            }
+        }
+        struct CtxDe<'a> {
+            messages: &'a Value,
+            tools: &'a Value,
+            add_generation_prompt: bool,
+            kwargs: &'a Map<String, Value>,
+        }
+        impl<'de> serde::Deserializer<'de> for CtxDe<'de> {
+            type Error = serde_json::Error;
+            fn deserialize_any<V: serde::de::Visitor<'de>>(
+                self,
+                visitor: V,
+            ) -> Result<V::Value, Self::Error> {
+                visitor.visit_map(CtxMap {
+                    step: 0,
+                    messages: self.messages,
+                    tools: self.tools,
+                    add_generation_prompt: self.add_generation_prompt,
+                    kwargs: self.kwargs.iter(),
+                    cur_val: None,
+                })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        let null = Value::Null;
+        let ctx = <MjValue as serde::Deserialize>::deserialize(CtxDe {
+            messages,
+            tools: tools.unwrap_or(&null),
+            add_generation_prompt,
+            kwargs,
+        })
+        .map_err(|e| TemplateRequestError {
+            message: format!("the context does not convert: {e}"),
+        })?;
         let template = self
             .0
             .env

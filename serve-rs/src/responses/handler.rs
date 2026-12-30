@@ -289,17 +289,15 @@ pub async fn responses(
     );
 
     // The assembler (Python's `Assembler(req, self.svc.model, len(ids), names, encrypted, rid)`):
-    // the logprobs ask rides the request under the service's key, where the assembler reads it, and
-    // the live request's id pins the response id (`rid=self.live.id`).
-    let mut asm_req = req.clone();
-    asm_req[LOGPROBS_KEY] = want_logprobs.map_or(Value::Null, Value::from);
-    let mut asm = Assembler::new(
-        &asm_req,
+    // pass `want_logprobs.is_some()` directly without cloning `req` (which can carry MBs of input).
+    let mut asm = Assembler::new_with_logprobs(
+        &req,
         &state.models[index].name,
         prompt_tokens,
         names,
         encrypted,
         Some(&id),
+        want_logprobs.is_some(),
     );
 
     // `cancel = self._client_cancel()`: the run's wake event. The client-disconnect wiring is

@@ -22,7 +22,7 @@ pub async fn chat_completions(
             )
         }
     };
-    let request: ChatRequest = match serde_json::from_value(request_value.clone()) {
+    let request: ChatMeta = match serde::Deserialize::deserialize(&request_value) {
         Ok(request) => request,
         Err(error) => {
             return error_response(

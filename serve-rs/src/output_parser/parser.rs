@@ -125,11 +125,16 @@ impl OutputParser {
     /// and tracks its fences and inline spans.
     pub(crate) fn reasoning(&mut self, text: &str) -> Event {
         if !text.is_empty() {
-            let mut combined = std::mem::take(&mut self.rtail);
-            combined.push_str(text);
-            let chars: Vec<char> = combined.chars().collect();
-            let skip = chars.len().saturating_sub(THINK_QUOTE_WINDOW);
-            self.rtail = chars[skip..].iter().collect();
+            self.rtail.push_str(text);
+            if let Some((drop_bytes, _)) = self
+                .rtail
+                .char_indices()
+                .rev()
+                .nth(THINK_QUOTE_WINDOW)
+            {
+                let next = self.rtail[drop_bytes..].chars().next().map_or(0, char::len_utf8);
+                self.rtail.drain(..drop_bytes + next);
+            }
             self.tracker.track(text);
         }
         Event::reasoning(text.to_string())

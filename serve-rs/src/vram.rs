@@ -89,14 +89,9 @@ pub fn processes(index: u32) -> Vec<(u32, Option<u64>)> {
         .collect()
 }
 
-/// The GPUs NVML has, by trying indices (the reader has no count call of its own). Python's
-/// `gpu_count`.
+/// The GPUs NVML has, queried via `nvmlDeviceGetCount_v2` instead of probing 16 device handles.
 pub fn gpu_count() -> u32 {
-    let mut n = 0;
-    while n < 16 && Nvml::new(n).ok() {
-        n += 1;
-    }
-    n
+    crate::nvml::device_count()
 }
 
 /// The memory process `pid` holds on each GPU, in MiB (`{gpu: MiB}`, the GPUs it is on); `None` when

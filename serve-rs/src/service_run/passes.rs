@@ -181,6 +181,7 @@ pub(super) fn run_one_pass<'a, T: ControlSource + DetokSource + CoreTokenizer>(
                 len_ids: ids.len(),
                 engine_last0_gen: engine_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
                 pass_last0_gen: pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
+                reused_recorded: false,
                 phase_stopped: false,
                 capped,
                 rest_ids_clip,

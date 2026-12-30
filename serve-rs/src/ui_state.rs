@@ -30,14 +30,15 @@ const STATE_PUBLISH_PERIOD_S: u64 = 1;
 /// `wait_for(..., timeout=10)`.
 pub const STATE_HEARTBEAT_S: u64 = 10;
 
-/// One published snapshot: a version counter and the frame. Python's `(version, frame)` pair under
-/// the `Condition`. The `edit_frame` twin is deferred, so a snapshot carries a single frame.
+/// One published snapshot: a version counter, the frame, and pre-serialized JSON for all UI clients.
 #[derive(Clone)]
 pub struct Published {
     /// Bumped on every publish. Python's `version`.
     pub version: u64,
     /// The state frame. Python's `frame`.
     pub frame: Value,
+    /// Pre-serialized JSON string of `frame`, shared across all connected UI SSE streams.
+    pub frame_json: Arc<str>,
 }
 
 /// The shared publisher behind `/api/state/stream`. Python's `UIState`.
@@ -59,6 +60,7 @@ impl UIState {
         let (tx, _initial) = watch::channel(Published {
             version: 0,
             frame: Value::Null,
+            frame_json: Arc::from("null"),
         });
         Self {
             router,
@@ -112,10 +114,22 @@ impl UIState {
                 if stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                let frame = state_frame(&router);
-                let version = tx.borrow().version + 1;
-                if tx.send(Published { version, frame }).is_err() {
-                    break;
+                // Only build and serialize the snapshot when at least one UI client is subscribed
+                // (`_keepalive` holds 1 receiver).
+                if tx.receiver_count() > 1 {
+                    let r = Arc::clone(&router);
+                    let built = tokio::task::spawn_blocking(move || {
+                        let frame = state_frame(&r);
+                        let frame_json: Arc<str> = Arc::from(frame.to_string());
+                        (frame, frame_json)
+                    })
+                    .await;
+                    if let Ok((frame, frame_json)) = built {
+                        let version = tx.borrow().version + 1;
+                        if tx.send(Published { version, frame, frame_json }).is_err() {
+                            break;
+                        }
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(STATE_PUBLISH_PERIOD_S)).await;
             }

@@ -12,6 +12,70 @@ pub(super) const STREAM_DONE: &str = "[DONE]";
 // Request parsing
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Deserialize)]
+pub(super) struct ChatMeta {
+    #[serde(default)]
+    pub(super) model: Option<String>,
+    #[serde(default)]
+    pub(super) stream: Option<bool>,
+    #[serde(default)]
+    pub(super) n: Option<i64>,
+    #[serde(default)]
+    pub(super) stream_options: Option<Value>,
+    #[serde(default)]
+    pub(super) return_progress: Option<Value>,
+    #[serde(default)]
+    pub(super) max_tokens: Option<i64>,
+    #[serde(default)]
+    pub(super) max_completion_tokens: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) temperature: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) top_p: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) min_p: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) presence_penalty: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) frequency_penalty: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) seed: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) top_k: Option<i64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) repetition_penalty: Option<f64>,
+    #[serde(default)]
+    pub(super) tools: Option<Value>,
+    #[serde(default)]
+    pub(super) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(super) parallel_tool_calls: Option<Value>,
+    #[serde(default)]
+    pub(super) response_format: Option<Value>,
+    #[serde(default)]
+    pub(super) grammar: Option<Value>,
+    #[serde(default)]
+    pub(super) grammar_schema: Option<Value>,
+    #[serde(default)]
+    pub(super) stop: Option<Value>,
+    #[serde(default)]
+    pub(super) stop_sequences: Option<Value>,
+    #[serde(default)]
+    pub(super) logprobs: Option<Value>,
+    #[serde(default)]
+    pub(super) top_logprobs: Option<Value>,
+    #[serde(default)]
+    pub(super) logit_bias: Option<Value>,
+}
+
 /// A `/v1/chat/completions` request. Unknown fields are ignored, as OpenAI clients send vendor extensions;
 /// `messages` and `tools` are kept raw because Python's `openai_to_messages` accepts double-encoded JSON
 /// strings for them (`_object_list` decodes them) and validates each entry.

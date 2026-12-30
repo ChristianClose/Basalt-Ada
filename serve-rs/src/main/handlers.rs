@@ -89,14 +89,12 @@ pub(crate) async fn api_logs(State(state): State<Arc<AppState>>, req: Request) -
     }))
 }
 
-/// How often the log stream polls the ring, in milliseconds. Python's `log_stop.wait(.2)`.
-pub(crate) const LOG_STREAM_TICK_MS: u64 = 200;
 /// How long a quiet log stream stays quiet before an SSE comment, in seconds. Python's `>= 10`.
 pub(crate) const LOG_STREAM_HEARTBEAT_S: u64 = 10;
 
-/// The `/api/logs/stream` producer: Python's `stream_logs` loop. The ring's current window goes out as
-/// an `event: logs` frame, then the ring is polled every [`LOG_STREAM_TICK_MS`] milliseconds, sending
-/// again whenever it holds new lines (or the instance restarted). Every [`LOG_STREAM_HEARTBEAT_S`]
+/// The `/api/logs/stream` producer: Python's `stream_logs` loop. The ring's current window goes out
+/// immediately as an `event: logs` frame, then waits on [`logbuf::LogBuffer::notified`] so new lines
+/// push without polling. Every [`LOG_STREAM_HEARTBEAT_S`] seconds of quiet sends an SSE comment.
 /// seconds of quiet sends an SSE comment so the connection stays alive. The loop ends when the client
 /// is gone — `send` fails once the receiver is dropped — and the `permit` (one of the ring's stream
 /// slots) is held until then. Python's `log_stop` event has no counterpart here: the server has no
@@ -114,13 +112,10 @@ pub(crate) async fn run_log_stream(
     let mut instance = instance;
     let mut initial = true;
     let mut heartbeat = std::time::Instant::now();
-    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(LOG_STREAM_TICK_MS));
     loop {
-        ticker.tick().await;
+        let notified = logs.notified();
         let snapshot = logs.snapshot(after, limit as usize, instance.as_deref());
         if initial || !snapshot.lines.is_empty() || snapshot.reset {
-            // Python writes `event: logs\ndata: <json>\n\n`; axum's SSE formatting is equivalent to a
-            // browser's EventSource, and the JSON is serde's compact form of the same snapshot dict.
             let event = axum::response::sse::Event::default()
                 .event("logs")
                 .data(serde_json::to_string(&snapshot).unwrap_or_default());
@@ -131,7 +126,11 @@ pub(crate) async fn run_log_stream(
             instance = Some(snapshot.instance_id);
             initial = false;
             heartbeat = std::time::Instant::now();
-        } else if heartbeat.elapsed() >= std::time::Duration::from_secs(LOG_STREAM_HEARTBEAT_S) {
+            continue;
+        }
+        let wait = std::time::Duration::from_secs(LOG_STREAM_HEARTBEAT_S)
+            .saturating_sub(heartbeat.elapsed());
+        if tokio::time::timeout(wait, notified).await.is_err() {
             let beat = axum::response::sse::Event::default().comment("heartbeat");
             if tx.send(Ok(beat)).is_err() {
                 break;
@@ -213,7 +212,7 @@ pub(crate) async fn run_state_stream(
             version = published.version;
             axum::response::sse::Event::default()
                 .event("state")
-                .data(published.frame.to_string())
+                .data(&*published.frame_json)
         } else {
             axum::response::sse::Event::default().comment("heartbeat")
         };
@@ -276,8 +275,17 @@ pub(crate) async fn one_model(State(state): State<Arc<AppState>>, req: Request) 
 /// handler.py's `/openapi.json`: the API's own OpenAPI 3.1 document. The engine build version that
 /// `router.build()` carries in handler.py lands with the Router; until then the document reports the
 /// "0" fallback that `spec(None)` gives — exactly what Python answers when the server read no build.
-pub(crate) async fn openapi_json() -> Json<Value> {
-    Json(openapi::spec(None))
+pub(crate) async fn openapi_json() -> Response {
+    static SPEC_BYTES: std::sync::LazyLock<axum::body::Bytes> = std::sync::LazyLock::new(|| {
+        axum::body::Bytes::from(
+            serde_json::to_vec(&openapi::spec(None)).expect("openapi spec serialises"),
+        )
+    });
+    let mut res = Response::new(Body::from(SPEC_BYTES.clone()));
+    *res.status_mut() = StatusCode::OK;
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res
 }
 
 /// handler.py's `/api/extra/version`: a stub that lets a client believe it is talking to KoboldCpp.

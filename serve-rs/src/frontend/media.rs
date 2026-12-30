@@ -38,7 +38,7 @@ pub const MAX_TOOL_REFERENCE_BYTES: i64 = 64 << 20;
 pub(super) const TOOL_ORDERS_MAX: usize = 64;
 
 /// The order of tool names seen, least recently used first (Python's `_TOOL_ORDERS`).
-pub(super) static TOOL_ORDERS: LazyLock<Mutex<Vec<Vec<String>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+pub(super) static TOOL_ORDERS: LazyLock<Mutex<VecDeque<Vec<String>>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
 
 /// Forget the remembered tool orders (Python's `frontend._TOOL_ORDERS.clear()`).
 pub(crate) fn clear_tool_orders() {

@@ -24,6 +24,8 @@ pub(super) struct PassLoop<'a, T: DetokSource> {
     /// The generation `engine.last` had before THIS pass (Python's `pass_last0`), for the freshness
     /// check the budget block's `pass_effective` makes.
     pub(super) pass_last0_gen: u64,
+    /// Cached once `reused` has been recorded into `st`, avoiding a mutex lock on every subsequent token.
+    pub(super) reused_recorded: bool,
     /// Whether the thinking phase already stopped this pass (Python's `phase_stopped`).
     pub(super) phase_stopped: bool,
     /// Whether this pass runs under an engine-imposed token cap (Python's `capped`).
@@ -191,12 +193,28 @@ where
         *pl.thinking_n += 1;
     }
     let piece = pl.detok.push(t);
-    {
-        // `tail = (tail + piece)[-2:]` — the last two characters written.
-        let mut s = std::mem::take(pl.tail);
-        s.push_str(&piece);
-        let take: String = s.chars().rev().take(2).collect();
-        *pl.tail = take.chars().rev().collect();
+    if !piece.is_empty() {
+        // `tail = (tail + piece)[-2:]` — keep at most the last 2 characters in place.
+        let p_chars = piece.chars().count();
+        if p_chars >= 2 {
+            pl.tail.clear();
+            let start = piece
+                .char_indices()
+                .nth(p_chars - 2)
+                .map_or(0, |(b, _)| b);
+            pl.tail.push_str(&piece[start..]);
+        } else {
+            pl.tail.push_str(&piece);
+            let total = pl.tail.chars().count();
+            if total > 2 {
+                let drop_bytes = pl
+                    .tail
+                    .char_indices()
+                    .nth(total - 2)
+                    .map_or(0, |(b, _)| b);
+                pl.tail.drain(..drop_bytes);
+            }
+        }
     }
     let state0 = pl.parser.state();
     let fed = pl.parser.feed(&piece);
@@ -255,11 +273,15 @@ where
     note_progress(env.status_lock, &**engine, pl.n, &evs, st, rate);
 
     // ── The prefix reuse, once the engine reports it (service.py:342–347) ────────────────
-    if st.lock().unwrap().reused.is_none() {
-        if let Some(rl) = engine.last() {
+    if !pl.reused_recorded {
+        let mut guard = st.lock().unwrap();
+        if guard.reused.is_some() {
+            pl.reused_recorded = true;
+        } else if let Some(rl) = engine.last() {
             if rl.last_gen != pl.engine_last0_gen && rl.last.reused.is_some() {
                 let reused = rl.last.reused.unwrap().min(pl.len_ids);
-                st.lock().unwrap().reused = Some(reused);
+                guard.reused = Some(reused);
+                pl.reused_recorded = true;
             }
         }
     }
@@ -273,10 +295,11 @@ where
             return SoloFlow::Stop;
         }
     }
+    let now_mono = crate::engine_control::monotonic_secs();
     if had_events {
-        pl.last_out = crate::engine_control::monotonic_secs();
-    } else if crate::engine_control::monotonic_secs() - pl.last_out >= KEEPALIVE_S {
-        pl.last_out = crate::engine_control::monotonic_secs();
+        pl.last_out = now_mono;
+    } else if now_mono - pl.last_out >= KEEPALIVE_S {
+        pl.last_out = now_mono;
         if emit(ServiceItem::Ping) == ServiceFlow::Stop {
             pl.disconnected = true;
             return SoloFlow::Stop;

@@ -118,10 +118,10 @@ pub(super) fn sample(t: &mut Row, before: i64, now: f64) {
         // last reads, so no row shows blank
         t.phase = Some((now, t.have));
     }
-    t.moves.push((now, t.have));
+    t.moves.push_back((now, t.have));
     let win = WINDOW.max(t.cadence.unwrap_or(0.0)); // a slow row's window spans at least its last interval
     while t.moves.len() > 2 && t.moves[1].0 <= now - win {
-        t.moves.remove(0);
+        t.moves.pop_front();
     }
 }
 
@@ -161,7 +161,7 @@ pub(super) fn rate_of(t: &Row, now: f64) -> String {
 /// over an honest span; else the stretch's mean. Python's `LoadBars._rate`, moving branch.
 pub(super) fn moving_rate(t: &Row, have: i64, moved: f64) -> Option<(f64, i64)> {
     // Python reads moves[0]; a row with `moved` set always has one (sample appends every read).
-    let first = *t.moves.first()?;
+    let first = *t.moves.front()?;
     if moved - first.0 >= MIN_SPAN && first.1 < have {
         Some(first)
     } else if let Some(phase) = t.phase {

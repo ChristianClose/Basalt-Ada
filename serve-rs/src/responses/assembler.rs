@@ -43,6 +43,18 @@ impl Assembler {
         rid: Option<&str>,
     ) -> Self {
         let want_lp = req.get("_logprobs").map_or(false, |value| !value.is_null());
+        Self::new_with_logprobs(req, model, prompt_tokens, names, encrypted, rid, want_lp)
+    }
+
+    pub(crate) fn new_with_logprobs(
+        req: &Value,
+        model: &str,
+        prompt_tokens: i64,
+        names: HashMap<String, ToolDecl>,
+        encrypted: bool,
+        rid: Option<&str>,
+        want_lp: bool,
+    ) -> Self {
         let reasoning = req.get("reasoning").filter(|value| value.is_object());
         let response_id = rid.map(str::to_string).unwrap_or_else(|| new_id("resp"));
         let summary_channel = reasoning

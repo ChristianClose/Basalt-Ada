@@ -131,23 +131,65 @@ pub(super) fn read_capped(
     Ok(std::mem::take(&mut cap.buf))
 }
 
-/// A URL a local client names: no pinning and no policy on the answer, but the same cap and the same deadline, and
-/// a redirect is followed (`_read_local_url`).
-pub(super) fn read_local_url(source: &str, allowed: &ImageSources, kind: &Kind) -> Result<Vec<u8>, ImageError> {
-    let client = reqwest::blocking::Client::builder()
+#[derive(Default)]
+struct PinnedResolver(std::sync::Mutex<std::collections::HashMap<String, Vec<SocketAddr>>>);
+
+impl reqwest::dns::Resolve for PinnedResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let addrs = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host)
+            .cloned();
+        Box::pin(async move {
+            match addrs {
+                Some(list) => Ok(Box::new(list.into_iter()) as reqwest::dns::Addrs),
+                None => Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("unpinned host {host}"),
+                )) as Box<dyn std::error::Error + Send + Sync>),
+            }
+        })
+    }
+}
+
+static LOCAL_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::default())
         .no_proxy()
         .timeout(Duration::from_secs_f64(IMAGE_READ_S))
         .user_agent(USER_AGENT)
         .build()
-        .map_err(|e| {
-            local_failed(
-                allowed,
-                &format!("the {} URL could not be read", kind.noun),
-                source,
-                &e.to_string(),
-            )
-        })?;
+        .map_err(|e| e.to_string())
+});
+
+static PINNED_DNS: LazyLock<std::sync::Arc<PinnedResolver>> =
+    LazyLock::new(|| std::sync::Arc::new(PinnedResolver::default()));
+
+static REMOTE_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
+    reqwest::blocking::Client::builder()
+        .dns_resolver(PINNED_DNS.clone())
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs_f64(IMAGE_READ_S))
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|e| e.to_string())
+});
+
+/// A URL a local client names: no pinning and no policy on the answer, but the same cap and the same deadline, and
+/// a redirect is followed (`_read_local_url`).
+pub(super) fn read_local_url(source: &str, allowed: &ImageSources, kind: &Kind) -> Result<Vec<u8>, ImageError> {
+    let client = LOCAL_HTTP_CLIENT.as_ref().map_err(|e| {
+        local_failed(
+            allowed,
+            &format!("the {} URL could not be read", kind.noun),
+            source,
+            e,
+        )
+    })?;
     let mut response = client.get(source).send().map_err(|e| {
         if e.is_timeout() {
             timeout_refused(allowed, kind, source)
@@ -253,14 +295,16 @@ pub(super) fn read_allowed_url(source: &str, allowed: &ImageSources, kind: &Kind
         }
         addrs
     };
-    let client = reqwest::blocking::Client::builder()
-        .resolve_to_addrs(&host, &addresses)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs_f64(IMAGE_READ_S))
-        .user_agent(USER_AGENT)
-        .build()
-        .map_err(|e| fetch_failed(&e.to_string()))?;
+    let client = REMOTE_HTTP_CLIENT
+        .as_ref()
+        .map_err(|e| fetch_failed(e))?;
+    if !is_ip(&host) {
+        PINNED_DNS
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.clone(), addresses);
+    }
     let mut response = client.get(source).send().map_err(|e| {
         if e.is_timeout() {
             timeout_refused(allowed, kind, source)

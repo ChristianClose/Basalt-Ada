@@ -99,7 +99,7 @@ pub(super) fn run_control(
                     // solo path's reading of Python's `int(line[2:])` raising).
                     clock.token();
                     if let Ok(tid) = rest.trim().parse::<i64>() {
-                        state.pending.push(logprobs::token(tid, lp.take()));
+                        state.pending.push_back(logprobs::token(tid, lp.take()));
                     }
                     lp = None;
                     if !stopped && (cancel.is_set() || stop_when.map_or(false, |when| when())) {

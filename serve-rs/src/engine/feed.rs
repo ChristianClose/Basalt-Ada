@@ -87,7 +87,7 @@ pub(super) async fn feed_run_stdout(
         };
         let normalized = engine_line(&line);
         let routed = route(&normalized, batch);
-        run.state().lock().unwrap().apply(&routed, &normalized, batch, monotonic_secs());
+        run.state().lock().unwrap_or_else(|e| e.into_inner()).apply(&routed, &normalized, batch, monotonic_secs());
         let terminal = match &routed {
             Route::Control => {
                 run.queues().lines.put_line(normalized.clone());
@@ -134,7 +134,7 @@ pub(super) async fn feed_run_stdout(
         }
     }
     // Python's `finally`: the run has ended; publish EOF to every queue so a waiting request wakes.
-    run.state().lock().unwrap().finish(last_line.as_deref());
+    run.state().lock().unwrap_or_else(|e| e.into_inner()).finish(last_line.as_deref());
     let queues = run.queues();
     queues.lines.put_eof();
     queues.prompt_q.put_eof();
@@ -170,7 +170,7 @@ pub(super) async fn feed_run_batched(
         };
         let normalized = engine_line(&line);
         let routed = route(&normalized, batch);
-        run.state().lock().unwrap().apply(&routed, &normalized, batch, monotonic_secs());
+        run.state().lock().unwrap_or_else(|e| e.into_inner()).apply(&routed, &normalized, batch, monotonic_secs());
         let terminal = match &routed {
             Route::Control => {
                 // The control lines are shared: a request's DONE/ERR ends THAT request, not the
@@ -216,7 +216,7 @@ pub(super) async fn feed_run_batched(
         }
     }
     // Python's `finally`: the run has ended; publish EOF to every queue so a waiting request wakes.
-    run.state().lock().unwrap().finish(last_line.as_deref());
+    run.state().lock().unwrap_or_else(|e| e.into_inner()).finish(last_line.as_deref());
     let queues = run.queues();
     queues.lines.put_eof();
     queues.prompt_q.put_eof();

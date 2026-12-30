@@ -251,7 +251,7 @@ pub fn generate_batched(
     let mut state = Batched {
         n: n as usize,
         out: Vec::new(),
-        pending: Vec::new(),
+        pending: VecDeque::new(),
         extra: Vec::new(),
         meet: Vec::new(),
         epoch: Vec::new(),

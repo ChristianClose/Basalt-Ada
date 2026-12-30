@@ -12,13 +12,13 @@ pub(super) const TOOL_ORDERS_MAX: usize = 64;
 /// module-level `_TOOL_ORDERS`, so a client that lists the same tools in another order keeps the
 /// prompt prefix instead of re-reading the whole conversation.
 pub struct ToolOrderCache {
-    pub(super) orders: Vec<Vec<String>>,
+    pub(super) orders: VecDeque<Vec<String>>,
     pub(super) max: usize,
 }
 
 impl ToolOrderCache {
     pub const fn new(max: usize) -> Self {
-        ToolOrderCache { orders: Vec::new(), max }
+        ToolOrderCache { orders: VecDeque::new(), max }
     }
 }
 
@@ -76,9 +76,9 @@ pub fn stable_tool_order(cache: &mut ToolOrderCache, tools: &[Value]) -> Vec<Val
     };
     // Move the winning order to the most-recent end and evict the oldest beyond the cap.
     cache.orders.retain(|o| o != &result);
-    cache.orders.push(result.clone());
+    cache.orders.push_back(result.clone());
     while cache.orders.len() > cache.max {
-        cache.orders.remove(0);
+        cache.orders.pop_front();
     }
     if result == names {
         return tools.to_vec();

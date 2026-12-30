@@ -115,9 +115,9 @@ pub(crate) fn stable_tool_order(tools: Vec<Value>, name_of: impl Fn(&Value) -> S
             _ => names.clone(),
         };
         orders.retain(|o| *o != result);
-        orders.push(result.clone());
+        orders.push_back(result.clone());
         while orders.len() > TOOL_ORDERS_MAX {
-            orders.remove(0);
+            orders.pop_front();
         }
         result
     };

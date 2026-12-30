@@ -100,7 +100,7 @@ impl OutputParser {
                             let head = self.buf[..cut].to_string();
                             let evt = self.reasoning(&head);
                             out.push(evt);
-                            self.buf = self.buf[cut..].to_string();
+                            self.buf.drain(..cut);
                             continue;
                         }
                         if c_idx > 0 {
@@ -124,7 +124,7 @@ impl OutputParser {
                             let head = self.buf[..cut].to_string();
                             let evt = self.reasoning(&head);
                             out.push(evt);
-                            self.buf = self.buf[cut..].to_string();
+                            self.buf.drain(..cut);
                         }
                         return out;
                     }
@@ -140,7 +140,7 @@ impl OutputParser {
                         let head = self.buf[..i_idx].to_string();
                         let evt = self.reasoning(&head);
                         out.push(evt);
-                        self.buf = self.buf[i_idx..].to_string();
+                        self.buf.drain(..i_idx);
                     }
                     return out;
                 }
@@ -149,7 +149,7 @@ impl OutputParser {
                     let head = self.buf[..cut].to_string();
                     let evt = self.reasoning(&head);
                     out.push(evt);
-                    self.buf = self.buf[cut..].to_string();
+                    self.buf.drain(..cut);
                     continue;
                 }
                 // A real `</think>`: the thinking ends here.
@@ -159,7 +159,7 @@ impl OutputParser {
                     out.push(evt);
                 }
                 let cut = i_idx + self.think_close.len();
-                self.buf = self.buf[cut..].to_string();
+                self.buf.drain(..cut);
                 self.state = ParserState::Content;
                 self.lead = self.trim_newlines;
                 self.think_open = false;
@@ -186,7 +186,7 @@ impl OutputParser {
                             let head = self.buf[..j].to_string();
                             self.tracker.track(&head);
                             out.push(Event::content(head));
-                            self.buf = self.buf[j..].to_string();
+                            self.buf.drain(..j);
                         }
                         return out;
                     }
@@ -195,8 +195,7 @@ impl OutputParser {
                 if !self.by_id {
                     // An opener inside a code fence or inline code is a quoted example: text.
                     let snap = self.tracker.snap();
-                    let head = self.buf[..i_idx].to_string();
-                    self.tracker.track(&head);
+                    self.tracker.track(&self.buf[..i_idx]);
                     let in_code = self.tracker.in_code(true);
                     self.tracker.restore(&snap);
                     if in_code {
@@ -204,11 +203,11 @@ impl OutputParser {
                         let head = self.buf[..cut].to_string();
                         self.tracker.track(&head);
                         out.push(Event::content(head));
-                        self.buf = self.buf[cut..].to_string();
+                        self.buf.drain(..cut);
                         continue;
                     }
-                    let rest = self.buf[i_idx + self.call_open.len()..].trim_start().to_string();
-                    if rest.chars().count() < FUNC_START.chars().count() && FUNC_START.starts_with(&rest) {
+                    let rest = self.buf[i_idx + self.call_open.len()..].trim_start();
+                    if rest.chars().count() < FUNC_START.chars().count() && FUNC_START.starts_with(rest) {
                         return out; // the name has not arrived: hold until it does
                     }
                     if !rest.starts_with(FUNC_START) {
@@ -217,7 +216,7 @@ impl OutputParser {
                         let head = self.buf[..cut].to_string();
                         self.tracker.track(&head);
                         out.push(Event::content(head));
-                        self.buf = self.buf[cut..].to_string();
+                        self.buf.drain(..cut);
                         continue;
                     }
                 }
@@ -262,7 +261,7 @@ impl OutputParser {
                 };
                 let body = self.buf[..i_idx].to_string();
                 let cut = i_idx + self.call_close.len();
-                self.buf = self.buf[cut..].to_string();
+                self.buf.drain(..cut);
                 let body_trimmed = body.trim().to_string();
                 let after_prefix: String = body_trimmed.chars().skip(FUNC_START.chars().count()).collect();
                 let name = match after_prefix.split_once('>') {

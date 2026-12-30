@@ -77,6 +77,8 @@ pub struct LogBuffer {
     /// The concurrent-stream slots. Python's `clients = BoundedSemaphore(8)`. Held in an `Arc`
     /// because `try_acquire_owned` consumes one, which the permit keeps alive.
     clients: Arc<Semaphore>,
+    /// Wakes `/api/logs/stream` tasks immediately whenever new lines arrive.
+    notify: Arc<tokio::sync::Notify>,
 }
 
 impl LogBuffer {
@@ -96,7 +98,13 @@ impl LogBuffer {
             }),
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             clients: Arc::new(Semaphore::new(LOG_STREAM_SLOTS)),
+            notify: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// A future that resolves on the next [`LogBuffer::add`] call.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
     }
 
     /// Take one of the ring's stream slots, or `None` when all [`LOG_STREAM_SLOTS`] are busy. Python's
@@ -110,39 +118,51 @@ impl LogBuffer {
     pub fn add(&self, src: &str, text: &str) {
         let now = round3(now_secs());
         let cleaned = ANSI.replace_all(text, "");
-        let mut inner = self.inner.lock().unwrap();
-        for raw in cleaned.split('\n') {
-            let msg = take_chars(raw.trim_end(), MAX_LINE);
-            if msg.trim().is_empty() {
-                continue;
+        let mut added = false;
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for raw in cleaned.split('\n') {
+                let msg = take_chars(raw.trim_end(), MAX_LINE);
+                if msg.trim().is_empty() {
+                    continue;
+                }
+                let lvl = inner.readers.entry(src.to_string()).or_default().read(msg);
+                inner.last += 1;
+                let id = inner.last;
+                if inner.lines.len() == inner.capacity {
+                    inner.lines.pop_front();
+                }
+                inner.lines.push_back(LogLine {
+                    id,
+                    t: now,
+                    src: src.to_string(),
+                    lvl,
+                    msg: msg.strip_prefix(SERVER_PREFIX).unwrap_or(msg).to_string(),
+                });
+                added = true;
             }
-            let lvl = inner.readers.entry(src.to_string()).or_default().read(msg);
-            inner.last += 1;
-            let id = inner.last;
-            if inner.lines.len() == inner.capacity {
-                inner.lines.pop_front();
-            }
-            inner.lines.push_back(LogLine {
-                id,
-                t: now,
-                src: src.to_string(),
-                lvl,
-                msg: msg.strip_prefix(SERVER_PREFIX).unwrap_or(msg).to_string(),
-            });
+        }
+        if added {
+            self.notify.notify_waiters();
         }
     }
 
     /// The newest `limit` lines above `after_id`, oldest first, and the newest id. Python's `LogBuffer.since`.
     pub fn since(&self, after_id: i64, limit: usize) -> (Vec<LogLine>, i64) {
         let inner = self.inner.lock().unwrap();
-        let fresh: Vec<LogLine> = inner.lines.iter().filter(|x| x.id > after_id).cloned().collect();
         let last = inner.last;
-        let result = if limit > 0 {
-            let start = fresh.len().saturating_sub(limit);
-            fresh[start..].to_vec()
-        } else {
-            vec![]
-        };
+        if limit == 0 {
+            return (Vec::new(), last);
+        }
+        let fresh_count = inner.lines.iter().filter(|x| x.id > after_id).count();
+        let skip = fresh_count.saturating_sub(limit);
+        let result = inner
+            .lines
+            .iter()
+            .filter(|x| x.id > after_id)
+            .skip(skip)
+            .cloned()
+            .collect();
         (result, last)
     }
 
