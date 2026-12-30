@@ -27,7 +27,7 @@ use crate::service_core::{CoreTokenizer, EngineFacts, LoadKind, Outcome, PassPro
 use crate::service_load::TRIM_FIFO_WAIT_S;
 use crate::service_raw::{RawItem, RawRunArgs};
 use crate::service_run::{
-    ChatPrepared, ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ReqPrompt, RunRequest, ServiceFlow,
+    ChatPrepared, ChatPrepareArgs, ChatPrompt, ChatRunArgs, PrepareFailure, ReqPrompt, ServiceFlow,
 };
 use crate::service_turn::TurnWait;
 use crate::service_status::{prompt_progress_view, KvCell, PromptProgressView, SlotStats};
@@ -753,79 +753,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// for a raw prompt (the engine settles its count through it); the ids case hands its ids over
     /// as they are.
     ///
-    /// Unlike the phased raw run above, the core's mutex is held across the whole run — the turn
-    /// wait and the generation included. That is the shape [`ServiceCore::run`] has (Python's
-    /// `Service.run` holds the service the same way); a status reader therefore queues behind a
-    /// running chat generation, which the phased raw run exists to avoid. Phasing the chat run is
-    /// a follow-up; nothing here deadlocks: a second request blocks on the mutex before its own
-    /// turn wait, so the running request's settle always finds the mutex free.
+    /// Phased chat run over `ServiceCore`: releases the core's mutex across both `wait_turn` and
+    /// `engine.generate`, so concurrent batched slots and status/monitor readers never stall behind
+    /// an active chat generation.
     fn run(
         &self,
         args: ChatRunArgs,
         emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
     ) -> Result<(), SoloFailure> {
-        let mut core = self.core.lock().unwrap();
-        let ChatRunArgs {
-            prompt,
-            thinking,
-            tools,
-            max_new,
-            sampling,
-            cancel,
-            force,
-            session,
-            live,
-            stream_tools,
-            pin_session,
-        } = args;
-        // The owned prompt becomes what the core borrows: the text case a `PromptText` built from
-        // the core's tokenizer, the ids case an owned id list.
-        let mut text_prompt = None;
-        let mut ids_prompt = Vec::new();
-        match prompt {
-            ChatPrompt::Text {
-                text,
-                plain,
-                cuts,
-                tail,
-                clip,
-                asked,
-            } => {
-                let mut prompt_text = PromptText::new(
-                    Box::new(core.tok.clone()),
-                    text,
-                    plain,
-                    tail,
-                    clip,
-                    cuts,
-                );
-                // Python's `prompt.asked_max_new = max_new` when `fit_max_tokens and not unset`
-                // (service_prompt.py:277): the cap was asked and is eligible for fitting, so the
-                // engine logs the shortening when it cuts it to the room the context leaves.
-                if asked {
-                    prompt_text.asked_max_new = Some(max_new);
-                }
-                text_prompt = Some(prompt_text);
-            }
-            ChatPrompt::Ids(ids) => ids_prompt = ids,
-        }
-        let req = RunRequest {
-            ids: match text_prompt.as_mut() {
-                Some(text) => PassPrompt::Text(text),
-                None => PassPrompt::Ids(&ids_prompt),
-            },
-            thinking,
-            tools: tools.as_deref(),
-            max_new,
-            sampling: sampling.as_ref(),
-            cancel: &cancel,
-            force,
-            session: session.as_deref(),
-            live,
-            stream_tools,
-            pin_session,
-        };
-        core.run(req, emit)
+        crate::service_run::run_chat_unit(&self.core, args, emit)
     }
 }
 

@@ -1208,7 +1208,7 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     // identity + construction (Python's `__init__`)
     pub model: String,
     pub tok: T,
-    pub dialect: Box<dyn Dialect + Send + Sync>,
+    pub dialect: Arc<dyn Dialect + Send + Sync>,
     pub sampling_defaults: Map<String, Value>,
     pub fit_max_tokens: bool,
     pub video_max_tokens: i64,
@@ -1404,7 +1404,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         Self {
             model: model.to_string(),
             tok,
-            dialect,
+            dialect: Arc::from(dialect),
             sampling_defaults: sampling_defaults.unwrap_or_default(),
             fit_max_tokens: false,
             video_max_tokens: 8192,
@@ -2743,12 +2743,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             return Err("waiting for the model's turn".to_string());
         }
         let outcome = (|| -> Result<(Vec<crate::media_file::Rows>, f64), String> {
-            let mut guard = vision.lock().map_err(|_| POISONED.to_string())?;
+            let (in_engine, down) = {
+                let guard = vision.lock().map_err(|_| POISONED.to_string())?;
+                (guard.in_engine, !guard.alive())
+            };
             // Python's `if getattr(self.vision, "in_engine", False) or self._vision_down(): ensure_loaded()`.
-            let in_engine = guard.in_engine;
-            if in_engine || self.vision_down() {
+            if in_engine || down {
                 self.ensure_loaded().map_err(|e| e.message().to_string())?;
             }
+            let mut guard = vision.lock().map_err(|_| POISONED.to_string())?;
             let started = std::time::Instant::now();
             let (combined, rows) = if has_videos {
                 let video_max_tokens = self.video_max_tokens;

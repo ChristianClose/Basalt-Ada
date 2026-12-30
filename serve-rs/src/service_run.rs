@@ -55,12 +55,14 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
 use crate::anthropic::{DoneFacts, ServiceItem};
+use crate::dialect::Dialect;
 use crate::engine_control::WakeEvent;
 use crate::engine_solo::{SoloFailure, SoloFlow, SoloYield};
 use crate::engine_stats::{ProgressState, RunState, RunStats};
@@ -77,10 +79,12 @@ use crate::qwen4::{py_repr, IM_END};
 use crate::deepseek41_encoding::py_truthy;
 use crate::service_core::{
     pass_effective, AnswerRoom, CoreTokenizer, EngineFacts, EnginePass, PassPrompt, ServiceCore,
+    QUEUE_BEAT_S,
 };
 use crate::service_finish::{RequestStatus, WaitingRow};
+use crate::service_prompt::{note_progress, progress_due};
 use crate::service_think::{phase_sampling, ContinuationArgs, ThinkWatch};
-use crate::service_turn::TurnWait;
+use crate::service_turn::{wait_turn_on, TurnWait};
 use crate::text::{stop_strings, ControlSource, Detokenizer, DetokSource, StopMatcher};
 use crate::tool_calls::{forced_call, Event, EventKind};
 
@@ -589,6 +593,33 @@ struct PassLoop<'a, T: DetokSource> {
     live: Option<&'a LiveRequest>,
 }
 
+enum CoreAccess<'a, T: ControlSource + DetokSource + CoreTokenizer> {
+    Direct(&'a mut ServiceCore<T>),
+    Shared(&'a Arc<Mutex<ServiceCore<T>>>),
+}
+
+impl<T: ControlSource + DetokSource + CoreTokenizer> CoreAccess<'_, T> {
+    fn with<R>(&mut self, f: impl FnOnce(&mut ServiceCore<T>) -> R) -> R {
+        match self {
+            CoreAccess::Direct(core) => f(core),
+            CoreAccess::Shared(arc) => {
+                let mut guard = arc.lock().unwrap();
+                f(&mut guard)
+            }
+        }
+    }
+}
+
+struct StepEnv<'a, T: ControlSource + DetokSource + CoreTokenizer> {
+    tok: &'a T,
+    dialect: &'a Arc<dyn Dialect + Send + Sync>,
+    stop_ids: &'a HashSet<u32>,
+    status_lock: &'a Arc<Mutex<()>>,
+    thinking_max_codeblocks: usize,
+    thinking_loop_tokens: i64,
+    wrap_up_cost: i64,
+}
+
 /// Python's `for t in gen:` body for one generated token (service.py:293–437): the stop-token
 /// handlings, detokenise + parse + cut, the logprob entry, the reuse/progress bookkeeping, the
 /// keep-alive ping, and the stop-string / thinking-loop / reopen / answer-now / force state machines.
@@ -596,12 +627,13 @@ struct PassLoop<'a, T: DetokSource> {
 /// (with `pl.disconnected` set); [`SoloFlow::Continue`] otherwise.
 #[allow(clippy::too_many_arguments)]
 fn token_step<T>(
-    core: &mut ServiceCore<T>,
+    env: &StepEnv<'_, T>,
     engine: &Arc<dyn EngineFacts>,
     st: &Arc<Mutex<RequestStatus>>,
     rate: &Arc<Mutex<VecDeque<(f64, i64)>>>,
     soft: Option<&Arc<WakeEvent>>,
     pl: &mut PassLoop<'_, T>,
+    on_progress: &mut dyn FnMut(f64, &Arc<Mutex<RequestStatus>>) -> f64,
     emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
     pick: PickToken,
 ) -> SoloFlow
@@ -612,7 +644,7 @@ where
     pl.n += 1;
 
     // ── The engine's end token (service.py:294–320) ──────────────────────────────────────
-    if core.stop_ids().contains(&t) {
+    if env.stop_ids.contains(&t) {
         let state = pl.parser.state();
         // It closes a thinking block at a clean point: the turn ended inside the thinking.
         if state == "reasoning" && !*pl.closed_early && pl.parser.buf().is_empty() && !pl.detok.pending()
@@ -624,10 +656,10 @@ where
         }
         // It ends a forced call's opening at a clean point: write the call.
         let forced = pl.force.as_deref().is_some_and(|f| !f.is_empty());
-        let opens_at = (core.dialect.thinks_in_blocks()
+        let opens_at = (env.dialect.thinks_in_blocks()
             && pl.parser.buf().is_empty()
             && (state == "between" || state == "content"))
-            || (core.dialect.closes_message_for_call()
+            || (env.dialect.closes_message_for_call()
                 && ((state == "content" && pl.parser.buf().is_empty()) || state == "header"));
         if forced && !pl.detok.pending() && opens_at {
             pl.n -= 1;
@@ -644,7 +676,7 @@ where
         {
             pl.n -= 1;
             *pl.quoted = true;
-            *pl.marker = core.tok.decode_all(&[t]);
+            *pl.marker = env.tok.decode_all(&[t]);
             *pl.quoted_n += 1;
             pl.broke = true;
             return SoloFlow::Stop;
@@ -696,7 +728,7 @@ where
     // ── Logprobs (service.py:331–340) ────────────────────────────────────────────────────
     if let Some(ch) = pl.lp_channels.as_mut() {
         let entry = if pick.lp.is_some() {
-            let tok_ref = &core.tok;
+            let tok_ref = env.tok;
             let bytes_of = |id: i64| -> Vec<u8> {
                 let uid = id as u32;
                 tok_ref
@@ -726,7 +758,7 @@ where
             }
         }
     }
-    core.note(pl.n, &evs, Some(st), Some(rate));
+    note_progress(env.status_lock, &**engine, pl.n, &evs, st, rate);
 
     // ── The prefix reuse, once the engine reports it (service.py:342–347) ────────────────
     if st.lock().unwrap().reused.is_none() {
@@ -737,7 +769,7 @@ where
             }
         }
     }
-    pl.last_print = self_progress(core, pl.last_print, st);
+    pl.last_print = on_progress(pl.last_print, st);
 
     // ── Emit the events (service.py:349–355) ─────────────────────────────────────────────
     let had_events = !evs.is_empty();
@@ -767,8 +799,8 @@ where
     // ── The thinking looped or stagnated (service.py:359–366) ────────────────────────────
     let think_stagnated = pl
         .watch
-        .stagnated(&piece, pl.parser.state() == "reasoning", core.thinking_max_codeblocks as usize);
-    let looped = (core.thinking_loop_tokens != 0 && pl.watch.run_n() as i64 >= core.thinking_loop_tokens)
+        .stagnated(&piece, pl.parser.state() == "reasoning", env.thinking_max_codeblocks);
+    let looped = (env.thinking_loop_tokens != 0 && pl.watch.run_n() as i64 >= env.thinking_loop_tokens)
         || !think_stagnated.is_empty();
     if looped
         && pl.parser.state() == "reasoning"
@@ -813,12 +845,12 @@ where
         && pl.parser.state() == "reasoning"
         && pl.parser.buf().is_empty()
         && !pl.detok.pending()
-        && core.dialect.answer_lead_for(None) != core.dialect.answer_lead_for(pl.tools)
+        && env.dialect.answer_lead_for(None) != env.dialect.answer_lead_for(pl.tools)
     {
         pl.wrap = true;
         pl.looped = true;
         pl.loop_reason = "reopened after closing".to_string();
-        pl.forced_answer_lead = Some(core.dialect.answer_lead_for(None));
+        pl.forced_answer_lead = Some(env.dialect.answer_lead_for(None));
         *pl.reopen_closes += 1;
         pl.broke = true;
         return SoloFlow::Stop;
@@ -883,7 +915,7 @@ where
                 false,
                 true,
             );
-            if capped || soft.is_none() || live_room - core.wrap_up_cost() < 2 * WRAP_SOFT_MAX {
+            if capped || soft.is_none() || live_room - env.wrap_up_cost < 2 * WRAP_SOFT_MAX {
                 pl.wrap = true;
                 pl.broke = true;
                 return SoloFlow::Stop;
@@ -933,7 +965,7 @@ where
         if evs_has_tool {
             *pl.force = None; // the model is writing a call of its own
         } else if (pl.parser.state() == "content"
-            || (core.dialect.thinks_in_blocks()
+            || (env.dialect.thinks_in_blocks()
                 && state0 == "reasoning"
                 && pl.parser.state() == "between"))
             && pl.parser.buf().is_empty()
@@ -952,6 +984,65 @@ where
 // The ported `Service.run`.
 // ---------------------------------------------------------------------------
 
+pub(crate) fn run_chat_unit<
+    T: ControlSource + DetokSource + CoreTokenizer + crate::prompt::PromptTokenizer + 'static,
+>(
+    core: &Arc<Mutex<ServiceCore<T>>>,
+    args: ChatRunArgs,
+    emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
+) -> Result<(), SoloFailure> {
+    let ChatRunArgs {
+        prompt,
+        thinking,
+        tools,
+        max_new,
+        sampling,
+        cancel,
+        force,
+        session,
+        live,
+        stream_tools,
+        pin_session,
+    } = args;
+    let mut text_prompt = None;
+    let mut ids_prompt = Vec::new();
+    match prompt {
+        ChatPrompt::Text {
+            text,
+            plain,
+            cuts,
+            tail,
+            clip,
+            asked,
+        } => {
+            let tok = core.lock().unwrap().tok.clone();
+            let mut prompt_text = PromptText::new(Box::new(tok), text, plain, tail, clip, cuts);
+            if asked {
+                prompt_text.asked_max_new = Some(max_new);
+            }
+            text_prompt = Some(prompt_text);
+        }
+        ChatPrompt::Ids(ids) => ids_prompt = ids,
+    }
+    let req = RunRequest {
+        ids: match text_prompt.as_mut() {
+            Some(text) => PassPrompt::Text(text),
+            None => PassPrompt::Ids(&ids_prompt),
+        },
+        thinking,
+        tools: tools.as_deref(),
+        max_new,
+        sampling: sampling.as_ref(),
+        cancel: &cancel,
+        force,
+        session: session.as_deref(),
+        live,
+        stream_tools,
+        pin_session,
+    };
+    run_chat_impl(CoreAccess::Shared(core), req, emit)
+}
+
 impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> ServiceCore<T> {
     /// Run one request: drive the engine pass-by-pass, emit events/pings/logprobs through `emit`,
     /// and finish with a `Done`. A faithful callback-driven mirror of `serve/service.py`'s
@@ -961,40 +1052,75 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
         req: RunRequest,
         emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
     ) -> Result<(), SoloFailure> {
-        // `live.thinking = bool(thinking)`.
-        if let Some(live) = &req.live {
-            live.set_thinking(req.thinking);
-        }
+        run_chat_impl(CoreAccess::Direct(self), req, emit)
+    }
+}
 
-        let mut ids: ReqPrompt = match req.ids {
-            PassPrompt::Text(pt) => ReqPrompt::Text(pt),
-            PassPrompt::Ids(slice) => ReqPrompt::Ids(slice.to_vec()),
-        };
-        let tools: Option<Vec<Value>> = req.tools.map(<[_]>::to_vec);
-        let tools_ref: Option<&[Value]> = tools.as_deref();
-        let mut max_new: i64 = req.max_new;
-        let thinking = req.thinking;
-        let stream_tools = req.stream_tools;
-        let pin_session = req.pin_session;
-        let session: Option<String> = req.session.map(str::to_string);
-        let cancel: Arc<WakeEvent> = Arc::clone(req.cancel);
-        let live: Option<Arc<LiveRequest>> = req.live.clone();
-        let mut force: Option<String> = req.force.clone();
+fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
+    mut access: CoreAccess<'_, T>,
+    req: RunRequest,
+    emit: &mut dyn FnMut(ServiceItem) -> ServiceFlow,
+) -> Result<(), SoloFailure> {
+    if let Some(live) = &req.live {
+        live.set_thinking(req.thinking);
+    }
 
-        // `spec = (sampling or {}).get(GRAMMAR_KEY)`.
-        let mut sampling: Value = req
-            .sampling
-            .map(|m| Value::Object(m.clone()))
-            .unwrap_or(Value::Null);
-        let spec: Option<Value> = sampling.get(GRAMMAR_KEY).cloned();
+    let mut ids: ReqPrompt = match req.ids {
+        PassPrompt::Text(pt) => ReqPrompt::Text(pt),
+        PassPrompt::Ids(slice) => ReqPrompt::Ids(slice.to_vec()),
+    };
+    let tools: Option<Vec<Value>> = req.tools.map(<[_]>::to_vec);
+    let tools_ref: Option<&[Value]> = tools.as_deref();
+    let mut max_new: i64 = req.max_new;
+    let thinking = req.thinking;
+    let stream_tools = req.stream_tools;
+    let pin_session = req.pin_session;
+    let session: Option<String> = req.session.map(str::to_string);
+    let cancel: Arc<WakeEvent> = Arc::clone(req.cancel);
+    let live: Option<Arc<LiveRequest>> = req.live.clone();
+    let mut force: Option<String> = req.force.clone();
 
-        // The grammar guard (service.py:24–31): a grammar-backed reply thinks only when the request
-        // does, so hold it from its first token with a thinking-forbidding grammar.
+    let mut sampling: Value = req
+        .sampling
+        .map(|m| Value::Object(m.clone()))
+        .unwrap_or(Value::Null);
+    let spec: Option<Value> = sampling.get(GRAMMAR_KEY).cloned();
+
+    let wait_key = WaitKey::new();
+    let wait_key_len = ids.len();
+
+    // Phase 1: prepare request state and register queue entry under a brief core lock.
+    let (
+        dialect,
+        tok,
+        stop_ids,
+        status_lock,
+        thinking_max_codeblocks,
+        thinking_loop_tokens,
+        wrap_up_cost,
+        answer_room,
+        stopping,
+        fifo,
+        vram_cv,
+        engine,
+        st,
+        rate,
+        par,
+        path,
+        arrived,
+        emb,
+        mut sampling,
+        mut budget,
+        mut parser,
+        marks,
+        mut reopen_force,
+    ) = access.with(|core| {
         let spec_is_dict = spec.as_ref().is_some_and(Value::is_object);
         if !thinking
-            && self.grammar_engine
-            && (self.dialect.thinks_in_blocks()
-                || ((self.dialect.grammar_bans_thinking() || (force_set(&force) && self.dialect.closes_message_for_call()))
+            && core.grammar_engine
+            && (core.dialect.thinks_in_blocks()
+                || ((core.dialect.grammar_bans_thinking()
+                    || (force_set(&force) && core.dialect.closes_message_for_call()))
                     && spec_is_dict))
         {
             let base = spec
@@ -1010,33 +1136,22 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
             sampling = Value::Object(map);
         }
 
-        // `budget = self.reasoning_budget(sampling) if thinking else None`.
-        let mut budget: Option<i64> = if thinking {
-            self.reasoning_budget(&sampling, true).map_err(setup_failure)?
+        let budget: Option<i64> = if thinking {
+            core.reasoning_budget(&sampling, true).map_err(setup_failure)?
         } else {
             None
         };
-        // Python feeds `budget_asked` / `budget_req` (the budget and the sampling before the answer
-        // room / defaults) to `_settle_text_cap` / `answer_budget` *inside* the token loop. The
-        // deferred settle (see the module's "In-loop text-prompt settle" deviation) re-derives both
-        // after the pass, so these staged captures are deliberately unused for now.
-        let _budget_asked = budget;
-        let _budget_req: Value = sampling.clone();
-        let mut budget_ready = false;
-
-        // `sampling = self.with_defaults(sampling)`.
         let sampling_opt = if sampling.is_null() { None } else { Some(&sampling) };
-        sampling = self.with_defaults(sampling_opt);
+        sampling = core.with_defaults(sampling_opt);
 
-        // A request that runs its thinking at its own temperature needs the tag that ends it.
         if thinking && !sampling.is_null() && sampling.get("thinking_temperature").is_some() {
             let mut map = sampling.as_object().cloned().unwrap_or_default();
             if map.get("think_close").is_none() {
-                let close = self.think_close_id().map_err(setup_failure)?;
+                let close = core.think_close_id().map_err(setup_failure)?;
                 map.insert("think_close".to_string(), json!(close));
             }
             if map.get("think_close_seq").is_none() {
-                let seq = self.think_close_seq();
+                let seq = core.think_close_seq();
                 if seq.len() > 1 && seq.len() <= 4 {
                     let joined: Vec<String> = seq.iter().map(u32::to_string).collect();
                     map.insert("think_close_seq".to_string(), json!(joined.join(",")));
@@ -1045,176 +1160,215 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
             sampling = Value::Object(map);
         }
 
-        // The reply parser. An ids prompt falls back to `parser` (see the module docs).
-        let mut parser: Box<dyn Parser> = match &mut ids {
-            ReqPrompt::Text(pt) => self
+        let parser: Box<dyn Parser> = match &mut ids {
+            ReqPrompt::Text(pt) => core
                 .dialect
                 .parser_for_prompt(pt, thinking, tools_ref, stream_tools, spec.as_ref()),
-            ReqPrompt::Ids(_) => self.dialect.parser(thinking, tools_ref, stream_tools),
+            ReqPrompt::Ids(_) => core.dialect.parser(thinking, tools_ref, stream_tools),
         };
 
-        // `declared = [t.get("name") for t in tools or [] if t.get("name")]`.
-        let declared: Vec<String> = tools_ref
-            .unwrap_or(&[])
-            .iter()
-            .filter_map(|t| t.get("name").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-
-        // The held-back tool markup (armed only for a real OutputParser with declared tools).
-        let mut hold = ToolMarkupHold::new(
-            !declared.is_empty() && parser_is_output(&*parser) && !force_set(&force),
-        );
-        let mut markup_retried: Option<Value> = None; // the retry's report for the done line
-        let mut parser_done = false; // the retry finished the parser early
-        let mut deferred_evs: Vec<Event> = Vec::new(); // final parser events held until logprobs flush
-
-        let marks = self.marks().map_err(setup_failure)?;
-        let mut detok = Detokenizer::new(self.tok.clone(), marks);
-        let mut n: i64 = 0;
-        let mut finish = "length".to_string();
-
-        let mut lp_channels: Option<Channels> = if sampling.get(LOGPROBS_KEY).is_some() {
-            Some(Channels::new(thinking))
-        } else {
-            None
-        };
-        let mut thinking_n: i64 = 0; // tokens written while thinking
-        let mut wrap_up: Option<String> = None; // why the server closed the thinking itself
-        let mut answered = false; // any content or tool event emitted
-
-        // The stop strings + matcher.
-        let stop_list = stop_strings(if sampling.is_null() { None } else { Some(&sampling) })
-            .map_err(setup_failure)?;
-        let mut stops: Option<StopMatcher> = if stop_list.is_empty() {
-            None
-        } else {
-            Some(StopMatcher::new(&stop_list))
-        };
-
-        let has_grammar = sampling.get(GRAMMAR_KEY).is_some_and(Value::is_object);
-        let one_call = self.dialect.forced_call_ends_reply()
-            && force_set(&force)
-            && force.as_deref().unwrap_or("").trim_end().ends_with('>');
-
-        // `opening` / `forced_now` / `opening_text`; the parser reads the forced opening as if the
-        // model had written it.
-        let mut opening: Vec<Event> = Vec::new();
-        let forced_now = force_set(&force) && !thinking;
-        let opening_text = if forced_now {
-            format!("{}{}", self.dialect.nothink_lead(), force.clone().unwrap_or_default())
-        } else {
-            String::new()
-        };
-        if forced_now {
-            let written = self.as_written(&opening_text).map_err(setup_failure)?;
-            opening = parser.feed(&written);
-            force = None;
-        }
-
-        let mut reopen_force: Option<String> = None; // force a call when thinking reopens
-        let mut left_thinking = false; // a thinking block closed with no answer or call after it
-        let mut was_thinking = false; // the model has thought in this reply
-        if self.force_call_on_reopen && thinking && tools_ref.is_some() && force.is_none() && self.dialect.thinks_in_blocks() {
-            let opening = |name: &str| self.dialect.forced_opening(Some(name));
+        let mut reopen_force: Option<String> = None;
+        if core.force_call_on_reopen
+            && thinking
+            && tools_ref.is_some()
+            && force.is_none()
+            && core.dialect.thinks_in_blocks()
+        {
+            let opening = |name: &str| core.dialect.forced_opening(Some(name));
             reopen_force = forced_call(&json!("required"), tools.as_ref(), Some(&opening))
                 .map(|(_, o)| o)
                 .unwrap_or(None);
         }
 
-        let mut tail = String::new(); // the last characters written (the newlines before a call)
-        let mut reused0: Option<i64> = None; // reused prefix of the request's first engine run
-        let mut prompt_ms0: Option<f64> = None; // the first engine run's prompt read time
-        let mut timings: Option<crate::service_core::Timings> = None;
-        let mut raw_ids: Vec<u32> = Vec::new(); // every generated id (--debug)
-        let emb: Option<String> = self.embeddings.borrow().clone();
-        let emb_ref: Option<&str> = emb.as_deref();
-
-        // identity token: only a DONE line replaces engine.last.
-        let engine: Arc<dyn EngineFacts> = Arc::clone(&self.engine);
-        let engine_last0: Option<RunState> = engine.last();
-
-        let path: Option<String> = self.request_ctx.path.clone();
+        let marks = core.marks().map_err(setup_failure)?;
+        let stop_ids = core.stop_ids();
+        let emb: Option<String> = core.embeddings.borrow().clone();
+        let engine: Arc<dyn EngineFacts> = Arc::clone(&core.engine);
+        let path: Option<String> = core.request_ctx.path.clone();
         let path_ref: &str = path.as_deref().unwrap_or("");
         let par = engine.batch() != 0;
-        let st: Arc<Mutex<RequestStatusAlias>> = if par {
+        let st: Arc<Mutex<RequestStatus>> = if par {
             Arc::new(Mutex::new(RequestStatusAlias::default()))
         } else {
-            Arc::clone(&self.status)
+            Arc::clone(&core.status)
         };
         let rate: Arc<Mutex<VecDeque<(f64, i64)>>> = if par {
             Arc::new(Mutex::new(VecDeque::new()))
         } else {
-            Arc::clone(&self.rate)
+            Arc::clone(&core.rate)
         };
-        let wait_key = WaitKey::new();
-        let arrived: f64 = self.request_ctx.arrived.unwrap_or_else(crate::service_core::now);
-        let mut stamps: HashMap<String, f64> = HashMap::new();
-        let mut kv_refused: Option<&'static str> = None; // "admit" or "grow"
+        let arrived: f64 = core.request_ctx.arrived.unwrap_or_else(crate::service_core::now);
 
-        // Queue bookkeeping: `self.status["queued"] += 1` + the `waiting` entry.
         {
-            let mut status = self.status.lock().unwrap();
+            let mut status = core.status.lock().unwrap();
             status.queued += 1;
         }
-        self.waiting.insert(
+        core.waiting.insert(
             wait_key.id(),
             WaitingRowAlias {
-                api: if path_ref == "/v1/messages" { "anthropic".to_string() } else { "openai".to_string() },
-                model: self
+                api: if path_ref == "/v1/messages" {
+                    "anthropic".to_string()
+                } else {
+                    "openai".to_string()
+                },
+                model: core
                     .request_ctx
                     .model
                     .clone()
-                    .unwrap_or_else(|| self.model.clone()),
-                prompt_tokens: ids.len(),
+                    .unwrap_or_else(|| core.model.clone()),
+                prompt_tokens: wait_key_len,
                 started: crate::service_core::now(),
                 live: live.clone(),
             },
         );
 
-        // ── The turn wait (service.py:121–126) ────────────────────────────────────────────────
-        let cancel_check = {
-            let cancel = Arc::clone(&cancel);
-            move || cancel.is_set()
-        };
-        // Python's queue-wait keep-alive yields pings; the staged port's never disconnects (the turn
-        // wait's `cancel` covers cancellation; a consumer that leaves during the queue wait is
-        // noticed at the first emit instead).
-        let mut keepalive = || true;
-        let turn = match self.wait_turn(&cancel_check, wait_key.key(), &mut keepalive) {
-            TurnWaitAlias::Acquired(guard) => Some(guard),
-            TurnWaitAlias::Cancelled => {
-                // Cancelled while queued: a minimal cancel-done, no settle (service.py:124–126).
-                let _ = emit(ServiceItem::Done(DoneFacts {
-                    finish: "cancel".to_string(),
-                    completion_tokens: 0,
-                    reasoning_tokens: 0,
-                    reused: Some(0),
-                    prompt_tokens: 0,
-                    timings: None,
-                    stop_sequence: None,
-                    reasoning_wrap_up: None,
-                    tool_markup_retry: None,
-                    unread_tool_markup: None,
-                }));
-                self.waiting.remove(&wait_key.id());
-                return Ok(());
-            }
-            TurnWaitAlias::Closed => {
-                // The consumer closed us at a ping: unqueued, the request ends (GeneratorExit).
-                self.waiting.remove(&wait_key.id());
-                return Ok(());
-            }
-        };
+        Ok::<_, SoloFailure>((
+            Arc::clone(&core.dialect),
+            core.tok.clone(),
+            stop_ids,
+            Arc::clone(&core.status_lock),
+            core.thinking_max_codeblocks as usize,
+            core.thinking_loop_tokens,
+            core.wrap_up_cost(),
+            core.answer_room.clone(),
+            Arc::clone(&core.stopping),
+            Arc::clone(&core.fifo),
+            Arc::clone(&core.vram_cv),
+            engine,
+            st,
+            rate,
+            par,
+            path,
+            arrived,
+            emb,
+            sampling,
+            budget,
+            parser,
+            marks,
+            reopen_force,
+        ))
+    })?;
 
-        // ── The request body (the `with turn:` / `try:` block) ─────────────────────────────────
-        let mut body_err: Option<SoloFailure> = None;
-        let mut disconnected = false;
+    let path_ref: &str = path.as_deref().unwrap_or("");
+    let _budget_asked = budget;
+    let _budget_req: Value = sampling.clone();
+    let mut budget_ready = false;
 
-        // `start_request` reads the prompt's length for its initial `prompt_tokens`; a text prompt's
-        // ids are encoded here (and cached) so the length is real.
-        let ids_for_start: Vec<u32> = current_prompt_ids(&mut ids, None);
-        self.start_request(
+    let declared: Vec<String> = tools_ref
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect();
+
+    let mut hold = ToolMarkupHold::new(
+        !declared.is_empty() && parser_is_output(&*parser) && !force_set(&force),
+    );
+    let mut markup_retried: Option<Value> = None;
+    let mut parser_done = false;
+    let mut deferred_evs: Vec<Event> = Vec::new();
+
+    let mut detok = Detokenizer::new(tok.clone(), marks);
+    let mut n: i64 = 0;
+    let mut finish = "length".to_string();
+
+    let mut lp_channels: Option<Channels> = if sampling.get(LOGPROBS_KEY).is_some() {
+        Some(Channels::new(thinking))
+    } else {
+        None
+    };
+    let mut thinking_n: i64 = 0;
+    let mut wrap_up: Option<String> = None;
+    let mut answered = false;
+
+    let stop_list = stop_strings(if sampling.is_null() { None } else { Some(&sampling) })
+        .map_err(setup_failure)?;
+    let mut stops: Option<StopMatcher> = if stop_list.is_empty() {
+        None
+    } else {
+        Some(StopMatcher::new(&stop_list))
+    };
+
+    let has_grammar = sampling.get(GRAMMAR_KEY).is_some_and(Value::is_object);
+    let one_call = dialect.forced_call_ends_reply()
+        && force_set(&force)
+        && force.as_deref().unwrap_or("").trim_end().ends_with('>');
+
+    let mut opening: Vec<Event> = Vec::new();
+    let forced_now = force_set(&force) && !thinking;
+    let opening_text = if forced_now {
+        format!("{}{}", dialect.nothink_lead(), force.clone().unwrap_or_default())
+    } else {
+        String::new()
+    };
+    if forced_now {
+        let written = access.with(|core| core.as_written(&opening_text)).map_err(setup_failure)?;
+        opening = parser.feed(&written);
+        force = None;
+    }
+
+    let mut left_thinking = false;
+    let mut was_thinking = false;
+    let mut tail = String::new();
+    let mut reused0: Option<i64> = None;
+    let mut prompt_ms0: Option<f64> = None;
+    let mut timings: Option<crate::service_core::Timings> = None;
+    let mut raw_ids: Vec<u32> = Vec::new();
+    let emb_ref: Option<&str> = emb.as_deref();
+    let engine_last0: Option<RunState> = engine.last();
+    let mut stamps: HashMap<String, f64> = HashMap::new();
+    let mut kv_refused: Option<&'static str> = None;
+
+    // Phase 2: turn wait WITHOUT holding core's mutex.
+    let cancel_check = {
+        let cancel = Arc::clone(&cancel);
+        move || cancel.is_set()
+    };
+    let mut keepalive = || true;
+    let turn = match wait_turn_on(
+        &vram_cv,
+        &fifo,
+        &*engine,
+        wait_key.key(),
+        &cancel_check,
+        &mut keepalive,
+        Duration::from_secs_f64(QUEUE_BEAT_S),
+        &mut |key| access.with(|core| core.unqueue(key)),
+    ) {
+        TurnWaitAlias::Acquired(guard) => Some(guard),
+        TurnWaitAlias::Cancelled => {
+            let _ = emit(ServiceItem::Done(DoneFacts {
+                finish: "cancel".to_string(),
+                completion_tokens: 0,
+                reasoning_tokens: 0,
+                reused: Some(0),
+                prompt_tokens: 0,
+                timings: None,
+                stop_sequence: None,
+                reasoning_wrap_up: None,
+                tool_markup_retry: None,
+                unread_tool_markup: None,
+            }));
+            access.with(|core| {
+                core.waiting.remove(&wait_key.id());
+            });
+            return Ok(());
+        }
+        TurnWaitAlias::Closed => {
+            access.with(|core| {
+                core.waiting.remove(&wait_key.id());
+            });
+            return Ok(());
+        }
+    };
+
+    // Phase 3: admission + load under brief core lock.
+    let mut body_err: Option<SoloFailure> = None;
+    let mut disconnected = false;
+    let ids_for_start: Vec<u32> = current_prompt_ids(&mut ids, None);
+    let mut gprompt0: Option<i64> = None;
+    access.with(|core| {
+        core.start_request(
             &st,
             &rate,
             par,
@@ -1224,18 +1378,14 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
             max_new,
             live.as_ref().map(|l| Arc::clone(l)),
         );
-
-        // `ensure_loaded` + the `forced_now` grammar checkpoint (service.py:131–150). On failure:
-        // `st["busy"] = False` and the error propagates after the settle finally.
-        let mut gprompt0: Option<i64> = None;
-        match self.ensure_loaded() {
+        match core.ensure_loaded() {
             Ok(()) => {
                 if forced_now && has_grammar {
                     gprompt0 = compute_gprompt0(
                         &mut ids,
                         &mut max_new,
                         &opening_text,
-                        &self.tok,
+                        &tok,
                         engine.max_context() as i64,
                     );
                 }
@@ -1245,544 +1395,535 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
                 body_err = Some(server_to_solo(e));
             }
         }
-        if let Some(g) = gprompt0 {
-            if g > 0 && (g as i64) < ids.len() {
-                let mut map = sampling.as_object().cloned().unwrap_or_default();
-                map.insert(GPROMPT_KEY.to_string(), json!(g));
-                sampling = Value::Object(map);
-            } else {
-                gprompt0 = None;
+    });
+    if let Some(g) = gprompt0 {
+        if g > 0 && (g as i64) < ids.len() {
+            let mut map = sampling.as_object().cloned().unwrap_or_default();
+            map.insert(GPROMPT_KEY.to_string(), json!(g));
+            sampling = Value::Object(map);
+        } else {
+            gprompt0 = None;
+        }
+    }
+
+    if body_err.is_none() {
+        let started = crate::service_core::now();
+        {
+            let mut s = st.lock().unwrap();
+            s.prompt_tokens = ids.len() as i64;
+            s.max_tokens = max_new;
+            s.started = started;
+        }
+        if stamps.is_empty() {
+            stamps.insert("admitted".to_string(), started);
+        }
+        let before: Option<RunState> = engine.last();
+        let mut last_print = crate::service_core::now();
+        if let Some(l) = &live {
+            l.set_state(LiveState::Prompt);
+        }
+
+        let mut cont_prompt: Option<Vec<u32>> = None;
+        let mut thought: i64 = 0;
+
+        let soft_stops = true;
+        let mut closed_early = false;
+        let mut thinking_closed = false;
+        let mut reopen_closes = 0u32;
+        let mut quoted = false;
+        let mut quoted_n = 0u32;
+        let mut marker = String::new();
+        let mut pt_settled = false;
+        let mut watch = crate::service_think::ThinkWatch::new();
+        let mut reply_at: Option<i64> = None;
+        let mut pass_hit_cap = false;
+        let mut room_exhausted = false;
+
+        for ev in opening {
+            if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
+                disconnected = true;
+                break;
             }
         }
 
-        if body_err.is_none() {
-            // `st.update(prompt_tokens=len(ids), max_tokens=max_new, started=started)`.
-            let started = crate::service_core::now();
-            {
-                let mut s = st.lock().unwrap();
-                s.prompt_tokens = ids.len() as i64;
-                s.max_tokens = max_new;
-                s.started = started;
-            }
-            if stamps.is_empty() {
-                // `if not takes_stamps: stamps["admitted"] = started` — the staged port always hands
-                // `stamps` to the engine, which sets `admitted` itself; this is the fallback for an
-                // engine that does not (a fake), so `settle_request` still sees an admission time.
-                stamps.insert("admitted".to_string(), started);
-            }
-            let before: Option<RunState> = engine.last();
-            let mut last_print = crate::service_core::now();
-            if let Some(l) = &live {
-                l.set_state(LiveState::Prompt);
-            }
+        // Phase 4: pass loop — `engine.generate` runs WITHOUT core's mutex held.
+        'passes: while !disconnected && body_err.is_none() {
+            let soft: Option<Arc<WakeEvent>> = if soft_stops {
+                Some(Arc::new(WakeEvent::new()))
+            } else {
+                None
+            };
 
-            // `prompt, thought = ids, 0`. Before a continuation the engine's prompt IS `ids`; after
-            // one it is a plain id list (`cont_prompt`).
-            let mut cont_prompt: Option<Vec<u32>> = None;
-            let mut thought: i64 = 0; // reasoning tokens so far
-
-            // The pass-loop prelude (service.py:200–213).
-            let soft_stops = true; // see the module docs: the staged port assumes the engine takes `stop_soon`
-            let mut closed_early = false; // the thinking was already closed once
-            let mut thinking_closed = false;
-            let mut reopen_closes = 0u32;
-            let mut quoted = false; // the answer ended inside a quote: its marker is text
-            let mut quoted_n = 0u32;
-            let mut marker = String::new();
-            let mut pt_settled = false; // the engine's PT line was applied to the total cap
-            let mut watch = crate::service_think::ThinkWatch::new();
-            let mut reply_at: Option<i64> = None;
-            let mut room_exhausted = false;
-            let mut pass_hit_cap = false;
-
-            // `for ev in opening: yield "event", ev`.
-            for ev in opening.drain(..) {
-                if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
-                    disconnected = true;
-                    break;
-                }
-            }
-
-            // ── The `while True:` pass loop (service.py:214–616) ───────────────────────────────
-            'passes: while !disconnected && body_err.is_none() {
-                // `soft = threading.Event() if soft_stops else None`.
-                let soft: Option<Arc<WakeEvent>> = if soft_stops {
-                    Some(Arc::new(WakeEvent::new()))
+            let fixed = max_new > 1
+                && !matches!(answer_room, AnswerRoomAlias::Auto)
+                && answer_room_value(&answer_room).is_some_and(|r| r >= max_new - 1);
+            let ids_clip_text = ids.is_text() && ids.as_text().map(|pt| pt.clip).unwrap_or(false);
+            if thinking && !budget_ready && (fixed || !ids_clip_text) {
+                let sampling_for_budget = if sampling.is_null() {
+                    Value::Object(Map::new())
                 } else {
-                    None
+                    sampling.clone()
                 };
-
-                // The thinking-budget cap (service.py:25–34).
-                let fixed = max_new > 1
-                    && !matches!(self.answer_room, AnswerRoomAlias::Auto)
-                    && answer_room_value(&self.answer_room).is_some_and(|r| r >= max_new - 1);
-                let ids_clip_text = ids.is_text() && ids.as_text().map(|pt| pt.clip).unwrap_or(false);
-                if thinking && !budget_ready && (fixed || !ids_clip_text) {
-                    let sampling_for_budget = if sampling.is_null() {
-                        Value::Object(Map::new())
-                    } else {
-                        sampling.clone()
-                    };
-                    match self.answer_budget(&sampling_for_budget, max_new, budget) {
-                        Ok(b) => {
-                            budget = b;
-                            budget_ready = true;
-                        }
-                        Err(e) => {
-                            body_err = Some(setup_failure(e));
-                            break 'passes;
-                        }
+                match access.with(|core| core.answer_budget(&sampling_for_budget, max_new, budget)) {
+                    Ok(b) => {
+                        budget = b;
+                        budget_ready = true;
+                    }
+                    Err(e) => {
+                        body_err = Some(setup_failure(e));
+                        break 'passes;
                     }
                 }
-                let mut cap: i64 = max_new - n;
-                let parser_state = parser.state();
-                let may_think = parser_state == "reasoning"
-                    || (thinking
-                        && UNOPENED.contains(&parser_state)
-                        && thinking_n == 0
-                        && !answered);
-                let capped = budget.is_some() && may_think && budget.unwrap() - thought < cap;
-                if capped {
-                    cap = (budget.unwrap() - thought).max(1);
-                }
+            }
+            let mut cap: i64 = max_new - n;
+            let parser_state = parser.state();
+            let may_think = parser_state == "reasoning"
+                || (thinking && UNOPENED.contains(&parser_state) && thinking_n == 0 && !answered);
+            let capped = budget.is_some() && may_think && budget.unwrap() - thought < cap;
+            if capped {
+                cap = (budget.unwrap() - thought).max(1);
+            }
 
-                // `pass_sampling, phase_thinking = phase_sampling(sampling, thinking, may_think)`.
-                let sampling_map: Option<Map<String, Value>> =
-                    if sampling.is_null() { None } else { sampling.as_object().cloned() };
-                let (mut pass_sampling, phase_thinking) =
-                    phase_sampling(sampling_map.as_ref(), thinking, may_think);
+            let sampling_map: Option<Map<String, Value>> =
+                if sampling.is_null() { None } else { sampling.as_object().cloned() };
+            let (mut pass_sampling, phase_thinking) =
+                phase_sampling(sampling_map.as_ref(), thinking, may_think);
 
-                // The CLIP_KEY checkpoint (service.py:41–42).
-                if ids.is_text() && ids_clip_text && cont_prompt.is_none() {
-                    let map = pass_sampling.get_or_insert_with(Map::new);
-                    map.insert(CLIP_KEY.to_string(), json!(true));
-                }
+            if ids.is_text() && ids_clip_text && cont_prompt.is_none() {
+                let map = pass_sampling.get_or_insert_with(Map::new);
+                map.insert(CLIP_KEY.to_string(), json!(true));
+            }
 
-                let pass_last0: Option<RunState> = engine.last();
-                let n_pass0 = n;
-                let mut seg: Vec<u32> = Vec::new(); // this pass's tokens
+            let pass_last0: Option<RunState> = engine.last();
+            let n_pass0 = n;
+            let mut seg: Vec<u32> = Vec::new();
 
-                // The per-pass mutable state the emit closure drives.
-                let (rest_ids_clip, rest_prompt_n) = rest_of_ctx_inputs(&ids, cont_prompt.as_ref());
-                // `cap` is read by the engine pass below while `pl` holds `&mut cap`; snapshot it.
-                let cap_for_pass = cap;
-                let mut pl = PassLoop {
-                    n,
-                    n_pass0,
-                    last_print,
-                    last_out: crate::engine_control::monotonic_secs(),
-                    len_ids: ids.len(),
-                    engine_last0_gen: engine_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
-                    pass_last0_gen: pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
-                    phase_stopped: false,
-                    capped,
-                    rest_ids_clip,
-                    rest_prompt_n,
-                    wrap: false,
-                    looped: false,
-                    loop_reason: String::new(),
-                    reopened: false,
-                    asked: false,
-                    drained: false,
-                    resumed: false,
-                    ended_thinking: false,
-                    opens: false,
-                    over: false,
-                    broke: false,
-                    disconnected: false,
-                    forced_answer_lead: None,
-                    one_call,
-                    phase_thinking,
-                    may_think,
-                    thinking,
-                    parser: &mut parser,
-                    detok: &mut detok,
-                    hold: &mut hold,
-                    stops: &mut stops,
-                    lp_channels: &mut lp_channels,
-                    watch: &mut watch,
-                    tail: &mut tail,
-                    raw_ids: &mut raw_ids,
-                    seg: &mut seg,
-                    thought: &mut thought,
-                    thinking_n: &mut thinking_n,
-                    max_new: &mut max_new,
-                    cap: &mut cap,
-                    budget: &mut budget,
-                    budget_ready: &mut budget_ready,
-                    force: &mut force,
-                    reopen_force: &mut reopen_force,
-                    left_thinking: &mut left_thinking,
-                    was_thinking: &mut was_thinking,
-                    thinking_closed: &mut thinking_closed,
-                    reopen_closes: &mut reopen_closes,
-                    quoted: &mut quoted,
-                    quoted_n: &mut quoted_n,
-                    marker: &mut marker,
-                    answered: &mut answered,
-                    pt_settled: &mut pt_settled,
-                    finish: &mut finish,
-                    closed_early: &mut closed_early,
-                    tools: tools_ref,
-                    live: live.as_ref().map(|l| &**l),
-                };
+            let (rest_ids_clip, rest_prompt_n) = rest_of_ctx_inputs(&ids, cont_prompt.as_ref());
+            let cap_for_pass = cap;
+            let mut pl = PassLoop {
+                n,
+                n_pass0,
+                last_print,
+                last_out: crate::engine_control::monotonic_secs(),
+                len_ids: ids.len(),
+                engine_last0_gen: engine_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
+                pass_last0_gen: pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX),
+                phase_stopped: false,
+                capped,
+                rest_ids_clip,
+                rest_prompt_n,
+                wrap: false,
+                looped: false,
+                loop_reason: String::new(),
+                reopened: false,
+                asked: false,
+                drained: false,
+                resumed: false,
+                ended_thinking: false,
+                opens: false,
+                over: false,
+                broke: false,
+                disconnected: false,
+                forced_answer_lead: None,
+                one_call,
+                phase_thinking,
+                may_think,
+                thinking,
+                parser: &mut parser,
+                detok: &mut detok,
+                hold: &mut hold,
+                stops: &mut stops,
+                lp_channels: &mut lp_channels,
+                watch: &mut watch,
+                tail: &mut tail,
+                raw_ids: &mut raw_ids,
+                seg: &mut seg,
+                thought: &mut thought,
+                thinking_n: &mut thinking_n,
+                max_new: &mut max_new,
+                cap: &mut cap,
+                budget: &mut budget,
+                budget_ready: &mut budget_ready,
+                force: &mut force,
+                reopen_force: &mut reopen_force,
+                left_thinking: &mut left_thinking,
+                was_thinking: &mut was_thinking,
+                thinking_closed: &mut thinking_closed,
+                reopen_closes: &mut reopen_closes,
+                quoted: &mut quoted,
+                quoted_n: &mut quoted_n,
+                marker: &mut marker,
+                answered: &mut answered,
+                pt_settled: &mut pt_settled,
+                finish: &mut finish,
+                closed_early: &mut closed_early,
+                tools: tools_ref,
+                live: live.as_ref().map(|l| &**l),
+            };
 
-                let pass_prompt: PassPrompt = match &cont_prompt {
-                    Some(v) => PassPrompt::Ids(v),
-                    None => match &mut ids {
-                        ReqPrompt::Text(pt) => PassPrompt::Text(pt),
-                        ReqPrompt::Ids(v) => PassPrompt::Ids(v),
-                    },
-                };
-                let mut pass = EnginePass {
-                    prompt: pass_prompt,
-                    cap: cap_for_pass,
-                    sampling: pass_sampling.as_ref(),
-                    cancel: &cancel,
-                    stop_soon: soft.as_ref().map(|s| s),
-                    embeddings: emb_ref,
-                    session: session.as_deref(),
-                    stamps: Some(&mut stamps),
-                    pin_session,
-                };
+            let pass_prompt: PassPrompt = match &cont_prompt {
+                Some(v) => PassPrompt::Ids(v),
+                None => match &mut ids {
+                    ReqPrompt::Text(pt) => PassPrompt::Text(pt),
+                    ReqPrompt::Ids(v) => PassPrompt::Ids(v),
+                },
+            };
+            let mut pass = EnginePass {
+                prompt: pass_prompt,
+                cap: cap_for_pass,
+                sampling: pass_sampling.as_ref(),
+                cancel: &cancel,
+                stop_soon: soft.as_ref().map(|s| s),
+                embeddings: emb_ref,
+                session: session.as_deref(),
+                stamps: Some(&mut stamps),
+                pin_session,
+            };
 
-                let soft_for_closure = soft.clone();
-                let gen_result = engine.generate(&mut pass, &mut |yield_: SoloYield| -> SoloFlow {
-                    match yield_ {
-                        SoloYield::Heartbeat => {
-                            // `yield "ping", None` + the `_progress` bookkeeping.
-                            pl.last_print = self_progress(self, pl.last_print, &st);
-                            if emit(ServiceItem::Ping) == ServiceFlow::Stop {
-                                pl.disconnected = true;
-                                return SoloFlow::Stop;
-                            }
-                            SoloFlow::Continue
+            let step_env = StepEnv {
+                tok: &tok,
+                dialect: &dialect,
+                stop_ids: &stop_ids,
+                status_lock: &status_lock,
+                thinking_max_codeblocks,
+                thinking_loop_tokens,
+                wrap_up_cost,
+            };
+
+            let soft_for_closure = soft.clone();
+            let gen_result = engine.generate(&mut pass, &mut |yield_: SoloYield| -> SoloFlow {
+                match yield_ {
+                    SoloYield::Heartbeat => {
+                        if progress_due(pl.last_print, 1.0, &st) {
+                            pl.last_print =
+                                access.with(|core| core.progress(pl.last_print, 1.0, Some(&st)));
                         }
-                        SoloYield::Token(tok) => token_step(
-                            self,
+                        if emit(ServiceItem::Ping) == ServiceFlow::Stop {
+                            pl.disconnected = true;
+                            return SoloFlow::Stop;
+                        }
+                        SoloFlow::Continue
+                    }
+                    SoloYield::Token(tok_pick) => {
+                        let mut on_progress = |lp: f64, s: &Arc<Mutex<RequestStatus>>| {
+                            if progress_due(lp, 1.0, s) {
+                                access.with(|core| core.progress(lp, 1.0, Some(s)))
+                            } else {
+                                lp
+                            }
+                        };
+                        token_step(
+                            &step_env,
                             &engine,
                             &st,
                             &rate,
                             soft_for_closure.as_ref(),
                             &mut pl,
+                            &mut on_progress,
                             emit,
-                            tok,
-                        ),
+                            tok_pick,
+                        )
                     }
-                });
+                }
+            });
 
-                // The pass is done with the prompt; release the borrow so the post-pass logic can
-                // read `ids` (Python rebinds `prompt` here).
-                drop(pass);
+            drop(pass);
 
-                // Read back the pass's counters through `pl`'s borrows, and its verdicts, before
-                // releasing them.
-                let pl_n = pl.n;
-                let pl_last_print = pl.last_print;
-                let pl_thought = *pl.thought;
-                let pl_thinking_n = *pl.thinking_n;
-                let pl_max_new = *pl.max_new;
-                let pl_cap = *pl.cap;
-                let pl_budget = *pl.budget;
-                let pl_budget_ready = *pl.budget_ready;
-                let (
-                    wrap,
-                    looped,
-                    loop_reason,
-                    reopened,
-                    asked,
-                    resumed,
-                    ended_thinking,
-                    opens,
-                    over,
-                    broke,
-                    pl_disconnected,
-                    forced_answer_lead,
-                ) = (
-                    pl.wrap,
-                    pl.looped,
-                    pl.loop_reason.clone(),
-                    pl.reopened,
-                    pl.asked,
-                    pl.resumed,
-                    pl.ended_thinking,
-                    pl.opens,
-                    pl.over,
-                    pl.broke,
-                    pl.disconnected,
-                    pl.forced_answer_lead.clone(),
-                );
-                let pl_drained = pl.drained;
-                // The pass's objects are released; the post-pass logic uses the originals directly.
-                drop(pl);
+            let pl_n = pl.n;
+            let pl_last_print = pl.last_print;
+            let pl_thought = *pl.thought;
+            let pl_thinking_n = *pl.thinking_n;
+            let pl_max_new = *pl.max_new;
+            let pl_cap = *pl.cap;
+            let pl_budget = *pl.budget;
+            let pl_budget_ready = *pl.budget_ready;
+            let (
+                wrap,
+                looped,
+                loop_reason,
+                reopened,
+                asked,
+                resumed,
+                ended_thinking,
+                opens,
+                over,
+                broke,
+                pl_disconnected,
+                forced_answer_lead,
+            ) = (
+                pl.wrap,
+                pl.looped,
+                pl.loop_reason.clone(),
+                pl.reopened,
+                pl.asked,
+                pl.resumed,
+                pl.ended_thinking,
+                pl.opens,
+                pl.over,
+                pl.broke,
+                pl.disconnected,
+                pl.forced_answer_lead.clone(),
+            );
+            let pl_drained = pl.drained;
+            drop(pl);
 
-                n = pl_n;
-                last_print = pl_last_print;
-                thought = pl_thought;
-                thinking_n = pl_thinking_n;
-                max_new = pl_max_new;
-                cap = pl_cap;
-                budget = pl_budget;
-                budget_ready = pl_budget_ready;
-                disconnected = pl_disconnected;
-                let drained = pl_drained;
+            n = pl_n;
+            last_print = pl_last_print;
+            thought = pl_thought;
+            thinking_n = pl_thinking_n;
+            max_new = pl_max_new;
+            cap = pl_cap;
+            budget = pl_budget;
+            budget_ready = pl_budget_ready;
+            disconnected = pl_disconnected;
+            let drained = pl_drained;
 
-                // The `finally:` — `count_pass` (service.py:466–467). The engine's `gen.close()`
-                // (STOP + drain) is the `generate` impl's job.
-                let run_last: Option<RunState> = engine.last();
-                self.count_pass(
+            let run_last: Option<RunState> = engine.last();
+            access.with(|core| {
+                core.count_pass(
                     &st,
                     run_last.as_ref(),
                     pass_last0.as_ref().map(|r| r.last_gen),
                     n - n_pass0,
                 );
+            });
 
+            if disconnected {
+                break 'passes;
+            }
+
+            if let Err(e) = gen_result {
+                finish = "error".to_string();
+                match e {
+                    SoloFailure::Died(msg) => {
+                        access.with(|core| core.say_died(&ServerFailure::EngineDied(msg.clone())));
+                        body_err = Some(SoloFailure::Died(msg));
+                    }
+                    SoloFailure::Silent(msg) => {
+                        access.with(|core| core.say_died(&ServerFailure::EngineSilent(msg.clone())));
+                        body_err = Some(SoloFailure::Silent(msg));
+                    }
+                    SoloFailure::Request(req_err) => {
+                        if let RequestError::KvRoom(_) = &req_err {
+                            kv_refused = Some("admit");
+                        }
+                        println!("[server] error: engine reported {}", req_err.message());
+                        body_err = Some(SoloFailure::Request(req_err));
+                    }
+                }
+                break 'passes;
+            }
+            let drained = drained || (!broke && gen_result.is_ok());
+
+            let (rest_ids_clip, rest_prompt_n) = rest_of_ctx_inputs(&ids, cont_prompt.as_ref());
+            let rest_of_ctx = is_rest_of_ctx(rest_ids_clip, rest_prompt_n, &engine, max_new, n_pass0);
+            let fresh_last = fresh_last_for(pass_last0.as_ref(), run_last.as_ref());
+            let pp: ProgressState = engine.prompt_progress().unwrap_or_default();
+            let ctx_now = (engine.max_context() as i64).max(engine.known_ctx() as i64);
+            let (pass_cap, room_left, hit_cap) = pass_effective(
+                fresh_last.as_ref(),
+                &pp,
+                ctx_now,
+                cap,
+                max_new,
+                n,
+                seg.len() as i64,
+                rest_of_ctx,
+                drained,
+                live.is_some(),
+            );
+            if hit_cap {
+                pass_hit_cap = true;
+            }
+
+            if let Some(rl) = run_last.as_ref() {
+                if rl.last_gen != pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX) {
+                    let fin = rl.last.finish.as_deref().unwrap_or("");
+                    if fin == "error" || fin == "room" {
+                        finish = "error".to_string();
+                        if fin == "room" {
+                            kv_refused = Some("grow");
+                        }
+                        let err = if fin == "room" {
+                            crate::service_core::KV_GROW_ERR.to_string()
+                        } else {
+                            "the grammar allowed no token to continue the reply; the engine log has the state".to_string()
+                        };
+                        println!("[server] error: engine reported {err}");
+                        body_err = Some(SoloFailure::Request(RequestError::Engine(err)));
+                        break 'passes;
+                    }
+                }
+            }
+
+            if reused0.is_none() {
+                if let Some(rl) = run_last.as_ref() {
+                    if rl.last_gen != pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX) {
+                        if let Some(reused) = rl.last.reused {
+                            reused0 = Some(reused.min(ids.len()));
+                            prompt_ms0 = rl.last.prompt_ms;
+                            if prompt_ms0.is_some() {
+                                let ms = prompt_ms0.unwrap();
+                                st.lock().unwrap().prompt_ms = Some(ms);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let parser_state = parser.state();
+            let buf_empty = parser.buf().is_empty();
+            let mut wrap = wrap;
+            let mut resumed = resumed;
+            let mut asked = asked;
+            if drained
+                && capped
+                && !wrap
+                && n - n_pass0 >= pass_cap
+                && room_left >= 1
+                && !cancel.is_set()
+            {
+                if parser_state == "reasoning"
+                    && budget.is_some_and(|b| thought >= b)
+                    && buf_empty
+                    && !detok.pending()
+                {
+                    wrap = true;
+                } else {
+                    resumed = true;
+                }
+            }
+            if drained
+                && soft.as_ref().is_some_and(|s| s.is_set())
+                && room_left >= 1
+                && !cancel.is_set()
+            {
+                if parser_state == "reasoning" && buf_empty && !detok.pending() {
+                    wrap = true;
+                    asked = !over;
+                } else {
+                    resumed = true;
+                }
+            }
+
+            if hold.armed
+                && !cancel.is_set()
+                && !(wrap || opens || ended_thinking || resumed || quoted)
+                && parser_state == "content"
+                && stops.as_ref().map(|s| s.hit().is_none()).unwrap_or(true)
+            {
+                let deferred = cut_events(stops.as_mut(), &mut hold, parser.finish(false));
+                parser_done = true;
+                deferred_evs = deferred.clone();
+                let dead = if !hold.held.is_empty() && !hold.calls {
+                    dead_markup_tail(&hold.text())
+                } else {
+                    None
+                };
+                let mut retried = false;
+                if let Some(dead) = dead {
+                    let names: Vec<String> = markup_names(&hold.text())
+                        .into_iter()
+                        .filter(|x| !declared.contains(x))
+                        .collect();
+                    let kind = if !names.is_empty() { "rejected" } else { dead.1 };
+                    let note = tool_retry_note(
+                        kind,
+                        &names.iter().take(3).cloned().collect::<Vec<_>>(),
+                        &declared,
+                    );
+                    let extra_text = format!(
+                        "{IM_END}\n<|im_start|>user\n{note}{IM_END}\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                    );
+                    let extra = tok.encode(&extra_text, true, &[], &[]);
+                    if room_left - extra.len() as i64 >= TOOL_RETRY_MIN_ROOM as i64 {
+                        let mut retry_evs = deferred.clone();
+                        retry_evs.extend(hold.split(dead.0));
+                        let dropped = hold.drop();
+                        if let Some(ch) = lp_channels.as_mut() {
+                            if !retry_evs.is_empty() {
+                                ch.drop_tail(dropped.len());
+                                let items = ch.finish(&retry_evs, false);
+                                for item in items {
+                                    if emit(ServiceItem::Logprobs(item.0, item.1, item.2))
+                                        == ServiceFlow::Stop
+                                    {
+                                        disconnected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ch.clear_pending();
+                            ch.clear_frame();
+                        }
+                        for ev in retry_evs {
+                            if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                        deferred_evs = Vec::new();
+                        hold.armed = false;
+                        markup_retried = Some(json!({
+                            "reason": kind,
+                            "chars": dropped.len(),
+                            "names": names.iter().take(3).cloned().collect::<Vec<_>>(),
+                        }));
+                        println!(
+                            "[server] the reply ended in tool-call markup that is no call ({kind}{}; {} characters held back): writing the reply's end again once",
+                            if names.is_empty() { String::new() } else { format!(": {}", names.iter().take(3).cloned().collect::<Vec<_>>().join(", ")) },
+                            dropped.len()
+                        );
+                        let eos_dropped = ((n - n_pass0) - seg.len() as i64).max(0);
+                        max_new -= extra.len() as i64 - if rest_of_ctx { eos_dropped } else { 0 };
+                        let base_ids = current_prompt_ids(&mut ids, cont_prompt.as_ref());
+                        let base_len_retry = base_ids.len();
+                        let mut new_ids = base_ids;
+                        new_ids.extend_from_slice(&seg);
+                        new_ids.extend_from_slice(&extra);
+                        cont_prompt = Some(new_ids);
+                        reply_at = Some(base_len_retry as i64);
+                        parser = dialect.parser(false, tools_ref, stream_tools);
+                        let marks = match access.with(|core| core.marks()) {
+                            Ok(marks) => marks,
+                            Err(e) => {
+                                body_err = Some(setup_failure(e));
+                                break 'passes;
+                            }
+                        };
+                        detok = Detokenizer::new(tok.clone(), marks);
+                        tail = String::new();
+                        closed_early = true;
+                        force = None;
+                        budget = None;
+                        parser_done = false;
+                        finish = "length".to_string();
+                        retried = true;
+                    }
+                }
                 if disconnected {
                     break 'passes;
                 }
+                if retried {
+                    continue 'passes;
+                }
+            }
 
-                // The engine failure family (service.py:440–465).
-                if let Err(e) = gen_result {
-                    finish = "error".to_string();
-                    match e {
-                        SoloFailure::Died(msg) => {
-                            self.say_died(&ServerFailure::EngineDied(msg.clone()));
-                            body_err = Some(SoloFailure::Died(msg));
-                        }
-                        SoloFailure::Silent(msg) => {
-                            self.say_died(&ServerFailure::EngineSilent(msg.clone()));
-                            body_err = Some(SoloFailure::Silent(msg));
-                        }
-                        SoloFailure::Request(req_err) => {
-                            if let RequestError::KvRoom(_) = &req_err {
-                                kv_refused = Some("admit");
-                            }
-                            println!("[server] error: engine reported {}", req_err.message());
-                            body_err = Some(SoloFailure::Request(req_err));
-                        }
-                    }
-                    break 'passes;
-                }
-                // A clean return with no break means the pass ran to the engine's DONE.
-                let drained = drained || (!broke && gen_result.is_ok());
+            if !(wrap || opens || ended_thinking || resumed || quoted) || cancel.is_set() {
+                break 'passes;
+            }
 
-                // ── The post-pass logic (service.py:468–616) ───────────────────────────────────
-                let (rest_ids_clip, rest_prompt_n) = rest_of_ctx_inputs(&ids, cont_prompt.as_ref());
-                let rest_of_ctx = is_rest_of_ctx(rest_ids_clip, rest_prompt_n, &engine, max_new, n_pass0);
-                let fresh_last = fresh_last_for(pass_last0.as_ref(), run_last.as_ref());
-                let pp: ProgressState = engine.prompt_progress().unwrap_or_default();
-                let ctx_now = (engine.max_context() as i64).max(engine.known_ctx() as i64);
-                let (pass_cap, room_left, hit_cap) = pass_effective(
-                    fresh_last.as_ref(),
-                    &pp,
-                    ctx_now,
-                    cap,
-                    max_new,
-                    n,
-                    seg.len() as i64,
-                    rest_of_ctx,
-                    drained,
-                    live.is_some(),
-                );
-                if hit_cap {
-                    pass_hit_cap = true;
-                }
-
-                // The engine ended the request itself (service.py:473–480).
-                if let Some(rl) = run_last.as_ref() {
-                    if rl.last_gen != pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX) {
-                        let fin = rl.last.finish.as_deref().unwrap_or("");
-                        if fin == "error" || fin == "room" {
-                            finish = "error".to_string();
-                            if fin == "room" {
-                                kv_refused = Some("grow");
-                            }
-                            let err = if fin == "room" {
-                                crate::service_core::KV_GROW_ERR.to_string()
-                            } else {
-                                "the grammar allowed no token to continue the reply; the engine log has the state".to_string()
-                            };
-                            println!("[server] error: engine reported {err}");
-                            body_err = Some(SoloFailure::Request(RequestError::Engine(err)));
-                            break 'passes;
-                        }
-                    }
-                }
-
-                // The prefix reuse, once the engine reports it (service.py:481–487).
-                if reused0.is_none() {
-                    if let Some(rl) = run_last.as_ref() {
-                        if rl.last_gen != pass_last0.as_ref().map(|r| r.last_gen).unwrap_or(u64::MAX) {
-                            if let Some(reused) = rl.last.reused {
-                                reused0 = Some(reused.min(ids.len()));
-                                prompt_ms0 = rl.last.prompt_ms;
-                                if prompt_ms0.is_some() {
-                                    let ms = prompt_ms0.unwrap();
-                                    st.lock().unwrap().prompt_ms = Some(ms);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // The drained/capped/soft continuations (service.py:488–79).
-                let parser_state = parser.state();
-                let buf_empty = parser.buf().is_empty();
-                let mut wrap = wrap;
-                let mut resumed = resumed;
-                let mut asked = asked;
-                if drained
-                    && capped
-                    && !wrap
-                    && n - n_pass0 >= pass_cap
-                    && room_left >= 1
-                    && !cancel.is_set()
-                {
-                    if parser_state == "reasoning"
-                        && budget.is_some_and(|b| thought >= b)
-                        && buf_empty
-                        && !detok.pending()
-                    {
-                        wrap = true;
-                    } else {
-                        resumed = true;
-                    }
-                }
-                if drained
-                    && soft.as_ref().is_some_and(|s| s.is_set())
-                    && room_left >= 1
-                    && !cancel.is_set()
-                {
-                    if parser_state == "reasoning" && buf_empty && !detok.pending() {
-                        wrap = true;
-                        asked = !over;
-                    } else {
-                        resumed = true;
-                    }
-                }
-
-                // The tool-markup retry (service.py:80–125).
-                if hold.armed
-                    && !cancel.is_set()
-                    && !(wrap || opens || ended_thinking || resumed || quoted)
-                    && parser_state == "content"
-                    && stops.as_ref().map(|s| s.hit().is_none()).unwrap_or(true)
-                {
-                    let deferred = cut_events(stops.as_mut(), &mut hold, parser.finish(false));
-                    parser_done = true;
-                    deferred_evs = deferred.clone();
-                    let dead = if !hold.held.is_empty() && !hold.calls {
-                        dead_markup_tail(&hold.text())
-                    } else {
-                        None
-                    };
-                    let mut retried = false;
-                    if let Some(dead) = dead {
-                        let names: Vec<String> = markup_names(&hold.text())
-                            .into_iter()
-                            .filter(|x| !declared.contains(x))
-                            .collect();
-                        let kind = if !names.is_empty() { "rejected" } else { dead.1 };
-                        let note = tool_retry_note(kind, &names.iter().take(3).cloned().collect::<Vec<_>>(), &declared);
-                        let extra_text = format!(
-                            "{IM_END}\n<|im_start|>user\n{note}{IM_END}\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                        );
-                        let extra = self.tok.encode(&extra_text, true, &[], &[]);
-                        if room_left - extra.len() as i64 >= TOOL_RETRY_MIN_ROOM as i64 {
-                            let mut retry_evs = deferred.clone();
-                            retry_evs.extend(hold.split(dead.0));
-                            let dropped = hold.drop();
-                            if let Some(ch) = lp_channels.as_mut() {
-                                if !retry_evs.is_empty() {
-                                    ch.drop_tail(dropped.len());
-                                    let items = ch.finish(&retry_evs, false);
-                                    for item in items {
-                                        if emit(ServiceItem::Logprobs(item.0, item.1, item.2))
-                                            == ServiceFlow::Stop
-                                        {
-                                            disconnected = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                ch.clear_pending();
-                                ch.clear_frame();
-                            }
-                            for ev in retry_evs {
-                                if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                            deferred_evs = Vec::new();
-                            hold.armed = false; // one retry
-                            markup_retried = Some(json!({
-                                "reason": kind,
-                                "chars": dropped.len(),
-                                "names": names.iter().take(3).cloned().collect::<Vec<_>>(),
-                            }));
-                            println!(
-                                "[server] the reply ended in tool-call markup that is no call ({kind}{}; {} characters held back): writing the reply's end again once",
-                                if names.is_empty() { String::new() } else { format!(": {}", names.iter().take(3).cloned().collect::<Vec<_>>().join(", ")) },
-                                dropped.len()
-                            );
-                            let eos_dropped = ((n - n_pass0) - seg.len() as i64).max(0);
-                            max_new -= extra.len() as i64
-                                - if rest_of_ctx { eos_dropped } else { 0 };
-                            // `prompt = prompt + seg + extra`.
-                            let base_ids = current_prompt_ids(&mut ids, cont_prompt.as_ref());
-                            let base_len_retry = base_ids.len();
-                            let mut new_ids = base_ids;
-                            new_ids.extend_from_slice(&seg);
-                            new_ids.extend_from_slice(&extra);
-                            cont_prompt = Some(new_ids);
-                            reply_at = Some(base_len_retry as i64);
-                            parser = self.dialect.parser(false, tools_ref, stream_tools);
-                            // A `?` here would skip the `finally` below (`settle_request`) and leave the
-                            // slot busy; end the passes through `body_err` instead, as the budget does.
-                            let marks = match self.marks() {
-                                Ok(marks) => marks,
-                                Err(e) => {
-                                    body_err = Some(setup_failure(e));
-                                    break 'passes;
-                                }
-                            };
-                            detok = Detokenizer::new(self.tok.clone(), marks);
-                            tail = String::new();
-                            closed_early = true;
-                            force = None;
-                            budget = None;
-                            parser_done = false;
-                            finish = "length".to_string();
-                            retried = true;
-                        }
-                    }
-                    if disconnected {
-                        break 'passes;
-                    }
-                    if retried {
-                        continue 'passes;
-                    }
-                    // No retry room: fall through to the normal end (the `break` at service.py:125).
-                }
-
-                if !(wrap || opens || ended_thinking || resumed || quoted) || cancel.is_set() {
-                    break 'passes;
-                }
-
-                // The continuation (service.py:128–192): close the thinking and extend the prompt.
-                let forced_here = force_set(&force) && (ended_thinking || wrap);
-                if ended_thinking {
-                    closed_early = true;
-                    thinking_closed = true;
-                } else if wrap {
-                    budget = None;
-                    thinking_closed = true;
-                }
-                // Python 556: `lead = forced_answer_lead if forced_answer_lead is not None
-                // else answer_lead_for(tools)`.
-                let lead = forced_answer_lead.unwrap_or_else(|| self.dialect.answer_lead_for(tools_ref));
-                let cont = self.continuation(ContinuationArgs {
+            let forced_here = force_set(&force) && (ended_thinking || wrap);
+            if ended_thinking {
+                closed_early = true;
+                thinking_closed = true;
+            } else if wrap {
+                budget = None;
+                thinking_closed = true;
+            }
+            let lead = forced_answer_lead.unwrap_or_else(|| dialect.answer_lead_for(tools_ref));
+            let cont = access.with(|core| {
+                core.continuation(ContinuationArgs {
                     ended_thinking,
                     wrap,
                     resumed,
@@ -1805,154 +1946,151 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
                     run_n: watch.run_n() as i64,
                     marker: &marker,
                     answer_lead: Some(lead.as_str()),
-                });
-                if cont.stop.as_deref() == Some("stop") {
-                    finish = "stop".to_string();
-                    break 'passes;
+                })
+            });
+            if cont.stop.as_deref() == Some("stop") {
+                finish = "stop".to_string();
+                break 'passes;
+            }
+            if cont.stop.as_deref() == Some("room") {
+                room_exhausted = true;
+                break 'passes;
+            }
+            if wrap && !(ended_thinking || asked || reopened) {
+                let why = if looped { "loop" } else { "budget" };
+                wrap_up = Some(why.to_string());
+            }
+            let extra = cont.extra.clone();
+            let close_n = cont.close_n;
+            force = cont.force.clone();
+            for t in &extra {
+                n += 1;
+                raw_ids.push(*t);
+                if parser.state() == "reasoning" {
+                    thinking_n += 1;
                 }
-                if cont.stop.as_deref() == Some("room") {
-                    room_exhausted = true;
-                    break 'passes;
+                let state0 = parser.state();
+                let piece = detok.push(*t);
+                let evs = cut_events(stops.as_mut(), &mut hold, parser.feed(&piece));
+                if !answered
+                    && evs.iter().any(|ev| {
+                        matches!(ev.kind, EventKind::Content | EventKind::ToolStart | EventKind::ToolCall)
+                    })
+                {
+                    answered = true;
                 }
-                if wrap && !(ended_thinking || asked || reopened) {
-                    let why = if looped { "loop" } else { "budget" };
-                    wrap_up = Some(why.to_string());
-                }
-                let extra = cont.extra.clone();
-                let close_n = cont.close_n;
-                force = cont.force.clone();
-                // Feed the continuation's tokens through the parser + emit.
-                for t in &extra {
-                    n += 1;
-                    raw_ids.push(*t);
-                    if parser.state() == "reasoning" {
-                        thinking_n += 1;
-                    }
-                    let state0 = parser.state();
-                    let piece = detok.push(*t);
-                    let evs = cut_events(stops.as_mut(), &mut hold, parser.feed(&piece));
-                    if !answered
-                        && evs.iter().any(|ev| {
-                            matches!(ev.kind, EventKind::Content | EventKind::ToolStart | EventKind::ToolCall)
-                        })
-                    {
-                        answered = true;
-                    }
-                    if let Some(ch) = lp_channels.as_mut() {
-                        let items = ch.token(None, state0, parser.state(), &evs, hold.text().chars().count());
-                        for item in items {
-                            if emit(ServiceItem::Logprobs(item.0, item.1, item.2)) == ServiceFlow::Stop {
-                                disconnected = true;
-                                break;
-                            }
-                        }
-                    }
-                    self.note(n, &evs, Some(&st), Some(&rate));
-                    for ev in evs {
-                        if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
+                if let Some(ch) = lp_channels.as_mut() {
+                    let items = ch.token(None, state0, parser.state(), &evs, hold.text().chars().count());
+                    for item in items {
+                        if emit(ServiceItem::Logprobs(item.0, item.1, item.2)) == ServiceFlow::Stop {
                             disconnected = true;
                             break;
                         }
                     }
-                    if disconnected {
+                }
+                note_progress(&status_lock, &*engine, n, &evs, &st, &rate);
+                for ev in evs {
+                    if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
+                        disconnected = true;
                         break;
                     }
                 }
-                if ended_thinking || wrap {
-                    if let Some(banned) = self.ban_reasoning(
+                if disconnected {
+                    break;
+                }
+            }
+            if ended_thinking || wrap {
+                let banned = access.with(|core| {
+                    core.ban_reasoning(
                         if sampling.is_null() { None } else { sampling.as_object() },
-                    ) {
-                        sampling = Value::Object(banned);
-                    }
+                    )
+                });
+                if let Some(banned) = banned {
+                    sampling = Value::Object(banned);
                 }
-                if let Some(l) = &live {
-                    let state = if parser.state() == "reasoning"
-                        || (thinking && UNOPENED.contains(&parser.state()) && !answered)
-                    {
-                        LiveState::Thinking
-                    } else {
-                        LiveState::Answering
-                    };
-                    l.set_state(state);
-                }
-                if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) {
-                    finish = "stop".to_string();
-                    break 'passes;
-                }
-
-                // `prompt = prompt + seg + extra` + the grammar/reply checkpoints.
-                let base_ids = current_prompt_ids(&mut ids, cont_prompt.as_ref());
-                let base_len = base_ids.len() as i64;
-                let mut new_ids = base_ids;
-                new_ids.extend_from_slice(&seg);
-                new_ids.extend_from_slice(&extra);
-                let new_len = new_ids.len() as i64;
-                cont_prompt = Some(new_ids);
-                reply_at = Some(if reply_at.is_none() { base_len } else { reply_at.unwrap() });
-                {
-                    let mut map = sampling.as_object().cloned().unwrap_or_default();
-                    map.insert(REPLY_KEY.to_string(), json!(reply_at.unwrap()));
-                    sampling = Value::Object(map);
-                }
-                if has_grammar {
-                    if resumed || quoted {
-                        if gprompt0.is_none() {
-                            gprompt0 = Some(base_len);
-                        }
-                    } else if opens || forced_here {
-                        gprompt0 = Some(base_len + seg.len() as i64 + close_n as i64);
-                        if self.dialect.closes_message_for_call()
-                            && sampling.get(GRAMMAR_KEY).is_some_and(Value::is_object)
-                        {
-                            let mut grammar = sampling.get(GRAMMAR_KEY).cloned().unwrap_or_default();
-                            if let Value::Object(ref mut g) = grammar {
-                                g.insert("think".to_string(), json!(false));
-                            }
-                            let mut map = sampling.as_object().cloned().unwrap_or_default();
-                            map.insert(GRAMMAR_KEY.to_string(), grammar);
-                            sampling = Value::Object(map);
-                        }
-                    } else {
-                        gprompt0 = None;
-                    }
-                    if let Some(g) = gprompt0 {
-                        if g > 0 && (g as i64) < new_len {
-                            let mut map = sampling.as_object().cloned().unwrap_or_default();
-                            map.insert(GPROMPT_KEY.to_string(), json!(g));
-                            sampling = Value::Object(map);
-                        } else if let Some(map) = sampling.as_object() {
-                            if map.contains_key(GPROMPT_KEY) {
-                                let mut new_map = map.clone();
-                                new_map.remove(GPROMPT_KEY);
-                                sampling = Value::Object(new_map);
-                            }
-                        }
-                    }
-                }
-                quoted = false; // one continuation per marker, not one per pass
-
             }
-
-            // The post-loop cancel/stopping check (service.py:612–616): the engine's QUIT ended the
-            // reply short of its cap while the server is stopping. Python runs this *after* the pass
-            // loop, so a `room`/`stop` break's `room_exhausted` / `pass_hit_cap` is honored here
-            // rather than tripping the check on the pass that set it.
-            if cancel.is_set() {
-                finish = "cancel".to_string();
-            } else if finish == "length"
-                && !(pass_hit_cap || room_exhausted)
-                && self.stopping.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                finish = "error".to_string();
-                body_err = Some(SoloFailure::Died("the server is stopping".to_string()));
-            }
-
-            // ── The `finally:` (service.py:620–628): `live.state = "finished"` + settle. ───────
             if let Some(l) = &live {
-                l.set_state(LiveState::Finished);
+                let state = if parser.state() == "reasoning"
+                    || (thinking && UNOPENED.contains(&parser.state()) && !answered)
+                {
+                    LiveState::Thinking
+                } else {
+                    LiveState::Answering
+                };
+                l.set_state(state);
             }
-            let ids_for_settle: Vec<u32> = current_prompt_ids(&mut ids, cont_prompt.as_ref());
-            timings = self.settle_request(
+            if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) {
+                finish = "stop".to_string();
+                break 'passes;
+            }
+
+            let base_ids = current_prompt_ids(&mut ids, cont_prompt.as_ref());
+            let base_len = base_ids.len() as i64;
+            let mut new_ids = base_ids;
+            new_ids.extend_from_slice(&seg);
+            new_ids.extend_from_slice(&extra);
+            let new_len = new_ids.len() as i64;
+            cont_prompt = Some(new_ids);
+            reply_at = Some(if reply_at.is_none() { base_len } else { reply_at.unwrap() });
+            {
+                let mut map = sampling.as_object().cloned().unwrap_or_default();
+                map.insert(REPLY_KEY.to_string(), json!(reply_at.unwrap()));
+                sampling = Value::Object(map);
+            }
+            if has_grammar {
+                if resumed || quoted {
+                    if gprompt0.is_none() {
+                        gprompt0 = Some(base_len);
+                    }
+                } else if opens || forced_here {
+                    gprompt0 = Some(base_len + seg.len() as i64 + close_n as i64);
+                    if dialect.closes_message_for_call()
+                        && sampling.get(GRAMMAR_KEY).is_some_and(Value::is_object)
+                    {
+                        let mut grammar = sampling.get(GRAMMAR_KEY).cloned().unwrap_or_default();
+                        if let Value::Object(ref mut g) = grammar {
+                            g.insert("think".to_string(), json!(false));
+                        }
+                        let mut map = sampling.as_object().cloned().unwrap_or_default();
+                        map.insert(GRAMMAR_KEY.to_string(), grammar);
+                        sampling = Value::Object(map);
+                    }
+                } else {
+                    gprompt0 = None;
+                }
+                if let Some(g) = gprompt0 {
+                    if g > 0 && (g as i64) < new_len {
+                        let mut map = sampling.as_object().cloned().unwrap_or_default();
+                        map.insert(GPROMPT_KEY.to_string(), json!(g));
+                        sampling = Value::Object(map);
+                    } else if let Some(map) = sampling.as_object() {
+                        if map.contains_key(GPROMPT_KEY) {
+                            let mut new_map = map.clone();
+                            new_map.remove(GPROMPT_KEY);
+                            sampling = Value::Object(new_map);
+                        }
+                    }
+                }
+            }
+            quoted = false;
+        }
+
+        if cancel.is_set() {
+            finish = "cancel".to_string();
+        } else if finish == "length"
+            && !(pass_hit_cap || room_exhausted)
+            && stopping.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            finish = "error".to_string();
+            body_err = Some(SoloFailure::Died("the server is stopping".to_string()));
+        }
+
+        if let Some(l) = &live {
+            l.set_state(LiveState::Finished);
+        }
+        let ids_for_settle: Vec<u32> = current_prompt_ids(&mut ids, cont_prompt.as_ref());
+        timings = access.with(|core| {
+            core.settle_request(
                 &st,
                 par,
                 path_ref,
@@ -1972,109 +2110,100 @@ impl<T: ControlSource + DetokSource + crate::service_core::CoreTokenizer> Servic
                 } else {
                     None
                 },
-            );
-        }
+            )
+        });
+    }
 
-        // ── The outer `finally:` (service.py:629–631): unlink the embeddings file. ─────────────
-        if let Some(emb_path) = &emb {
-            let _ = std::fs::remove_file(emb_path);
-        }
-        self.waiting.remove(&wait_key.id());
-        drop(turn);
+    // Phase 5: outer cleanup + tail emit without core's mutex.
+    if let Some(emb_path) = &emb {
+        let _ = std::fs::remove_file(emb_path);
+    }
+    access.with(|core| {
+        core.waiting.remove(&wait_key.id());
+    });
+    drop(turn);
 
-        // The consumer left: wind down without emitting Done (service.py:617–619).
-        if disconnected {
-            return Ok(());
-        }
-        if let Some(e) = body_err {
-            return Err(e);
-        }
+    if disconnected {
+        return Ok(());
+    }
+    if let Some(e) = body_err {
+        return Err(e);
+    }
 
-        // ── The tail (service.py:213–247) ──────────────────────────────────────────────────────
-        let in_call = !parser_done && parser.state() == "call";
-        let mut last_evs: Vec<Event> = if parser_done {
-            std::mem::take(&mut deferred_evs)
-        } else if finish == "length" && (parser_is_output(&*parser) || self.dialect.capped_finish())
-        {
-            // A call the cap cut is dropped, not sent as text.
-            cut_events(stops.as_mut(), &mut hold, parser.finish(true))
-        } else {
-            cut_events(stops.as_mut(), &mut hold, parser.finish(false))
-        };
-        // `last_evs = last_evs + hold.release()` (service.py:639): the held markup goes out as it is,
-        // and its text joins the reply the done line reports on. Unconditional — including the
-        // deferred path, where the retry block held the markup before its room check failed.
-        last_evs.extend(hold.release());
+    let in_call = !parser_done && parser.state() == "call";
+    let mut last_evs: Vec<Event> = if parser_done {
+        std::mem::take(&mut deferred_evs)
+    } else if finish == "length" && (parser_is_output(&*parser) || dialect.capped_finish()) {
+        cut_events(stops.as_mut(), &mut hold, parser.finish(true))
+    } else {
+        cut_events(stops.as_mut(), &mut hold, parser.finish(false))
+    };
+    last_evs.extend(hold.release());
 
-        if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) && finish == "length" {
-            finish = "stop".to_string();
+    if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) && finish == "length" {
+        finish = "stop".to_string();
+    }
+    if let Some(ch) = lp_channels.as_mut() {
+        if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) {
+            ch.clear_pending();
         }
-        if let Some(ch) = lp_channels.as_mut() {
-            if stops.as_ref().map(|s| s.hit().is_some()).unwrap_or(false) {
-                ch.clear_pending(); // the stop string's tokens: not in the answer
-            }
-            let items = ch.finish(&last_evs, in_call);
-            for item in items {
-                if emit(ServiceItem::Logprobs(item.0, item.1, item.2)) == ServiceFlow::Stop {
-                    return Ok(());
-                }
-            }
-        }
-        for ev in last_evs {
-            if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
+        let items = ch.finish(&last_evs, in_call);
+        for item in items {
+            if emit(ServiceItem::Logprobs(item.0, item.1, item.2)) == ServiceFlow::Stop {
                 return Ok(());
             }
         }
-        if let Some(s) = stops.as_ref() {
-            if s.hit().is_none() && !s.held().is_empty() {
-                // The held tail was not a stop string.
-                let flushed = {
-                    let s = stops.as_mut().unwrap();
-                    s.flush()
-                };
-                if emit(ServiceItem::Event(Event::content(flushed))) == ServiceFlow::Stop {
-                    return Ok(());
-                }
-            }
-        }
-
-        // prompt_tokens: the engine's count, now known; a text prompt's length before the engine
-        // reads it is an estimate.
-        let prompt_tokens = ids.len() as u64;
-        let reused = timings.as_ref().map(|t| t.cache_n).unwrap_or(0) as u64;
-        let mut done = DoneFacts {
-            finish: finish.clone(),
-            completion_tokens: n as u64,
-            reasoning_tokens: thinking_n as u64,
-            reused: Some(reused),
-            prompt_tokens,
-            timings: timings.as_ref().map(timings_value),
-            stop_sequence: stops.as_ref().and_then(|s| s.hit()).map(str::to_string),
-            reasoning_wrap_up: wrap_up.clone().map(Value::String),
-            tool_markup_retry: markup_retried.clone(),
-            unread_tool_markup: None,
-        };
-        if hold.armed && !declared.is_empty() {
-            // The reply the client got ends in markup that is no call.
-            let reply_text = hold.reply_text();
-            if let Some(tail_markup) = dead_markup_tail(&reply_text) {
-                let names: Vec<String> = markup_names(&reply_text[tail_markup.0..])
-                    .into_iter()
-                    .take(3)
-                    .collect();
-                done.unread_tool_markup = Some(json!({
-                    "reason": tail_markup.1,
-                    "chars": reply_text.chars().count() - tail_markup.0,
-                    "names": names,
-                }));
-            }
-        }
-
-        if emit(ServiceItem::Done(done)) == ServiceFlow::Stop {
+    }
+    for ev in last_evs {
+        if emit(ServiceItem::Event(ev)) == ServiceFlow::Stop {
             return Ok(());
         }
-        Ok(())
     }
+    if let Some(s) = stops.as_ref() {
+        if s.hit().is_none() && !s.held().is_empty() {
+            let flushed = {
+                let s = stops.as_mut().unwrap();
+                s.flush()
+            };
+            if emit(ServiceItem::Event(Event::content(flushed))) == ServiceFlow::Stop {
+                return Ok(());
+            }
+        }
+    }
+
+    let prompt_tokens = ids.len() as u64;
+    let reused = timings.as_ref().map(|t| t.cache_n).unwrap_or(0) as u64;
+    let mut done = DoneFacts {
+        finish: finish.clone(),
+        completion_tokens: n as u64,
+        reasoning_tokens: thinking_n as u64,
+        reused: Some(reused),
+        prompt_tokens,
+        timings: timings.as_ref().map(timings_value),
+        stop_sequence: stops.as_ref().and_then(|s| s.hit()).map(str::to_string),
+        reasoning_wrap_up: wrap_up.clone().map(Value::String),
+        tool_markup_retry: markup_retried.clone(),
+        unread_tool_markup: None,
+    };
+    if hold.armed && !declared.is_empty() {
+        let reply_text = hold.reply_text();
+        if let Some(tail_markup) = dead_markup_tail(&reply_text) {
+            let names: Vec<String> = markup_names(&reply_text[tail_markup.0..])
+                .into_iter()
+                .take(3)
+                .collect();
+            done.unread_tool_markup = Some(json!({
+                "reason": tail_markup.1,
+                "chars": reply_text.chars().count() - tail_markup.0,
+                "names": names,
+            }));
+        }
+    }
+
+    if emit(ServiceItem::Done(done)) == ServiceFlow::Stop {
+        return Ok(());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

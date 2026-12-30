@@ -746,3 +746,51 @@ fn two_concurrent_requests_neither_turn_wait_nor_generation_holds_the_core_mutex
              FIFO while holding the lock and A's settle deadlocks against it"
     );
 }
+
+#[test]
+fn chat_run_does_not_hold_core_mutex_during_generation_or_turn_wait() {
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let engine: Arc<dyn EngineFacts> = Arc::new(GatedEngine {
+        gate: Mutex::new(Some(release_rx)),
+    });
+    let unit = Arc::new(ServiceUnit::new(core_for(engine), None));
+
+    let (a_tx, a_rx) = std::sync::mpsc::channel();
+    let runner = Arc::clone(&unit);
+    let a = std::thread::spawn(move || {
+        let res = runner.run(chat_args(ChatPrompt::Ids(vec![1, 2])), &mut |_| {
+            ServiceFlow::Continue
+        });
+        let _ = a_tx.send(res.is_ok());
+    });
+    std::thread::sleep(Duration::from_millis(120));
+
+    let (b_tx, b_rx) = std::sync::mpsc::channel();
+    let runner = Arc::clone(&unit);
+    let b = std::thread::spawn(move || {
+        let res = runner.run(chat_args(ChatPrompt::Ids(vec![3, 4])), &mut |_| {
+            ServiceFlow::Continue
+        });
+        let _ = b_tx.send(res.is_ok());
+    });
+    std::thread::sleep(Duration::from_millis(120));
+
+    let (status_tx, status_rx) = std::sync::mpsc::channel();
+    let reader = Arc::clone(&unit);
+    let status = std::thread::spawn(move || {
+        let _ = reader.status_body();
+        let _ = status_tx.send(());
+    });
+    let status_ok = status_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+
+    release_tx.send(()).unwrap();
+    let a_ok = a_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+    let b_ok = b_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+    let _ = status.join();
+    let _ = a.join();
+    let _ = b.join();
+
+    assert!(status_ok, "status_body must not block behind ServiceUnit::run");
+    assert!(a_ok, "first chat request completes");
+    assert!(b_ok, "queued chat request completes without deadlocking on core mutex");
+}

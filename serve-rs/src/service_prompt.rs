@@ -24,8 +24,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use crate::service_core::{
-    py_round, slot_tag, CoreTokenizer, ServiceCore, LIVE_EVERY_S, LIVE_MIN_S, RATE_SAMPLES,
-    READ_PRINT_EVERY,
+    py_round, slot_tag, CoreTokenizer, EngineFacts, ServiceCore, LIVE_EVERY_S, LIVE_MIN_S,
+    RATE_SAMPLES, READ_PRINT_EVERY,
 };
 use crate::service_finish::{now, RequestStatus};
 use crate::service_status::{rate_of, LiveStatus};
@@ -145,6 +145,76 @@ pub fn continued_reply(messages: &[Value], thinking: bool) -> (Vec<Value>, Strin
 // reads an unset (0.0) start as `now`; a Python content part's absent `max_tokens` prints "None"
 // where the `i64` status prints its 0 default (start_request always sets it, so no test reaches it).
 
+/// Lock-free progress recording over the request's own `status` and `rate` handles, guarded by
+/// `status_lock`, so an active generation pass never locks `ServiceCore`'s outer mutex per token.
+pub(crate) fn note_progress(
+    status_lock: &Arc<Mutex<()>>,
+    engine: &dyn EngineFacts,
+    n: i64,
+    evs: &[Event],
+    target: &Arc<Mutex<RequestStatus>>,
+    window: &Arc<Mutex<VecDeque<(f64, i64)>>>,
+) {
+    // Python holds `status_lock` across the whole of `_note`.
+    let _hold = status_lock.lock().unwrap();
+    {
+        let mut s = target.lock().unwrap();
+        s.generated = n;
+        if let Some((windows, tokens)) = engine.window_stats() {
+            s.run_windows = windows;
+            s.run_tokens = tokens;
+        }
+        if s.first_token.is_none() {
+            s.first_token = Some(now());
+            let pp = engine.prompt_progress().unwrap_or_default();
+            if let Some(ms) = pp.ms {
+                s.prompt_ms = Some(py_round(ms, 1));
+            }
+            if s.reused.is_none() {
+                if let Some(cache) = pp.cache {
+                    let base = if s.prompt_tokens != 0 { s.prompt_tokens } else { cache };
+                    s.reused = Some(cache.min(base));
+                }
+            }
+        }
+    }
+    {
+        let mut w = window.lock().unwrap();
+        w.push_back((now(), n));
+        while w.len() > RATE_SAMPLES {
+            w.pop_front();
+        }
+    }
+    let mut s = target.lock().unwrap();
+    for ev in evs {
+        match ev.kind {
+            EventKind::Reasoning => s.phase = "thinking".to_string(),
+            EventKind::Content => s.phase = "answering".to_string(),
+            EventKind::ToolStart => {
+                let name = ev.call.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+                s.phase = format!("writing a tool call: {name}");
+                s.tool = ev.call.as_ref().map(|c| c.name.clone());
+            }
+            EventKind::ToolCall => s.phase = "tool call complete".to_string(),
+            EventKind::ToolArgs => {}
+        }
+        let combined: Vec<char> = s.tail.chars().chain(ev.text.chars()).collect();
+        let start = combined.len().saturating_sub(600);
+        s.tail = combined[start..].iter().copied().collect();
+    }
+}
+
+/// Fast-path check for whether `ServiceCore::progress` is due (1s/3s cadence) without locking `ServiceCore`.
+pub(crate) fn progress_due(
+    last_print: f64,
+    every: f64,
+    st: &Arc<Mutex<RequestStatus>>,
+) -> bool {
+    let first_token = st.lock().unwrap().first_token;
+    let due_after = if first_token.is_none() { READ_PRINT_EVERY } else { every };
+    now() - last_print >= due_after
+}
+
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// Python's `ServicePrompt._note`: record a request's progress as its tokens arrive. `n` is the
     /// tokens generated; `evs` the parser's events; `st`/`rate` the request's own status and rate
@@ -156,10 +226,6 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         st: Option<&Arc<Mutex<RequestStatus>>>,
         rate: Option<&Arc<Mutex<VecDeque<(f64, i64)>>>>,
     ) {
-        // Python holds `status_lock` across the whole of `_note`.
-        let guard = self.status_lock.clone();
-        let _hold = guard.lock().unwrap();
-        // `s = self.status if st is None else st`; the rate window likewise.
         let target: Arc<Mutex<RequestStatus>> = match st {
             Some(s) => s.clone(),
             None => self.status.clone(),
@@ -168,63 +234,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             Some(r) => r.clone(),
             None => self.rate.clone(),
         };
-        {
-            let mut s = target.lock().unwrap();
-            s.generated = n;
-            // `run_windows = getattr(self.engine, "window_stats", None); if run_windows is not None:`
-            // the run in progress — its windows are known at its end.
-            if let Some((windows, tokens)) = self.engine.window_stats() {
-                s.run_windows = windows;
-                s.run_tokens = tokens;
-            }
-            if s.first_token.is_none() {
-                s.first_token = Some(now());
-                // `pp = (progress() or {}) if callable(progress) else {}` — an engine that reports no
-                // progress leaves every figure absent.
-                let pp = self.engine.prompt_progress().unwrap_or_default();
-                // The read time as the engine's last progress line has it; its DONE line gives the
-                // exact one later.
-                if let Some(ms) = pp.ms {
-                    s.prompt_ms = Some(py_round(ms, 1));
-                }
-                // The reused prefix as the engine's RESUME line said it, until its DONE line gives it.
-                if s.reused.is_none() {
-                    if let Some(cache) = pp.cache {
-                        let base = if s.prompt_tokens != 0 { s.prompt_tokens } else { cache };
-                        s.reused = Some(cache.min(base));
-                    }
-                }
-            }
-        }
-        // `(self.rate if rate is None else rate).append((time.time(), n))` — the window trims where
-        // Python's `deque(maxlen=RATE_SAMPLES)` would.
-        {
-            let mut w = window.lock().unwrap();
-            w.push_back((now(), n));
-            while w.len() > RATE_SAMPLES {
-                w.pop_front();
-            }
-        }
-        // The events set the phase/tool and extend the tail.
-        let mut s = target.lock().unwrap();
-        for ev in evs {
-            match ev.kind {
-                EventKind::Reasoning => s.phase = "thinking".to_string(),
-                EventKind::Content => s.phase = "answering".to_string(),
-                EventKind::ToolStart => {
-                    let name = ev.call.as_ref().map(|c| c.name.clone()).unwrap_or_default();
-                    s.phase = format!("writing a tool call: {name}");
-                    s.tool = ev.call.as_ref().map(|c| c.name.clone());
-                }
-                EventKind::ToolCall => s.phase = "tool call complete".to_string(),
-                EventKind::ToolArgs => {}
-            }
-            // `s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]` — Python slices by
-            // character, so the tail is trimmed by characters, not bytes.
-            let combined: Vec<char> = s.tail.chars().chain(ev.text.chars()).collect();
-            let start = combined.len().saturating_sub(600);
-            s.tail = combined[start..].iter().copied().collect();
-        }
+        note_progress(&self.status_lock, &*self.engine, n, evs, &target, &window);
     }
 
     /// Python's `ServicePrompt.live_line`: one line for every request that is generating; `None`
