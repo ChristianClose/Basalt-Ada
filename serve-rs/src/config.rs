@@ -796,7 +796,6 @@ fn num_default(map: &Map<String, Value>, key: &str, default: f64) -> f64 {
 
 /// Python's `config.unfiltered_penalty`: the effective defaults ask for a repetition penalty with nothing else
 /// filtering (a temperature above greedy, an open top-k, top_p 1 and min_p 0).
-#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this detects the unfiltered-penalty warning.
 pub fn unfiltered_penalty(defaults: &Map<String, Value>) -> bool {
     num_default(defaults, "repetition_penalty", 1.0) > 1.0
         && num_default(defaults, "penalty_last_n", 64.0) > 0.0
@@ -808,7 +807,6 @@ pub fn unfiltered_penalty(defaults: &Map<String, Value>) -> bool {
 
 /// Python's `config.sampling_items`: the effective sampling defaults as startup items, leaving out those that change
 /// nothing. Each key prints under its console short name ([`SAMPLING_NAMES`]) or its own.
-#[allow(dead_code)] // staged: the sampling-config feature rides the config-console wiring; this builds the items it prints.
 pub fn sampling_items(effective: &Map<String, Value>) -> Vec<String> {
     let mut out = Vec::new();
     for (key, value) in effective {
@@ -876,7 +874,6 @@ pub fn sampling_defaults_of(items: &Map<String, Value>) -> Result<Map<String, Va
 
 /// Python's `config.model_line`: a model's startup line — its name padded to the column of the longest name, then its
 /// items. A name longer than `width` is kept whole; trailing whitespace is dropped.
-#[allow(dead_code)] // staged: the server's startup banner prints each model's line with this.
 pub fn model_line(name: &str, width: usize, items: &[String]) -> String {
     // Python's `{name:<{width}}` pads by character count, not bytes.
     let name_chars = name.chars().count();
@@ -909,7 +906,6 @@ pub fn slots_text(slots: i64, per_slot: i64, kv_pool: &str, requested: Option<i6
 /// Python's `config.with_spec`: a model's items with `verify-window=N` the window the engine will run (its --gpu-plan
 /// answer) in place of the flag as given, and `requested-spec=M` when an explicit --spec differs from it. `None` spec
 /// is an engine with no answer: the items are left exactly as they are.
-#[allow(dead_code)] // staged: the server's startup banner annotates the model items with the verify window via this.
 pub fn with_spec(items: &[String], spec: Option<i64>) -> Vec<String> {
     let spec = match spec {
         Some(spec) => spec,
@@ -941,20 +937,48 @@ pub fn with_spec(items: &[String], spec: Option<i64>) -> Vec<String> {
 }
 
 /// Python's `config.shared_line`: the items every model shares, with the idle sleep when all of several models sleep
-/// after the same time; and whether it took the sleep (the models then do not say it each).
-#[allow(dead_code)] // staged: the server's startup banner prints the items every model shares with this.
-pub fn shared_line(shared: &[String], sleeps: &[Option<i64>]) -> (String, bool) {
-    // `s = {x or 0 for x in sleeps}`: a missing or zero sleep collapses to 0.
-    let values: std::collections::BTreeSet<i64> = sleeps.iter().map(|x| x.unwrap_or(0)).collect();
-    let sleep = sleeps.len() > 1 && values.len() == 1 && values.iter().next().is_some_and(|v| *v > 0);
+/// after the same time; and whether it took the sleep (the models then do not say it each). The sleeps are the
+/// `--idle-sleep` seconds, which data/flags.toml (:627) types as float, printed under Python's `:g` general format.
+pub fn shared_line(shared: &[String], sleeps: &[Option<f64>]) -> (String, bool) {
+    // `s = {x or 0 for x in sleeps}`: a missing or zero sleep collapses to 0. Python's set compares
+    // by equality, so the values are collected and compared that way (f64 is not Ord).
+    let values: Vec<f64> = sleeps.iter().map(|x| x.unwrap_or(0.0)).collect();
+    let sleep = sleeps.len() > 1
+        && values.iter().all(|v| *v == values[0])
+        && values.first().is_some_and(|v| *v > 0.0);
     let mut parts: Vec<String> = shared.to_vec();
     if sleep {
-        // Python's `:g` general format prints a whole number of seconds bare.
-        if let Some(value) = values.iter().next() {
-            parts.push(format!("sleep={value}s"));
+        if let Some(value) = values.first() {
+            parts.push(format!("sleep={}s", py_g(*value)));
         }
     }
     (parts.join(" "), sleep)
+}
+
+/// Python's `:g` general format for the sleep seconds: up to six significant digits with the trailing zeros
+/// dropped, and the exponent form (`1e+06`) outside that. A whole number of seconds prints bare, which is the
+/// case every real `--idle-sleep` lands in.
+fn py_g(value: f64) -> String {
+    // A whole number within the range prints bare: `300.0:g` is "300".
+    if value == value.trunc() && value.abs() < 1e6 {
+        return format!("{}", value as i64);
+    }
+    let exponent = value.abs().log10().floor() as i32;
+    if exponent < -4 || exponent >= 6 {
+        // Six significant digits in exponent form; Python drops the mantissa's trailing zeros.
+        let mantissa = value / 10f64.powi(exponent);
+        let rounded = (mantissa * 1e5).round() / 1e5;
+        return format!(
+            "{}e{}{:02}",
+            rounded,
+            if exponent < 0 { '-' } else { '+' },
+            exponent.abs()
+        );
+    }
+    // Fixed notation with the exponent's worth of decimals dropped, as `:g` does.
+    let decimals = (5 - exponent).max(0) as usize;
+    let text = format!("{:.*}", decimals, value);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 #[cfg(test)]
@@ -1585,16 +1609,26 @@ mod start_line_tests {
     #[test]
     fn a_shared_sleep_is_said_once() {
         assert_eq!(
-            shared_line(&items(&["reserve=500MiB"]), &[Some(300), Some(300)]),
+            shared_line(&items(&["reserve=500MiB"]), &[Some(300.0), Some(300.0)]),
             ("reserve=500MiB sleep=300s".to_string(), true)
         );
         assert_eq!(
-            shared_line(&items(&["reserve=500MiB"]), &[Some(300), Some(60)]),
+            shared_line(&items(&["reserve=500MiB"]), &[Some(300.0), Some(60.0)]),
             ("reserve=500MiB".to_string(), false)
         );
         assert_eq!(shared_line(&items(&[]), &[None, None]), ("".to_string(), false));
         // one model says it itself
-        assert_eq!(shared_line(&items(&[]), &[Some(300)]), ("".to_string(), false));
+        assert_eq!(shared_line(&items(&[]), &[Some(300.0)]), ("".to_string(), false));
+        // The table types --idle-sleep as float (data/flags.toml :627), and Python's `:g` prints it:
+        // a fraction bare, a million seconds in the exponent form.
+        assert_eq!(
+            shared_line(&items(&[]), &[Some(30.5), Some(30.5)]),
+            ("sleep=30.5s".to_string(), true)
+        );
+        assert_eq!(
+            shared_line(&items(&[]), &[Some(1000000.0), Some(1000000.0)]),
+            ("sleep=1e+06s".to_string(), true)
+        );
     }
 }
 
@@ -2159,7 +2193,6 @@ pub fn engine_groups(words: &[String]) -> Vec<Vec<String>> {
 
 /// The names the start line shows some engine flags under: `{key: label}` for every engine flag the table labels.
 /// `config.ENGINE_NAMES`.
-#[allow(dead_code)] // staged: the flag-table port shows engine flags under these labels on the start line.
 fn engine_names() -> &'static HashMap<String, String> {
     static NAMES: OnceLock<HashMap<String, String>> = OnceLock::new();
     NAMES.get_or_init(|| {
@@ -2176,11 +2209,9 @@ fn engine_names() -> &'static HashMap<String, String> {
 }
 
 /// A -mib or -gib flag's unit follows its value. `config.UNIT_SUFFIXES`.
-#[allow(dead_code)] // staged: the flag-table port formats these units on the start line.
 const UNIT_SUFFIXES: [(&str, &str); 2] = [("-mib", "MiB"), ("-gib", "GiB")];
 
 /// One engine flag with its values as `name=value`; a switch is its bare name. `engine_item` in `serve/config.py`.
-#[allow(dead_code)] // staged: the flag-table port builds each engine flag's start-line item with this.
 pub fn engine_item(group: &[String]) -> String {
     let flag = group[0].get(2..).unwrap_or("");
     let values = &group[1..];
@@ -2206,7 +2237,6 @@ pub fn engine_item(group: &[String]) -> String {
 /// The engine words from --config and the command line as key=value items for a model's startup line, a flag given
 /// twice shown once with the value that wins. `grammar` is (on, origin), None when left at its default. The
 /// conversation folder shows only with --debug. `start_items` in `serve/config.py`.
-#[allow(dead_code)] // staged: the server's startup banner builds each model's start-line items with this.
 pub fn start_items(
     file_words: &[String],
     cli_words: &[String],

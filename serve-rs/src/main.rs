@@ -817,6 +817,67 @@ async fn main() {
         .iter()
         .map(|s| s.args.get("vision_cache_mib").and_then(Value::as_i64).unwrap_or(1024))
         .collect();
+    // server.py:754-759 with check_model's items (:293-295): the startup banner's data, computed
+    // before the boot task so it owns plain data. Each model's items are the engine words from its
+    // config file and the command line (parse_settings' file/cli words), the grammar item shown only
+    // when --grammar/--no-grammar was given (server.py:96-100), and the engine's verify window —
+    // which needs the engine plan that has no Rust port yet, so `with_spec` is the identity here
+    // (server.py:295).
+    let banner_debug = a.get("debug").and_then(Value::as_bool).unwrap_or(false);
+    let banner_grammar = grammar_entry_of(
+        a.get("grammar").and_then(Value::as_bool).unwrap_or(true),
+        &cli_words,
+        &settings[0].argv,
+    );
+    let banner_items: Vec<Vec<String>> = settings
+        .iter()
+        .map(|s| {
+            // server.py:294: `… if pack and not a.mock_engine else []` — a mock engine shows no items.
+            if mock_engine {
+                return Vec::new();
+            }
+            let items = config::start_items(
+                &s.file_words,
+                &s.cli_words,
+                banner_grammar.clone(),
+                banner_debug,
+            );
+            config::with_spec(&items, None)
+        })
+        .collect();
+    let banner_width = banner_width_of(
+        &planned
+            .iter()
+            .map(|(model, _, _)| model.model_name.clone())
+            .collect::<Vec<_>>(),
+    );
+    // server.py:755-756: the items every model carries, said once under the engine label.
+    let banner_shared = shared_items_of(&banner_items);
+    // server.py:757: the shared line with the idle sleep when all of several models sleep after the
+    // same time. The sleep half (`shared_sleep`) gates the idle-sleep announcer (server.py:799),
+    // which is not ported yet.
+    let banner_sleeps: Vec<Option<f64>> = settings
+        .iter()
+        .map(|s| s.args.get("idle_sleep").and_then(Value::as_f64))
+        .collect();
+    let banner_shared_line = config::shared_line(&banner_shared, &banner_sleeps);
+    // server.py:291-292: the top-level settings a model has no flag for, named per model.
+    let banner_skipped: Vec<Vec<String>> = settings
+        .iter()
+        .map(|s| {
+            s.args
+                .get("skipped")
+                .and_then(Value::as_array)
+                .map(|flags| {
+                    flags
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(String::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
     // The addresses the `--open` page URL names (server.py:689: `page` reads the post-`--listen-fd`
     // `a.host`/`a.port`), and the image sources, copied out for the boot task.
     let host_for_boot = host.clone();
@@ -826,6 +887,12 @@ async fn main() {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
         let router = router_for_boot;
+        // server.py:757-759: the items every model shares, said once under the engine label before
+        // any model starts. The sleep half of the tuple gates the idle-sleep announcer
+        // (server.py:799), which is not ported yet.
+        if !banner_shared_line.0.is_empty() {
+            println!("{}", console::tagged("engine", &banner_shared_line.0));
+        }
         for (index, (model, args, vision_plan)) in planned.into_iter().enumerate() {
         // Python's server.py:404 and :429-437, before the engine spawns: the sampling defaults
         // (the model file's block with this model's launch flags over it), the --more-samplers
@@ -838,6 +905,69 @@ async fn main() {
         // Python's server.py:470-486: this model's service flags, read off its own namespace
         // (server.py:766's `m = checked[i][0]`), copied out before the boot task above.
         let flags = service_flags.get(index).cloned();
+        // Python's server.py:405-406 with drop_sidecar_vision (:326-332): `--lazy` on a
+        // single-model start drops a sidecar image encoder (only a sidecar holds VRAM before the
+        // first request) and says so, before the banner — the engine's words keep their
+        // `--vision-external` exactly as Python's `cfg["args"]` does (model_config added it before
+        // the drop). The deferred-load half of `--lazy` is an open design question: `engine::start`
+        // conflates the spawn and the READY wait, so this engine still starts loaded.
+        let vision_plan = if !mock_engine && lazy_drops_sidecar(lazy, multi, &vision_plan) {
+            eprintln!(
+                "{}",
+                console::tagged(
+                    "warning",
+                    "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"
+                )
+            );
+            config::VisionPlan::Off
+        } else {
+            vision_plan
+        };
+        // Python's server.py:407-424, before the engine starts: the model's startup line — its
+        // items less the shared ones, the sampling defaults and the vision item — then the lines
+        // its skipped top-level settings name, then the lazy notice. A mock engine prints none of
+        // it (server.py:401 gates the whole block).
+        if !mock_engine {
+            let mut shown = banner_shown(
+                banner_items.get(index).map(Vec::as_slice).unwrap_or(&[]),
+                &banner_shared,
+            );
+            shown.extend(config::sampling_items(&sampling_defaults));
+            if let Some(item) =
+                vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }))
+            {
+                shown.push(item);
+            }
+            // server.py:409-412: a repetition penalty with nothing else filtering it warns first.
+            if config::unfiltered_penalty(&sampling_defaults) {
+                eprintln!(
+                    "{}",
+                    console::tagged(
+                        "warning",
+                        &format!(
+                            "{} repetition penalty without a tail filter can degrade sampled text. Try --top-p 0.95 or --top-k 40.",
+                            model.model_name
+                        )
+                    )
+                );
+            }
+            println!(
+                "{}",
+                config::model_line(&model.model_name, banner_width, &shown)
+            );
+            for line in banner_start_lines(
+                banner_skipped.get(index).map(Vec::as_slice).unwrap_or(&[]),
+            ) {
+                println!("{line}");
+            }
+            // server.py:423-424: `--lazy` on a single-model start says the model is unloaded.
+            if lazy && !multi {
+                println!(
+                    "{}",
+                    console::tagged("model", "unloaded, the first request loads it")
+                );
+            }
+        }
         // Python's server.py:426-428: grammar on an engine without --grammar is a warning, not a
         // refusal — requests go without one. `!flags.grammar_engine` is exactly Python's "not
         // a.mock_engine and not has_grammar" (server.py:425, :473): the mock branch sets
@@ -915,24 +1045,8 @@ async fn main() {
                 // namespace's switch (entry-scoped, server.py:766's `m = checked[i][0]`), copied
                 // out before the boot task.
                 let media_cache = media_cache_flags.get(index).copied().unwrap_or(false);
-                // Python's server.py:405-406: `--lazy` on a single-model start drops a sidecar
-                // image encoder (drop_sidecar_vision, :326-332) — only a sidecar holds VRAM
-                // before the first request. The engine's words keep their `--vision-external`
-                // exactly as Python's `cfg["args"]` does (model_config added it before the drop).
-                // The deferred-load half of `--lazy` is an open design question: `engine::start`
-                // conflates the spawn and the READY wait, so this engine still starts loaded.
-                let vision_plan = if lazy_drops_sidecar(lazy, multi, &vision_plan) {
-                    eprintln!(
-                        "{}",
-                        console::tagged(
-                            "warning",
-                            "lazy loading drops a sidecar image encoder, vision off; --vision dynamic stays on"
-                        )
-                    );
-                    config::VisionPlan::Off
-                } else {
-                    vision_plan
-                };
+                // Python's server.py:416-422: the model's encoder — the drop above already decided
+                // whether a sidecar stays (`--lazy` on a single-model start).
                 let mut vision = match build_vision(vision_plan, &eng, media_cache) {
                     Ok(v) => v,
                     Err(e) => {
@@ -1782,11 +1896,101 @@ fn video_max_tokens_of(launch: Option<i64>, dialect_value: i64) -> i64 {
 }
 
 /// Python's server.py:405-406 with `drop_sidecar_vision` (:326-332): `--lazy` on a
-/// single-model start drops a sidecar image encoder — only a sidecar holds VRAM before the first
-/// request; a dynamic (in-engine) encoder stays, and with several models sharing a config the
+/// single-model start drops a sidecar image encoder — only a sidecar holds VRAM
+/// before the first request; a dynamic (in-engine) encoder stays, and with several models sharing a config the
 /// sidecars stay too.
 fn lazy_drops_sidecar(lazy: bool, multi: bool, plan: &config::VisionPlan) -> bool {
     lazy && !multi && matches!(plan, config::VisionPlan::Sidecar(_))
+}
+
+/// server.py:96-100 `grammar_entry`: (on, origin) for the startup line when the command line or
+/// the config file set grammar; None for the default, which the line then does not show. The words
+/// are matched exactly, as Python's `w in names` does — `--grammar=on` is not `--grammar`.
+fn grammar_entry_of(on: bool, cli: &[String], used: &[String]) -> Option<(bool, String)> {
+    let names = ["--grammar", "--no-grammar"];
+    let origin = if cli.iter().any(|word| names.contains(&word.as_str())) {
+        "cli"
+    } else if used.iter().any(|word| names.contains(&word.as_str())) {
+        "config"
+    } else {
+        ""
+    };
+    if origin.is_empty() {
+        None
+    } else {
+        Some((on, origin.to_string()))
+    }
+}
+
+/// server.py:407: a model's shown items — its items less the ones every model shares.
+fn banner_shown(items: &[String], shared: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| !shared.contains(item))
+        .cloned()
+        .collect()
+}
+
+/// server.py:755-756: the items every model carries, and only with several models — one model's
+/// items are all its own (`if len(ok) > 1 else []`).
+fn shared_items_of(items: &[Vec<String>]) -> Vec<String> {
+    if items.len() <= 1 {
+        return Vec::new();
+    }
+    items[0]
+        .iter()
+        .filter(|item| items.iter().skip(1).all(|others| others.contains(item)))
+        .cloned()
+        .collect()
+}
+
+/// server.py:754: `width = max(len(cfgs[i].get("model_name") or "") for i in ok) + 1` — the longest
+/// model name's column, plus one; every model's line pads its name to it.
+fn banner_width_of(names: &[String]) -> usize {
+    names
+        .iter()
+        .map(|name| name.chars().count())
+        .max()
+        .map(|width| width + 1)
+        .unwrap_or(1)
+}
+
+/// server.py:291-292: the start lines a model's skipped top-level settings name. The engine plan's
+/// notes and warning (server.py:278-281) have no Rust port yet — the gpu plan is a later item — so
+/// a model's start lines are its skipped flags alone.
+fn banner_start_lines(skipped: &[String]) -> Vec<String> {
+    skipped
+        .iter()
+        .map(|flag| {
+            console::tagged(
+                "engine",
+                &format!(
+                    "{} from the top level: this model has no such flag, skipped",
+                    flag.get(2..).unwrap_or(flag)
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The `vision` value server.py:408's `vision_item` reads, from the model's own `vision` setting:
+/// None or "off" carries no encoder (Python's `cfg["vision"]` exists only when vision is on), and
+/// a numbered sidecar's card is the setting read as a number, as the model file's does. The
+/// dynamic branch reads the cards the engine plan chose (Python's `cfg["gpu"]`); with no plan
+/// ported yet it reads the model's `gpu` setting, and an absent one falls to card 0 (vision.rs's
+/// `vision_item`).
+fn banner_vision_of(model: &config::ConfiguredModel) -> Option<Value> {
+    let mode = model.vision.as_deref()?;
+    if mode.is_empty() || mode == "off" {
+        return None;
+    }
+    if mode == "cpu" || mode == "dynamic" {
+        return Some(json!({ "mode": mode }));
+    }
+    match mode.parse::<i64>() {
+        Ok(card) => Some(json!({ "mode": card })),
+        Err(_) => Some(json!({ "mode": mode })),
+    }
 }
 
 /// Python's server.py:624-626 and :652: `--max-payload-mib` under 1 is refused before the socket
@@ -3378,6 +3582,119 @@ mod tests {
         assert_eq!(vision_cache_limit(0), 0);
         assert_eq!(vision_cache_limit(1), 1024 * 1024);
         assert_eq!(vision_cache_limit(-5), 0, "a negative budget is clamped, as the parser refuses it");
+    }
+
+    /// server.py:96-100: the grammar item's origin — the command line's or the config file's words,
+    /// matched exactly; None when neither set it, and the line then shows no grammar item.
+    #[test]
+    fn grammar_entry_names_the_origin_the_grammar_flag_came_from() {
+        assert_eq!(
+            grammar_entry_of(true, &words(&["--grammar"]), &[]),
+            Some((true, "cli".to_string()))
+        );
+        // The command line wins when both name it, and --no-grammar is its own word.
+        assert_eq!(
+            grammar_entry_of(false, &words(&["--no-grammar"]), &words(&["--grammar"])),
+            Some((false, "cli".to_string()))
+        );
+        assert_eq!(
+            grammar_entry_of(true, &[], &words(&["--no-grammar"])),
+            Some((true, "config".to_string()))
+        );
+        // An exact word only: "--grammar=on" is not "--grammar", and an unrelated word says nothing.
+        assert_eq!(grammar_entry_of(true, &words(&["--grammar=on"]), &[]), None);
+        assert_eq!(
+            grammar_entry_of(true, &words(&["--gpu", "0"]), &words(&["--gpu", "0"])),
+            None
+        );
+    }
+
+    /// server.py:407: the shown items are the model's less the ones every model shares.
+    #[test]
+    fn the_banner_shown_drops_the_shared_items() {
+        assert_eq!(
+            banner_shown(&words(&["a", "b", "c"]), &words(&["b"])),
+            words(&["a", "c"])
+        );
+        assert_eq!(banner_shown(&words(&["a"]), &[]), words(&["a"]));
+        assert_eq!(banner_shown(&[], &words(&["a"])), Vec::<String>::new());
+    }
+
+    /// server.py:755-756: the shared items need several models, and only the ones all of them carry.
+    #[test]
+    fn the_shared_items_are_the_ones_every_model_carries() {
+        assert_eq!(shared_items_of(&[words(&["a", "b"])]), Vec::<String>::new());
+        assert_eq!(
+            shared_items_of(&[words(&["a", "b"]), words(&["b", "c"])]),
+            words(&["b"])
+        );
+        assert_eq!(
+            shared_items_of(&[words(&["a"]), words(&["b"])]),
+            Vec::<String>::new()
+        );
+    }
+
+    /// server.py:754: every name padded to the longest column plus one.
+    #[test]
+    fn the_banner_width_is_the_longest_name_plus_one() {
+        assert_eq!(banner_width_of(&words(&["qwen4", "abc"])), 6);
+        assert_eq!(banner_width_of(&words(&["one"])), 4);
+        assert_eq!(banner_width_of(&[]), 1);
+    }
+
+    /// server.py:291-292: the skipped top-level settings' start lines, under the engine label.
+    #[test]
+    fn the_start_lines_name_the_skipped_top_level_flags() {
+        assert_eq!(
+            banner_start_lines(&words(&["--gpu-plan"])),
+            vec![console::tagged(
+                "engine",
+                "gpu-plan from the top level: this model has no such flag, skipped"
+            )]
+        );
+        assert_eq!(banner_start_lines(&[]), Vec::<String>::new());
+    }
+
+    /// The vision item the banner shows (server.py:408): where the encoder runs, read off the
+    /// model's own vision setting — a numbered sidecar's card, the dynamic first card, or cpu.
+    #[test]
+    fn the_banner_vision_item_reads_the_models_vision_setting() {
+        let mut model = config::ConfiguredModel {
+            pack: "/srv/q.basalt".into(),
+            model_name: "qwen4".to_string(),
+            gpu: None,
+            vision: None,
+            engine_entries: Map::new(),
+            sampling: Map::new(),
+        };
+        // No setting, or "off": no encoder, no item.
+        assert_eq!(banner_vision_of(&model), None);
+        model.vision = Some("off".to_string());
+        assert_eq!(banner_vision_of(&model), None);
+        model.vision = Some("dynamic".to_string());
+        assert_eq!(banner_vision_of(&model), Some(json!({ "mode": "dynamic" })));
+        model.vision = Some("2".to_string());
+        assert_eq!(banner_vision_of(&model), Some(json!({ "mode": 2 })));
+        // The item itself, over the model's gpu setting as the card list.
+        model.gpu = Some("0,1".to_string());
+        model.vision = Some("dynamic".to_string());
+        assert_eq!(
+            vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }))
+                .as_deref(),
+            Some("vision=gpu0")
+        );
+        model.vision = Some("2".to_string());
+        assert_eq!(
+            vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }))
+                .as_deref(),
+            Some("vision=gpu2")
+        );
+        model.vision = Some("cpu".to_string());
+        assert_eq!(
+            vision::vision_item(banner_vision_of(&model).as_ref(), &json!({ "gpu": model.gpu }))
+                .as_deref(),
+            Some("vision=cpu")
+        );
     }
 
     /// The `--model`/`--alias` refusal `model_settings` keeps: a config file and either word
