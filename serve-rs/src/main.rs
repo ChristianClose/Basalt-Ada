@@ -637,11 +637,69 @@ async fn main() {
         .get("model_cache_mib")
         .and_then(Value::as_i64)
         .unwrap_or(0);
+    // Python's `register()` (server.py:731-831) walks `model_settings`' result — one namespace per
+    // model, in the config's order, the same order `planned` was built in — and each model's own
+    // namespace carries its `sampling_launch` (server.py:404's second spread, over
+    // server.py:766's `m = checked[i][0]`) and its `--more-samplers` switch (server.py:400).
+    // Copy the two per-model halves out here so the boot task owns plain data.
+    let sampling_launches: Vec<Map<String, Value>> = settings
+        .iter()
+        .map(|s| {
+            s.args
+                .get("sampling_launch")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    let more_samplers_flags: Vec<bool> = settings
+        .iter()
+        .map(|s| s.args.get("more_samplers").and_then(Value::as_str) == Some("on"))
+        .collect();
+    // Python's server.py:740: `known = engine_flags_of(engine_bin) if engine_bin else None` — the
+    // engine's own flag list (`--list-flags`; no GPU), which the --more-samplers capability
+    // warning reads. An `Err` gives up the start as Python's `give_up(str(e))` does.
+    let known = match config::engine_flags_of_bin(&engine_bin.to_string_lossy()) {
+        Ok(known) => known,
+        Err(e) => {
+            eprintln!("[server] error: {e}");
+            std::process::exit(2);
+        }
+    };
     let boot = async move {
         let logs = logs_for_boot;
         let engines = engines_for_boot;
         let router = router_for_boot;
         for (index, (model, args, vision_plan)) in planned.into_iter().enumerate() {
+        // Python's server.py:404 and :429-437, before the engine spawns: the sampling defaults
+        // (the model file's block with this model's launch flags over it), the --more-samplers
+        // refusal, the capability warning, and the `--more-samplers on` the engine's words gain.
+        // Python raises here and `refuse(i, …)` leaves the model out while the others serve; this
+        // start exits on a per-model failure the way its vision and totals checks above do.
+        let launch = sampling_launches.get(index).cloned().unwrap_or_default();
+        let sampling_defaults = sampling_defaults_for(&model, &launch);
+        let mut more_samplers = more_samplers_flags.get(index).copied().unwrap_or(false);
+        if !more_samplers {
+            if let Some(message) = more_samplers_refusal(&sampling_defaults) {
+                eprintln!("[server] error: {}: {message}", model.model_name);
+                std::process::exit(2);
+            }
+        } else if more_samplers_unsupported(&known) {
+            eprintln!(
+                "{}",
+                console::tagged(
+                    "warning",
+                    "--more-samplers is on but this engine has no --more-samplers; a request that sets one is refused"
+                )
+            );
+            more_samplers = false;
+        }
+        let mut args = args;
+        if more_samplers {
+            // server.py:436-437: the engine's own switch, appended to its words.
+            args.push("--more-samplers".to_string());
+            args.push("on".to_string());
+        }
         tracing::info!("starting engine for {} …", model.model_name);
         match engine::start(&engine_bin, &args, Some(&config_dir), None, logs.clone()).await {
             Ok(eng) => {
@@ -654,8 +712,8 @@ async fn main() {
                 // The chat handler decodes the engine's tokens with the tokenizer stored in the model pack.
                 let tokenizer = load_tokenizer(&model);
                 // The service the router drives for this model: the engine and the tokenizer as its
-                // seams, the model's dialect from its pack, and no sampling defaults yet (they land
-                // with the config's sampling port).
+                // seams, the model's dialect from its pack, and the sampling defaults computed above
+                // the engine's start (server.py:404).
                 let dialect = load_dialect(&model);
                 // Python's server.py:464-470: the model's chat template — the pack's exported one,
                 // else the bundled one — which the service renders chat prompts through.
@@ -677,7 +735,6 @@ async fn main() {
                         std::process::exit(2);
                     }
                 };
-                let sampling_defaults = sampling_defaults_for(&model);
                 let core = service_core::ServiceCore::new(
                     Arc::new(eng.clone()),
                     tokenizer.clone(),
@@ -692,6 +749,10 @@ async fn main() {
                     Some(v) => core.with_vision(Arc::new(std::sync::Mutex::new(v))),
                     None => core,
                 };
+                // server.py:475: `Service(..., more_samplers=more_samplers, ...)` — the service's
+                // switch for the request-side gate that refuses tfs/xtc/dynatemp/smoothing when it
+                // is off; the gate itself is a handler port and lands with the request-side items.
+                core.more_samplers = more_samplers;
                 // server.py:790-796 (review item 10): this model's totals file, and the saved
                 // lifetime counters + pricing read back at startup. `pricing_cli` stays empty until
                 // the --cost-* flags land, so a saved price is always restored here — exactly what
@@ -1238,17 +1299,45 @@ fn public_path(path: &str) -> bool {
 }
 
 /// Python's server.py:404: `sampling_defaults = {**sampling_defaults_from_config(cfg),
-/// **a.sampling_launch}` — the model file's `sampling` block, which the service then applies to the
-/// fields a request leaves out (`ServiceCore::with_defaults`, service.py:73). A bad value refuses the
-/// start, as Python's `SystemExit` does. The launch flags that would override these are part of the
-/// launch-option port and are not clap flags yet, so this is the config half of that line only.
-fn sampling_defaults_for(model: &config::ConfiguredModel) -> Map<String, Value> {
-    match config::sampling_defaults_of(&model.sampling) {
+/// **a.sampling_launch}` — the model file's `sampling` block with the launch flags that name these
+/// keys set over it, which the service then applies to the fields a request leaves out
+/// (`ServiceCore::with_defaults`, service.py:73). A bad model-file value refuses the start, as
+/// Python's `SystemExit` does. `launch` is that model's `a.sampling_launch`: the sampling keys the
+/// command line and the config file set for it, which `parse_settings` collects (config.py:408)
+/// into the namespace; the start reads it back per model (server.py:766's `m = checked[i][0]`).
+fn sampling_defaults_for(model: &config::ConfiguredModel, launch: &Map<String, Value>) -> Map<String, Value> {
+    let mut defaults = match config::sampling_defaults_of(&model.sampling) {
         Ok(defaults) => defaults,
         Err(e) => {
             eprintln!("[server] error: {}: {e}", model.model_name);
             std::process::exit(2);
         }
+    };
+    // The launch flags win: server.py:404's second spread is `a.sampling_launch`.
+    for (key, value) in launch {
+        defaults.insert(key.clone(), value.clone());
+    }
+    defaults
+}
+
+/// Python's server.py:429-431: with `--more-samplers` off, a default that sets one of the
+/// switch-listed samplers is refused by name — the message `ModelError` carries.
+fn more_samplers_refusal(defaults: &Map<String, Value>) -> Option<String> {
+    let on = config::more_samplers_on(defaults);
+    (!on.is_empty()).then(|| {
+        format!(
+            "--more-samplers is off: a default that sets {} needs --more-samplers on",
+            on.join(", ")
+        )
+    })
+}
+
+/// Python's server.py:432: the engine cannot run `--more-samplers` when its flag list is unknown
+/// (the binary would not run) or does not carry the flag.
+fn more_samplers_unsupported(known: &Option<std::collections::HashSet<String>>) -> bool {
+    match known {
+        None => true,
+        Some(flags) => !flags.contains("--more-samplers"),
     }
 }
 
@@ -2918,7 +3007,7 @@ mod tests {
         )
         .expect("the config parses");
         let model = &config.models[0];
-        let defaults = sampling_defaults_for(model);
+        let defaults = sampling_defaults_for(model, &Map::new());
         let expected: Map<String, Value> = serde_json::from_value(json!({
             "temperature": 0.7, "top_k": 40, "seed": 5, "repetition_penalty": 1.1
         }))
@@ -2948,6 +3037,129 @@ mod tests {
             core.with_defaults(Some(&json!({ "temperature": 0 }))),
             json!({ "temperature": 0, "top_k": 40, "seed": 5 }),
             "a greedy request drops the default penalties"
+        );
+    }
+
+    /// **Review item 6's deferred half: the launch flags override the model file.** Python's
+    /// server.py:404 spreads `a.sampling_launch` over the config's defaults; the Rust merge used to
+    /// stop at the config half, so a `--temperature` on the command line changed nothing.
+    #[test]
+    fn the_launch_flags_override_the_models_sampling_block() {
+        let config = config::from_text(
+            r#"{ "models": [ { "model": "/srv/q.basalt",
+                              "sampling": { "temperature": 0.7, "top_k": 40 } } ] }"#,
+            std::path::Path::new("/srv"),
+        )
+        .expect("the config parses");
+        let model = &config.models[0];
+        let launch: Map<String, Value> =
+            serde_json::from_value(json!({ "temperature": 0.9, "seed": 5 })).expect("an object");
+        let defaults = sampling_defaults_for(model, &launch);
+        assert_eq!(
+            defaults,
+            serde_json::from_value(json!({
+                "temperature": 0.9, "top_k": 40, "seed": 5
+            }))
+            .expect("the expected defaults are an object"),
+            "the launch flags win over the model file; its other keys survive"
+        );
+    }
+
+    /// The command line's sampling flags reach the service's defaults through the namespace:
+    /// `model_settings` builds each model's `sampling_launch` (config.py:408) and the start merges
+    /// it over the model file's block (server.py:404). `--top-k 0` is the no-cut value and must
+    /// survive the merge as 0 — it is a setting, not an absence.
+    #[test]
+    fn a_command_line_sampling_flag_reaches_the_defaults_through_the_namespace() {
+        let text = r#"{ "models": [ { "model": "/srv/q.basalt",
+                                     "sampling": { "temperature": 0.7, "top_k": 40 } } ] }"#;
+        let parser = config::build_parser();
+        let settings = config::model_settings(
+            &parser,
+            &words(&["--config", "/srv/basalt.json", "--temperature", "0.9", "--top-k", "0"]),
+            None,
+            Some(text),
+        )
+        .expect("the settings parse");
+        let launch = settings[0]
+            .args
+            .get("sampling_launch")
+            .and_then(Value::as_object)
+            .cloned()
+            .expect("the namespace carries the launch flags");
+        let config = config::from_text(text, std::path::Path::new("/srv")).expect("the config parses");
+        let defaults = sampling_defaults_for(&config.models[0], &launch);
+        assert_eq!(
+            defaults,
+            serde_json::from_value(json!({ "temperature": 0.9, "top_k": 0 })).expect("an object"),
+            "the command line's values win over the model file's"
+        );
+    }
+
+    // server.py:429-431: the refusal names the keys a default sets; 0 and 1 are off for tfs.
+    #[test]
+    fn more_samplers_refusal_names_the_keys_a_default_sets() {
+        let on: Map<String, Value> = serde_json::from_value(json!({ "tfs": 0.5 })).expect("an object");
+        let message = more_samplers_refusal(&on).expect("a default that sets tfs is refused");
+        assert!(
+            message.contains("tfs") && message.contains("--more-samplers on"),
+            "the message names the key and the fix: {message}"
+        );
+        let off: Map<String, Value> =
+            serde_json::from_value(json!({ "tfs": 0.0, "typical": 1.0 })).expect("an object");
+        assert_eq!(more_samplers_refusal(&off), None, "0 or 1 is off for both");
+        assert_eq!(more_samplers_refusal(&Map::new()), None, "nothing set refuses nothing");
+    }
+
+    // server.py:432: the capability follows the engine's own flag list.
+    #[test]
+    fn the_more_samplers_capability_follows_the_engine_flag_list() {
+        let none: Option<std::collections::HashSet<String>> = None;
+        assert!(
+            more_samplers_unsupported(&none),
+            "an engine that would not run supports nothing"
+        );
+        let grammar_only: std::collections::HashSet<String> =
+            ["--grammar".to_string()].into_iter().collect();
+        assert!(
+            more_samplers_unsupported(&Some(grammar_only)),
+            "the flag is not in the list"
+        );
+        let both: std::collections::HashSet<String> = [
+            "--grammar".to_string(),
+            "--more-samplers".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(!more_samplers_unsupported(&Some(both)), "the engine lists it");
+    }
+
+    /// The entry's `sampling` block is server-side: it must not become an engine flag. Before the
+    /// loader fix, `from_text` left it in `engine_entries` and production's `engine_args` — the
+    /// planned build the start runs before anything spawns — refused the whole config with
+    /// "engine.sampling: expected a string or number, or true/false for a switch".
+    #[test]
+    fn the_sampling_block_stays_out_of_the_engine_command() {
+        let config = config::from_text(
+            r#"{ "models": [ { "model": "/srv/q.basalt",
+                              "sampling": { "temperature": 0.7 } } ] }"#,
+            std::path::Path::new("/srv"),
+        )
+        .expect("the config parses");
+        let model = &config.models[0];
+        let args = config::engine_args(model, &Map::new()).expect("the engine command builds");
+        assert!(
+            !args.iter().any(|w| w == "--sampling"),
+            "the block is not an engine flag: {args:?}"
+        );
+        assert!(
+            args.iter().any(|w| w == "/srv/q.basalt"),
+            "the pack path is still there: {args:?}"
+        );
+        assert_eq!(
+            model.sampling.get("temperature"),
+            Some(&json!(0.7)),
+            "the block is still read as the model's defaults"
         );
     }
 

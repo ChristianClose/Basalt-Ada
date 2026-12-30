@@ -30,8 +30,13 @@ const KEY_ALIAS: &str = "alias";
 const KEY_GPU: &str = "gpu";
 /// Config key selecting image input; becomes `--vision` or `--vision-external`.
 const KEY_VISION: &str = "vision";
+/// Config key holding a model entry's generation defaults. Server-side: the service applies them
+/// to the fields a request leaves out (server.py:404), they are never an engine flag. Python's
+/// per-model sampling defaults come from the model file's metadata instead (config.py:665-667);
+/// this block is where the port keeps them (`from_text` reads it into `ConfiguredModel`).
+const KEY_SAMPLING: &str = "sampling";
 /// Config keys handled server-side (never forwarded to the engine as flags).
-const SERVER_SIDE_KEYS: [&str; 4] = [KEY_MODEL, KEY_ALIAS, KEY_GPU, KEY_VISION];
+const SERVER_SIDE_KEYS: [&str; 5] = [KEY_MODEL, KEY_ALIAS, KEY_GPU, KEY_VISION, KEY_SAMPLING];
 /// The `vision` value that runs the encoder inside the engine process.
 const VISION_DYNAMIC: &str = "dynamic";
 /// Engine flag for the in-engine image encoder.
@@ -3781,6 +3786,12 @@ pub fn load_config_file(
         let mut entry_engine: Vec<(String, Vec<String>)> = Vec::new();
         for (key, value) in &entry_items {
             let name = config_name(key);
+            // The entry's `sampling` block is a server-side setting: `from_text` reads it into
+            // `ConfiguredModel.sampling` and server.py:404 applies it at request time. It is
+            // neither an engine flag nor a server option, so it produces no words here.
+            if name == KEY_SAMPLING {
+                continue;
+            }
             let is_model_opt = ENTRY_OPTIONS.contains(&name) || MODEL_OPTIONS.contains(&name);
             let outcome: Result<Vec<String>, String> = if is_model_opt {
                 match known.get(&name) {
