@@ -447,11 +447,6 @@ pub async fn count_tokens(State(state): State<Arc<AppState>>, body: Bytes) -> Re
 /// `serve/handler_raw.py`'s `"cmpl-" + uuid.uuid4().hex[:24]`.
 const COMPLETION_ID_HEX: usize = 24;
 
-/// The `--more-samplers on` switch (Python's `Service.require_more_samplers`): whether a request may
-/// use the horde sampler set (tfs, typical, top_a, xtc, dynatemp, smoothing). The server flag is not
-/// wired into [`AppState`] yet, so it reads as off — exactly a server started without the flag.
-const MORE_SAMPLERS: bool = false;
-
 /// Python's `_completions` prompt validation: a string, or a list of exactly one string (a list of
 /// one is taken as that one prompt; `n` is not supported). An absent, null or non-string prompt is
 /// the plain "a string or a list of strings" 400. Split from the handler so it is testable without
@@ -1497,7 +1492,9 @@ pub async fn completions(
     }
 
     // The sampling map: the chat/horde samplers, the request's grammar, and the checked logit bias.
-    let mut sampling = match sampling_from_raw(&request, false, MORE_SAMPLERS) {
+    // Python's raw route reads `self.svc.require_more_samplers(s)` (handler_raw.py:90): the
+    // serving model's own `--more-samplers` flag (service_load.py:334-338).
+    let mut sampling = match sampling_from_raw(&request, false, unit.more_samplers()) {
         Ok(sampling) => sampling,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
@@ -1827,8 +1824,9 @@ async fn kobold_generate_core(
         Err(failure) => return error_response(StatusCode::BAD_REQUEST, &failure.message),
     };
     // The horde sampler set: `rep_pen`, `sampler_seed`, … are the koboldcpp/horde field names mapped
-    // onto the engine's, and the horde-only samplers wait on `--more-samplers`.
-    let mut sampling = match sampling_from_raw(&request, true, MORE_SAMPLERS) {
+    // onto the engine's, and the horde-only samplers wait on `--more-samplers` — the serving
+    // model's own flag (Python's `self.svc.require_more_samplers`, handler_raw.py:90).
+    let mut sampling = match sampling_from_raw(&request, true, unit.more_samplers()) {
         Ok(sampling) => sampling,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };

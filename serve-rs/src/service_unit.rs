@@ -143,6 +143,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         self.vision_card
     }
 
+    /// Python's `require_more_samplers` (service_load.py:334-338) reads the service's own
+    /// `--more-samplers` flag (service_core.py:326); the request gates read it off the unit.
+    fn more_samplers(&self) -> bool {
+        self.core.lock().unwrap().more_samplers
+    }
+
     /// Python's `svc.monitor`: the console's monitor routes read and clear it through the
     /// router's services.
     fn monitor(&self) -> Option<&Monitor> {
@@ -1132,6 +1138,24 @@ mod tests {
         assert_eq!(unit.gpu_index(), Some(3));
         assert_eq!(unit.vision_card(), Some(2));
         assert_eq!(unit.served_names(), vec!["m".to_string()], "no model file: only the model name");
+    }
+
+    #[test]
+    fn the_more_samplers_flag_comes_through_the_seam() {
+        // Python's `require_more_samplers` (service_load.py:334-338) reads `self.more_samplers`
+        // (service_core.py:326) off the service the request takes: the unit must state it, and
+        // the request gates read it off the unit (openai.rs's chat route, handler_raw.rs's raw
+        // routes, anthropic.rs's messages route).
+        let mut core = core_for(engine(0, Some(true), None));
+        assert!(!core.more_samplers, "a fresh core reads the flag off, as ServiceCore::new sets it");
+        let off = ServiceUnit::new(core_for(engine(0, Some(true), None)), None);
+        assert!(!off.more_samplers(), "a server started without the flag reads off");
+        core.more_samplers = true;
+        let on = ServiceUnit::new(core, None);
+        assert!(
+            on.more_samplers(),
+            "the service's --more-samplers flag reaches the request gate"
+        );
     }
 
     #[test]

@@ -1580,12 +1580,13 @@ fn prepare_anthropic(
     };
 
     // The budget and the sampling checks (lines 276-278). The server's own `--reasoning-budget`
-    // default and `--more-samplers` flag have no AppState counterpart yet, so the budget defaults
-    // to none and the samplers check reads as off, as the raw routes' `sampling_from_raw` does.
+    // default has no AppState counterpart yet, so the budget defaults to none. The samplers
+    // check reads the serving model's flag: Python's `self.svc.require_more_samplers(req)`
+    // (handler_chat.py:278) reads `self.more_samplers` (service_load.py:334-338).
     if let Err(message) = service_core::reasoning_budget(req, 0, true) {
         return Err(client_error(&message));
     }
-    let mut sampling = match crate::handler_raw::sampling_from_raw(req, false, false) {
+    let mut sampling = match crate::handler_raw::sampling_from_raw(req, false, unit.more_samplers()) {
         Ok(sampling) => sampling,
         Err(message) => return Err(client_error(&message)),
     };

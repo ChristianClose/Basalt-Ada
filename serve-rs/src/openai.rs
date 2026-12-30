@@ -875,10 +875,11 @@ pub async fn chat_completions(
 
     // The sampling map: the request's sampler keys, checked (`checked_sampling`) and refused for a
     // sampler `--more-samplers` did not turn on — the raw routes' `sampling_from_raw`
-    // (handler_raw.rs:180), whose `MORE_SAMPLERS` constant is false today and this matches.
+    // (handler_raw.rs:180), reading the serving model's own flag.
     // Python's chat route reads `checked_sampling(req)` + `svc.require_more_samplers(req)`
-    // (handler_chat.py:39/44).
-    let mut sampling = match crate::handler_raw::sampling_from_raw(&request_value, false, false) {
+    // (handler_chat.py:39/44); `require_more_samplers` reads `self.more_samplers` off the
+    // service the request takes (service_load.py:334-338).
+    let mut sampling = match crate::handler_raw::sampling_from_raw(&request_value, false, unit.more_samplers()) {
         Ok(sampling) => sampling,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };

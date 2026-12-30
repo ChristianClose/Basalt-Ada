@@ -219,6 +219,13 @@ pub trait RouterUnit: Send + Sync {
     fn gpu_index(&self) -> Option<i64>;
     /// The numbered vision sidecar's card (Python's `vision_card`); none when it has none.
     fn vision_card(&self) -> Option<i64>;
+    /// Whether the replica's service was started with `--more-samplers on` (Python's
+    /// `Service.more_samplers`, service_core.py:326): `require_more_samplers`
+    /// (service_load.py:334-338) refuses a request that sets a sampler the flag did not turn
+    /// on. A unit the seam cannot ask reads as off — exactly a server started without the flag.
+    fn more_samplers(&self) -> bool {
+        false
+    }
     /// The requests on the replica with no token yet: reading their prompt, or waiting for the
     /// engine's one read (Python's `_reading`: the count under `status_lock` of live requests
     /// that are busy with no first token).
