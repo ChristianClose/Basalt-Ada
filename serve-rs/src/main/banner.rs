@@ -81,6 +81,10 @@ pub(crate) struct ModelServiceFlags {
     pub(crate) thinking_max_codeblocks: i64,
     /// server.py:486 `svc.force_call_on_reopen = a.force_call_on_reopen`.
     pub(crate) force_call_on_reopen: bool,
+    /// server.py:715-716: announcer slot-table inputs.
+    pub(crate) kv_pool: String,
+    pub(crate) max_running: Option<i64>,
+    pub(crate) max_running_cards: bool,
 }
 
 /// `model_service_flags` over one model's namespace. `has_grammar` is the engine-flag probe's
@@ -134,6 +138,20 @@ pub(crate) fn model_service_flags(args: &config::Namespace, has_grammar: bool) -
             .get("force_call_on_reopen")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        kv_pool: args
+            .get("kv_pool")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("elastic")
+            .to_string(),
+        max_running: args
+            .get("max_running")
+            .and_then(Value::as_i64)
+            .filter(|n| *n > 0),
+        max_running_cards: args
+            .get("max_running_cards")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty()),
     }
 }
 
@@ -411,6 +429,126 @@ where
     core.cost_output_per_million = pricing.cost_out;
     core.cost_cache_write_per_million = pricing.cost_cache_write;
     core.cost_cache_hit_per_million = pricing.cost_cache_hit;
+}
+
+/// server.py:82-93: warn when less than 6 GiB of host RAM remains beside the expert arena.
+pub(crate) fn warn_tight_ram_with_total(arena_mib: Option<i64>, total_mib: Option<i64>) {
+    let (Some(arena), Some(total)) = (arena_mib, total_mib) else {
+        return;
+    };
+    if arena <= 0 || total <= 0 {
+        return;
+    }
+    let total_gib = total as f64 / 1024.0;
+    let left_gib = total_gib - arena as f64 / 1024.0;
+    if left_gib < 6.0 {
+        println!(
+            "{}",
+            console::tagged(
+                "warning",
+                &format!("low RAM: {left_gib:.1} of {total_gib:.0} GB left after experts")
+            )
+        );
+    }
+}
+
+/// server.py:286-290: rewrite non-pool engine args to match the engine's `--gpu-plan` answer:
+/// strip raw `--gpu`/`--gpu-mode`/`--gpu-share`, append `--gpu 0,1,...` (`0..cards.len()`), and
+/// append `--gpu-mode`/`--gpu-share` when set.
+pub(crate) fn non_pool_gpu_args(
+    args: &[String],
+    plan: &Value,
+    gpu_mode: &Value,
+    gpu_share: &Value,
+) -> Vec<String> {
+    let mut out = gpu_pool::strip_gpu_flags(args);
+    let n_cards = plan
+        .get("cards")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if n_cards > 0 {
+        let mapped: Vec<String> = (0..n_cards).map(|i| i.to_string()).collect();
+        out.push("--gpu".to_string());
+        out.push(mapped.join(","));
+    }
+    for (flag, val) in [
+        ("--gpu-mode", vision::gpu_text(gpu_mode)),
+        ("--gpu-share", vision::gpu_text(gpu_share)),
+    ] {
+        if !val.is_empty() {
+            out.push(flag.to_string());
+            out.push(val);
+        }
+    }
+    out
+}
+
+/// server.py:704-727: post-weights-load announcer printing the RAM warning (once), slot table
+/// (once, when batched), weights line (every load), and encoder video capability (once).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_announcer(
+    model_name: String,
+    multi: bool,
+    mock_engine: bool,
+    kv_pool: String,
+    requested: Option<i64>,
+    has_video_pad: bool,
+    engine: Arc<dyn service_core::EngineFacts>,
+    vision: Option<Arc<std::sync::Mutex<vision::Vision>>>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    let first_load = std::sync::atomic::AtomicBool::new(true);
+    let said_video = std::sync::atomic::AtomicBool::new(false);
+    Arc::new(move || {
+        if first_load.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            if !mock_engine {
+                let arena = engine
+                    .info()
+                    .and_then(|info| info.get("arena_mib").cloned())
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    });
+                warn_tight_ram_with_total(
+                    arena,
+                    service_sleep::meminfo_mib("MemTotal").map(|m| m as i64),
+                );
+            }
+            let batch = engine.batch() as i64;
+            if batch > 0 {
+                let line = config::slots_text(batch, engine.max_context() as i64, &kv_pool, requested);
+                println!("{}", console::tagged("slots", &format!("{line}, others queue")));
+            }
+        }
+        let who = if multi {
+            format!(" {model_name}")
+        } else {
+            String::new()
+        };
+        let images = if vision.is_some() { "on" } else { "off" };
+        println!(
+            "{}",
+            console::tagged(
+                "weights",
+                &format!("loaded{who}, ctx={} images={images}", engine.max_context())
+            )
+        );
+        if let Some(v) = &vision {
+            if !said_video.load(std::sync::atomic::Ordering::Relaxed) {
+                let video = v.lock().unwrap_or_else(|e| e.into_inner()).video_state();
+                if let Some(video) = video.filter(|s| !s.is_empty()) {
+                    if !said_video.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let (state, why) = video.split_once(' ').unwrap_or((&video, ""));
+                        let msg = if has_video_pad {
+                            format!("{state}, {why}")
+                        } else {
+                            "off, this model reads no video".to_string()
+                        };
+                        println!("{}", console::tagged("video", &msg));
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// server.py:644: `shared.session_headers = tuple(h.strip().lower() for h in

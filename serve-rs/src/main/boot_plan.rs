@@ -119,6 +119,7 @@ pub(crate) fn plan_model_boot(
         let mut plan_devices: Option<Value> = None;
         let mut plan_smi: Option<Vec<i64>> = None;
         let mut plan_notes: Vec<String> = Vec::new();
+        let mut non_pool_plan: Option<(Value, Value, Value)> = None;
         let pool_specs: Vec<gpu_pool::ReplicaSpec> =
             if pool_modes.get(index).copied().unwrap_or(false) && !mock_engine {
                 let gpu_value = gpu_values.get(index).cloned().unwrap_or(Value::Null);
@@ -235,6 +236,7 @@ pub(crate) fn plan_model_boot(
                             // server.py:278-281: the plan's notes and warning stage as the
                             // model's start lines, ahead of its skipped-flag lines.
                             plan_notes = plan_note_lines(&plan);
+                            non_pool_plan = Some((plan, mode, share));
                         }
                         Err(e) => {
                             eprintln!(
@@ -358,7 +360,7 @@ pub(crate) fn plan_model_boot(
             );
             more_samplers = false;
         }
-        let mut args = args; // moved into the engine jobs below; the pool's replicas carry their own words
+        let args = args; // moved into the engine jobs below; the pool's replicas carry their own words
         // Python's server.py:438-441: `--gbnf-grammar on` on an engine without --grammar is a
         // warning too — a grammar request gets a 400. The same `!grammar_engine` reading as the
         // grammar warning above.
@@ -384,12 +386,22 @@ pub(crate) fn plan_model_boot(
             Option<(Value, Vec<i64>)>,
         )> = Vec::new();
         if pool_specs.is_empty() {
+            let mut job_args = match non_pool_plan {
+                Some((plan, mode, share)) => non_pool_gpu_args(&args, &plan, &mode, &share),
+                None => args,
+            };
             if more_samplers {
                 // server.py:436-437: the engine's own switch, appended to its words.
-                args.push("--more-samplers".to_string());
-                args.push("on".to_string());
+                job_args.push("--more-samplers".to_string());
+                job_args.push("on".to_string());
             }
-            jobs.push((args, None, None, None));
+            let job_env = plan_devices.as_ref().map(|devices| {
+                vision::child_env(
+                    &json!({ "gpu": devices }),
+                    &std::collections::BTreeMap::new(),
+                )
+            });
+            jobs.push((job_args, None, job_env, None));
         } else {
             for spec in &pool_specs {
                 let mut job_args = spec.args.clone();

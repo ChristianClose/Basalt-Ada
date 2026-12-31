@@ -187,6 +187,30 @@ pub(crate) async fn start_and_register_model(
                     core.load_totals(Some(&pricing_cli));
                 }
                 }
+                // server.py:704-727, :800: attach post-weights-load announcer (slot table once,
+                // RAM warning once, weights line every load, video state once).
+                let has_video_pad = !core.dialect.video_pad().is_empty();
+                let (kv_pool, requested) = match &flags {
+                    Some(f) => (
+                        f.kv_pool.clone(),
+                        if f.max_running_cards { None } else { f.max_running },
+                    ),
+                    None => ("elastic".to_string(), None),
+                };
+                let announcer = make_announcer(
+                    model.model_name.clone(),
+                    multi,
+                    mock_engine,
+                    kv_pool,
+                    requested,
+                    has_video_pad,
+                    Arc::clone(&core.engine),
+                    core.vision.clone(),
+                );
+                core.on_loaded = Some(Arc::clone(&announcer));
+                if !lazy {
+                    announcer();
+                }
                 // server.py:823-824 with open_when_ready (:103-120): `--open` opens the page
                 // after the first model's weights land — once, chained over whatever on_loaded
                 // already is. A mock or lazy start has no load under way and opens at once

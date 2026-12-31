@@ -405,7 +405,6 @@ pub fn model_line(name: &str, width: usize, items: &[String]) -> String {
 
 /// Python's `config.slots_text`: the startup slot line — the slots and the context each one can reach (the KV pool) or
 /// holds (`--kv-pool full`). `requested` appends a note when it asked for more slots than there are.
-#[allow(dead_code)] // staged: the server's startup banner prints the slot line with this.
 pub fn slots_text(slots: i64, per_slot: i64, kv_pool: &str, requested: Option<i64>) -> String {
     let reach = if kv_pool == "full" { "" } else { "up to " };
     let mut line = format!("slots {slots} \u{d7} {reach}{per_slot} ctx");

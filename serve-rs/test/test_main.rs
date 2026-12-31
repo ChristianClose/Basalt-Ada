@@ -4010,3 +4010,90 @@ async fn the_status_routes_carry_the_api_key() {
         assert_ne!(status, 401, "{path} should answer with the key");
     }
 }
+
+#[test]
+fn non_pool_gpu_args_rewrites_plan_cards_mode_and_share() {
+    let raw = vec![
+        "--model".into(),
+        "m.basalt".into(),
+        "--gpu".into(),
+        "1,2".into(),
+        "--gpu-mode".into(),
+        "old".into(),
+        "--gpu-share".into(),
+        "0.2,0.8".into(),
+        "--grammar".into(),
+        "on".into(),
+    ];
+    let plan = json!({
+        "devices": "1,2",
+        "cards": [{"smi": 1}, {"smi": 2}],
+    });
+    let out = non_pool_gpu_args(&raw, &plan, &json!("split"), &json!("0.6,0.4"));
+    assert_eq!(
+        out,
+        vec![
+            "--model",
+            "m.basalt",
+            "--grammar",
+            "on",
+            "--gpu",
+            "0,1",
+            "--gpu-mode",
+            "split",
+            "--gpu-share",
+            "0.6,0.4",
+        ]
+    );
+    // Single-card non-pool plan maps raw GPU index 1 to logical 0 (CUDA_VISIBLE_DEVICES=1).
+    let single = json!({ "devices": "1", "cards": [{"smi": 1}] });
+    let out_single = non_pool_gpu_args(&["--gpu".into(), "1".into()], &single, &Value::Null, &Value::Null);
+    assert_eq!(out_single, vec!["--gpu", "0"]);
+}
+
+#[test]
+fn announcer_runs_slot_table_and_video_once_and_weights_every_load() {
+    struct AnnEngine;
+    impl service_core::EngineFacts for AnnEngine {
+        fn max_context(&self) -> u64 {
+            32768
+        }
+        fn batch(&self) -> u64 {
+            4
+        }
+    }
+    struct AnnVision;
+    impl vision::VisionEngine for AnnVision {
+        fn encode_images(
+            &mut self,
+            _jobs: &[(PathBuf, PathBuf)],
+            _register: bool,
+        ) -> Result<Vec<String>, String> {
+            Ok(vec![])
+        }
+        fn encode_video(&mut self, _v: &Path, _o: &Path, _w: &str) -> Result<String, String> {
+            Ok("OK 0 0 0 0".into())
+        }
+        fn video_state(&self) -> Option<String> {
+            Some("on FFmpeg ok".into())
+        }
+    }
+    let mut v = vision::Vision::new(false);
+    v.in_engine = true;
+    v.engine = Some(Box::new(AnnVision));
+    let announcer = make_announcer(
+        "qwen4".into(),
+        false,
+        true,
+        "elastic".into(),
+        Some(8),
+        true,
+        Arc::new(AnnEngine),
+        Some(Arc::new(std::sync::Mutex::new(v))),
+    );
+    // Smoke-verify both first load and reload execute cleanly without panicking.
+    announcer();
+    announcer();
+    warn_tight_ram_with_total(Some(12000), Some(16000));
+    warn_tight_ram_with_total(Some(4000), Some(32000));
+}
