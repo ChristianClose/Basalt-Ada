@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,6 +26,16 @@ namespace basalt::core {
 namespace {
 
 constexpr uint64_t kAlign = 4096;
+constexpr uint64_t kQ8_0BlockElems = 32;
+constexpr uint64_t kQ8_0BlockBytes = 34;
+constexpr uint64_t kQ4_0BlockElems = 32;
+constexpr uint64_t kQ4_0BlockBytes = 18;
+constexpr uint64_t kBf16QuantBlockElems = 32;
+constexpr uint64_t kBf16QuantBlockBytes = kBf16QuantBlockElems * sizeof(uint16_t);
+constexpr float kQ8_0MaxQuant = 127.0f;
+constexpr float kQ4_0ScaleDivisor = -8.0f;
+constexpr float kQ4_0RoundBias = 8.5f;
+constexpr int kQ4_0MaxNibble = 15;
 
 uint64_t round_up(uint64_t v) { return (v + kAlign - 1) / kAlign * kAlign; }
 
@@ -65,18 +76,18 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
             }
             break;
         case Conv::Bf16ToQ8_0: {
-            uint16_t h[32];
-            for (uint64_t b = 0; b < n / 64; ++b) {
-                std::memcpy(h, src + b * 64, 64);
-                quantize_bf16_q8_0(h, 32, out + b * 34);
+            uint16_t h[kBf16QuantBlockElems];
+            for (uint64_t b = 0; b < n / kBf16QuantBlockBytes; ++b) {
+                std::memcpy(h, src + b * kBf16QuantBlockBytes, kBf16QuantBlockBytes);
+                quantize_bf16_q8_0(h, kBf16QuantBlockElems, out + b * kQ8_0BlockBytes);
             }
             break;
         }
         case Conv::Bf16ToQ4_0: {
-            uint16_t h[32];
-            for (uint64_t b = 0; b < n / 64; ++b) {
-                std::memcpy(h, src + b * 64, 64);
-                quantize_bf16_q4_0(h, 32, out + b * 18);
+            uint16_t h[kBf16QuantBlockElems];
+            for (uint64_t b = 0; b < n / kBf16QuantBlockBytes; ++b) {
+                std::memcpy(h, src + b * kBf16QuantBlockBytes, kBf16QuantBlockBytes);
+                quantize_bf16_q4_0(h, kBf16QuantBlockElems, out + b * kQ4_0BlockBytes);
             }
             break;
         }
@@ -90,7 +101,7 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::WidenF16:
         case Conv::Bf16ToF32: return 2;
         case Conv::Bf16ToQ8_0:
-        case Conv::Bf16ToQ4_0: return 64;
+        case Conv::Bf16ToQ4_0: return kBf16QuantBlockBytes;
         default: return 1;
     }
 }
@@ -103,48 +114,49 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::ToF16: return in / 2;
         case Conv::WidenF16:
         case Conv::Bf16ToF32: return in * 2;
-        case Conv::Bf16ToQ8_0: return in / 64 * 34;
-        case Conv::Bf16ToQ4_0: return in / 64 * 18;
+        case Conv::Bf16ToQ8_0: return in / kBf16QuantBlockBytes * kQ8_0BlockBytes;
+        case Conv::Bf16ToQ4_0: return in / kBf16QuantBlockBytes * kQ4_0BlockBytes;
         default: return in;
     }
 }
 
 void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
-    for (uint64_t b = 0; b < n / 32; ++b) {
-        float x[32], amax = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            const uint32_t u = (uint32_t) bf16[b * 32 + (uint64_t) i] << 16;
+    for (uint64_t b = 0; b < n / kQ8_0BlockElems; ++b) {
+        float x[kQ8_0BlockElems], amax = 0.0f;
+        for (int i = 0; i < (int) kQ8_0BlockElems; ++i) {
+            const uint32_t u = (uint32_t) bf16[b * kQ8_0BlockElems + (uint64_t) i] << 16;
             std::memcpy(&x[i], &u, 4);
             amax = std::max(amax, std::fabs(x[i]));
         }
-        const float d = amax / 127.0f;
+        const float d = amax / kQ8_0MaxQuant;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        uint8_t* o = blocks + b * 34;
+        uint8_t* o = blocks + b * kQ8_0BlockBytes;
         const uint16_t dh = basalt::kernels::f16_from_f32(d);
         std::memcpy(o, &dh, 2);
-        for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::round(x[i] * id);
+        for (int i = 0; i < (int) kQ8_0BlockElems; ++i) o[2 + i] = (uint8_t) (int8_t) std::round(x[i] * id);
     }
 }
 
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
-    for (uint64_t b = 0; b < n / 32; ++b) {
-        float x[32], amax = 0.0f, m = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            const uint32_t u = (uint32_t) bf16[b * 32 + (uint64_t) i] << 16;
+    for (uint64_t b = 0; b < n / kQ4_0BlockElems; ++b) {
+        float x[kQ4_0BlockElems], amax = 0.0f, m = 0.0f;
+        for (int i = 0; i < (int) kQ4_0BlockElems; ++i) {
+            const uint32_t u = (uint32_t) bf16[b * kQ4_0BlockElems + (uint64_t) i] << 16;
             std::memcpy(&x[i], &u, 4);
             if (amax < std::fabs(x[i])) {
                 amax = std::fabs(x[i]);
                 m = x[i];
             }
         }
-        const float d = m / -8.0f;
+        const float d = m / kQ4_0ScaleDivisor;
         const float id = d != 0.0f ? 1.0f / d : 0.0f;
-        uint8_t* o = blocks + b * 18;
+        uint8_t* o = blocks + b * kQ4_0BlockBytes;
         const uint16_t dh = basalt::kernels::f16_from_f32(d);
         std::memcpy(o, &dh, 2);
-        for (int i = 0; i < 16; ++i) {
-            const int lo = std::min(15, (int) (int8_t) (x[i] * id + 8.5f));
-            const int hi = std::min(15, (int) (int8_t) (x[16 + i] * id + 8.5f));
+        constexpr int kHalfBlock = (int) (kQ4_0BlockElems / 2);
+        for (int i = 0; i < kHalfBlock; ++i) {
+            const int lo = std::min(kQ4_0MaxNibble, (int) (int8_t) (x[i] * id + kQ4_0RoundBias));
+            const int hi = std::min(kQ4_0MaxNibble, (int) (int8_t) (x[kHalfBlock + i] * id + kQ4_0RoundBias));
             o[2 + i] = (uint8_t) (lo | (hi << 4));
         }
     }
@@ -633,8 +645,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         allow_direct = false;
         basalt::log::info("basalt loader",
                           "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
-                          (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
-                          (double) plan_host_bytes / 1073741824.0);
+                          (double) avail_bytes / basalt::units::kBytesPerGiBF, (double) plan_file_bytes / basalt::units::kBytesPerGiBF,
+                          (double) plan_host_bytes / basalt::units::kBytesPerGiBF);
     }
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
@@ -708,7 +720,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (device_tasks == rounds[0].size()) return;   // no RAM reads follow
         host_label(std::min(ram_next.load(), rounds[0].size() - 1));
         basalt::log::info("basalt loader", "the cards' share is read (%.2f GiB in %.1f s); RAM next",
-                          (double) device_bytes / 1073741824.0,
+                          (double) device_bytes / basalt::units::kBytesPerGiBF,
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - run_t0).count());
     };
     // the bar's label in the device sweep: the first card in that order whose share is not yet placed

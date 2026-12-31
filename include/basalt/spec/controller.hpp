@@ -15,6 +15,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::spec {
@@ -47,6 +48,7 @@ struct Choice {
 
 class Controller {
 public:
+    static constexpr std::size_t kLookupBuckets = 4;
     explicit Controller(CostModel cost = {}, double min_gain = 0.05, double ema = 0.05);
 
     /// `lookup_available` tokens the suffix drafter can propose now, from a match of `lookup_match` tokens.
@@ -66,7 +68,7 @@ private:
     CostModel cost_;
     double min_gain_, ema_;
     std::array<double, K_MAX> mtp_p_{};
-    std::array<double, 4> lookup_q_{};
+    std::array<double, kLookupBuckets> lookup_q_{};
 };
 
 }  // namespace basalt::spec

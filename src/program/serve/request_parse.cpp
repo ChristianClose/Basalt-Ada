@@ -104,10 +104,10 @@ Flow Request::parse() {
             else if (key == "think_close_seq") {
                 const char* c = tok.c_str() + eq + 1;
                 req_think_close_seq_n = 0;
-                while (*c != 0 && req_think_close_seq_n < 4) {
+                while (*c != 0 && req_think_close_seq_n < (int) std::size(req_think_close_seq)) {
                     req_think_close_seq[req_think_close_seq_n++] = (int32_t) std::atoi(c);
-                    while (*c != 0 && *c != 44) ++c;   // 44: ,
-                    if (*c == 44) ++c;
+                    while (*c != 0 && *c != ',') ++c;
+                    if (*c == ',') ++c;
                 }
             }
             else if (key == "top_p") req_top_p = fv;

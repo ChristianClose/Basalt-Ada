@@ -14,6 +14,11 @@ constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6
                              8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
 static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
+constexpr double kOffCardShareScale = 2.5;   // maps 0.4+ off-card share onto the full CPU-spilled curve
+constexpr int kMatchBucketShortMax = 6;
+constexpr int kMatchBucketMediumMax = 12;
+constexpr int kMatchBucketLongMax = 24;
+constexpr double kDefaultMtpAccept = 0.7;    // prior per-draft acceptance before any MTP window of that width
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
 // lately move with the ones taken
@@ -38,6 +43,10 @@ constexpr float kChanceEdge[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.9
 constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
+constexpr double kLookupProbeRate = 0.85;   // lookup acceptance rate at which an unmeasured full width is probed
+constexpr int kStabilizeMaxWidth = 4;
+constexpr long kStabilizeMinRound = 8;
+constexpr double kStabilizeHysteresis = 1.015;   // prefer the last measured width when within 1.5%
 // Drafting against plain rounds: the EMA weight of a round, the rounds a phase measures before it is judged, and the
 // plain stretch's length (doubling from the first while drafting keeps losing). Plain rounds are measured again after
 // kPlainStale rounds unless drafting returns kPlainSure times their rate.
@@ -52,7 +61,7 @@ constexpr double kPlainSure = 1.5;
 
 DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width) {
-    const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
+    const double w = std::clamp(off_card_share * kOffCardShareScale, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
     for (int t = 2; t <= kMaxT; ++t) {
@@ -62,7 +71,7 @@ DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_s
 }
 
 int DraftPolicy::bucket(int match) {
-    return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
+    return match < kMatchBucketShortMax ? 0 : match < kMatchBucketMediumMax ? 1 : match < kMatchBucketLongMax ? 2 : 3;
 }
 
 // measured fewer than kProbes times since it was new, or not for a long while
@@ -132,7 +141,7 @@ double DraftPolicy::cost_ms(int t) const {
 
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
-    return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
+    return 1.0 + kDefaultMtpAccept * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
@@ -183,7 +192,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
+    if (t_full > p.t && unmeasured(t_full) && q >= kLookupProbeRate) {
         p.lookup = true;
         p.t = t_full;
     }
@@ -195,7 +204,8 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
 // early-stop bound, but keep lookup comparisons and reported timing estimates unbiased.
 double DraftPolicy::neural_rate(int t, double expected) const {
     const double rate = expected / cost_ms(t);
-    return stabilize_width_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
+    return stabilize_width_ && t <= kStabilizeMaxWidth && round_ >= kStabilizeMinRound && seen_[t] == round_
+        ? rate * kStabilizeHysteresis : rate;
 }
 
 int DraftPolicy::window(const float* chance, int n) const {

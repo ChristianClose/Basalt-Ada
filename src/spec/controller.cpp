@@ -5,6 +5,13 @@
 
 namespace basalt::spec {
 
+namespace {
+
+constexpr double kInitialMtpAcceptance = 0.86;
+constexpr std::array<double, Controller::kLookupBuckets> kInitialLookupAcceptance = {0.35, 0.6, 0.8, 0.92};
+
+}  // namespace
+
 double CostModel::step_ms(int k, bool mtp) const {
     const int n = std::clamp(k + 1, 1, K_MAX + 1);
     const double dense = dense_ms * dense_ratio[n - 1];
@@ -18,10 +25,9 @@ double CostModel::step_ms(int k, bool mtp) const {
 }
 
 Controller::Controller(CostModel cost, double min_gain, double ema) : cost_(cost), min_gain_(min_gain), ema_(ema) {
-    // Priors: MTP per-position acceptance (0.86 per draft); lookup acceptance by
-    // match length. Both are then learned per session.
-    mtp_p_.fill(0.86);
-    lookup_q_ = {0.35, 0.6, 0.8, 0.92};
+    // Priors: MTP per-position acceptance; lookup acceptance by match length. Both are then learned per session.
+    mtp_p_.fill(kInitialMtpAcceptance);
+    lookup_q_ = kInitialLookupAcceptance;
 }
 
 double Controller::expected(const double* p, int k, bool same) {

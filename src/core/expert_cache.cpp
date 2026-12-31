@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -14,6 +15,14 @@
 #include <cstring>
 
 namespace basalt::core {
+
+namespace {
+
+constexpr uint32_t kProfileVersion = 1u;
+constexpr size_t kProfileHeaderWords = 5;
+constexpr int64_t kProfileMaxDim = std::numeric_limits<uint16_t>::max();
+
+}  // namespace
 
 bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err) {
@@ -30,7 +39,7 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         return false;
     }
     size_t at = 0;
-    uint32_t hdr[5] = {0, 0, 0, 0, 0};
+    uint32_t hdr[kProfileHeaderWords] = {};
     if (raw_file.size() - at < sizeof hdr) {
         err = "read_expert_profile: " + path + " is too short to hold a header";
         return false;
@@ -121,7 +130,7 @@ std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, 
 
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                           const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err) {
-    if (n_layers <= 0 || n_expert <= 0 || n_layers > 65535 || n_expert > 65535) {
+    if (n_layers <= 0 || n_expert <= 0 || n_layers > kProfileMaxDim || n_expert > kProfileMaxDim) {
         err = "write_expert_profile: the model's layout does not fit the format";
         return false;
     }
@@ -143,8 +152,8 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         pairs.push_back((uint16_t) l);
         pairs.push_back((uint16_t) e);
     }
-    const uint32_t hdr[5] = {1u, (uint32_t) n_layers, (uint32_t) n_expert, (uint32_t) ranked.size(),
-                             (uint32_t) ranked.size()};
+    const uint32_t hdr[kProfileHeaderWords] = {kProfileVersion, (uint32_t) n_layers, (uint32_t) n_expert,
+                                               (uint32_t) ranked.size(), (uint32_t) ranked.size()};
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (f == nullptr) {
@@ -152,7 +161,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         return false;
     }
     // the format is little-endian: so is every machine this engine runs on
-    bool ok = std::fwrite(hdr, 4, 5, f) == 5 &&
+    bool ok = std::fwrite(hdr, sizeof(uint32_t), kProfileHeaderWords, f) == kProfileHeaderWords &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
     ok = (std::fclose(f) == 0) && ok;
@@ -218,7 +227,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
             char buf[200];
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
-                          (double) layout_.size[i] / 1073741824.0);
+                          (double) layout_.size[i] / basalt::units::kBytesPerGiBF);
             err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
             release_segmented();
             return false;
@@ -372,9 +381,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
             std::snprintf(buf, sizeof buf,
                           "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
                           "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
-                          (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
-                          (double) total_b / 1073741824.0);
+                          (long long) n_slots, (long long) blob_bytes, (double) want / basalt::units::kBytesPerGiBF,
+                          (double) free_b / basalt::units::kBytesPerGiBF, (double) (total_b - free_b) / basalt::units::kBytesPerGiBF,
+                          (double) total_b / basalt::units::kBytesPerGiBF);
             err = buf;
             return false;
         }
@@ -386,7 +395,7 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         base_ = nullptr;
         char buf[256];
         std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-                      (double) want / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
+                      (double) want / basalt::units::kBytesPerGiBF, cudaGetErrorString(cudaGetLastError()));
         err = buf;
         return false;
     }

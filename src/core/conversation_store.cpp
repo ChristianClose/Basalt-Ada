@@ -22,6 +22,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,12 @@
 
 namespace basalt::core {
 
+
+namespace {
+
+constexpr int64_t kTempFileMaxAgeSeconds = 3600;   // stale .tmp files older than one hour are removed on open
+
+}  // namespace
 
 // ------------------------------------------------------------------------------------------------ open and index
 
@@ -82,7 +89,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         const std::string path = dir_ + "/" + f.name;
         if (f.name.size() > 4 && f.name.compare(f.name.size() - 4, 4, ".tmp") == 0) {
             // a write cut short an hour ago or more (a newer one may be another process's write in progress)
-            if (now - f.mtime >= 3600) basalt::platform::remove_file(path);
+            if (now - f.mtime >= kTempFileMaxAgeSeconds) basalt::platform::remove_file(path);
             continue;
         }
         if (f.name.size() <= 4 || f.name.compare(f.name.size() - 4, 4, kExt) != 0) continue;
@@ -669,8 +676,8 @@ bool ConversationStore::fits(uint64_t bytes, uint64_t queue_cap) const {
     if (!room) ++refused_volume_;
     if (!room && !full_said_.exchange(true))
         basalt::log::warn("basalt serve", "conversation cache: %s has %.1f GiB free, so conversations are not written "
-                          "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
-                          (double) kSpaceFloor / 1073741824.0);
+                          "to disk until it has room (%.0f GiB kept free)", dir_.c_str(), (double) free_bytes / basalt::units::kBytesPerGiBF,
+                          (double) kSpaceFloor / basalt::units::kBytesPerGiBF);
     else if (room && full_said_.exchange(false))
         basalt::log::info("basalt serve", "conversation cache: %s has room again", dir_.c_str());
     return room;
