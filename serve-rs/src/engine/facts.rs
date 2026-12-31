@@ -111,7 +111,12 @@ impl EngineFacts for Engine {
     /// Python's `Engine.alive` is a plain `proc.poll()`; this is the tokio crossing that stands in.
     fn alive(&self) -> Option<bool> {
         Some(self.block_on_server(|runtime| {
-            runtime.block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) })
+            runtime.block_on(async {
+                matches!(
+                    self.child.lock().await.as_mut().map(Child::try_wait),
+                    Some(Ok(None))
+                )
+            })
         }))
     }
 
@@ -377,7 +382,9 @@ impl EngineFacts for Engine {
     /// Python's `engine.proc.pid`: the engine process's PID, for the sleep's RAM check and the
     /// unload's accounting.
     fn pid(&self) -> Option<u32> {
-        self.block_on_server(|runtime| runtime.block_on(async { self.child.lock().await.id() }))
+        self.block_on_server(|runtime| {
+            runtime.block_on(async { self.child.lock().await.as_ref().and_then(Child::id) })
+        })
     }
 
     /// Python's `engine.held_mib()`: the RAM the engine's process holds besides file-backed pages —
@@ -541,7 +548,8 @@ impl EngineFacts for Engine {
     fn exit_code(&self) -> Option<i64> {
         self.block_on_server(|runtime| {
             runtime.block_on(async {
-                let mut child = self.child.lock().await;
+                let mut guard = self.child.lock().await;
+                let child = guard.as_mut()?;
                 // Python: `proc.wait(timeout=5)` — an already-ended child reads its status at once.
                 match child.try_wait() {
                     Ok(Some(status)) => Some(py_exit_status(&status)),

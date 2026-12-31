@@ -89,7 +89,7 @@ fn sleeper_proc() -> EngineChildProc {
         .spawn()
         .expect("spawn a sleep to stand in for the engine");
     EngineChildProc {
-        child: Arc::new(Mutex::new(child)),
+        child: Arc::new(Mutex::new(Some(child))),
     }
 }
 
@@ -97,7 +97,16 @@ fn sleeper_proc() -> EngineChildProc {
 /// pending kill task can take the lock in between.
 async fn child_exits(proc: &EngineChildProc) -> bool {
     for _ in 0..200 {
-        if proc.child.lock().await.try_wait().expect("poll the child").is_some() {
+        if proc
+            .child
+            .lock()
+            .await
+            .as_mut()
+            .expect("test child present")
+            .try_wait()
+            .expect("poll the child")
+            .is_some()
+        {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -169,9 +178,9 @@ async fn engine_with(info: HashMap<String, String>) -> (Engine, mpsc::Sender<Eng
     let batch = batch_from_info(&info);
     let engine = Engine {
         request_lock: Arc::new(Mutex::new(())),
-        stdin: Arc::new(Mutex::new(stdin)),
-        stdout_rx: Arc::new(Mutex::new(receiver)),
-        child: Arc::new(Mutex::new(child)),
+        stdin: Arc::new(Mutex::new(Some(stdin))),
+        stdout_rx: Arc::new(Mutex::new(Some(receiver))),
+        child: Arc::new(Mutex::new(Some(child))),
         max_context: Arc::new(AtomicU64::new(0)),
         can_stop: Arc::new(AtomicBool::new(false)),
         info: Arc::new(std::sync::Mutex::new(info)),
@@ -283,9 +292,9 @@ async fn the_engine_reports_its_facts_through_the_service_seam() {
         let batch = batch_from_info(&info);
         Engine {
             request_lock: Arc::new(Mutex::new(())),
-            stdin: Arc::new(Mutex::new(stdin)),
-            stdout_rx: Arc::new(Mutex::new(receiver)),
-            child: Arc::new(Mutex::new(child)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            stdout_rx: Arc::new(Mutex::new(Some(receiver))),
+            child: Arc::new(Mutex::new(Some(child))),
             max_context: Arc::new(AtomicU64::new(max_context)),
             can_stop: Arc::new(AtomicBool::new(false)),
             info: Arc::new(std::sync::Mutex::new(info)),
@@ -471,7 +480,7 @@ async fn the_engine_encoder_collects_the_answers() {
             "OK 7 2 2 9".to_string()
         ])
     );
-    let _ = engine.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 #[tokio::test]
@@ -490,7 +499,7 @@ async fn the_engine_encoder_reports_the_refusal() {
             "the image could not be read: the image is corrupt".to_string()
         )
     );
-    let _ = engine.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 #[tokio::test]
@@ -501,14 +510,15 @@ async fn the_engine_hears_the_engine_end() {
         .encode_async("ENC /tmp/a.img /tmp/a.part", 1, "image", 5.0)
         .await;
     assert_eq!(outcome, EncodeOutcome::Died("the engine ended".to_string()));
-    let _ = engine.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 #[tokio::test]
 async fn the_gone_engine_is_not_running() {
     let (engine, _sender) = engine_with(HashMap::new()).await;
     {
-        let mut child = engine.child.lock().await;
+        let mut guard = engine.child.lock().await;
+        let child = guard.as_mut().unwrap();
         let _ = child.start_kill();
         let _ = child.wait().await; // reap, so "not running" is deterministic
     }
@@ -552,7 +562,7 @@ async fn the_engine_encoder_over_a_blocking_thread() {
         .unwrap()
         .unwrap();
     assert_eq!(lines, vec!["OK 3 2 2 5".to_string()]);
-    let _ = engine.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 /// The video path end to end: the `ENCV` command, its single `ENC OK` reply, and the pop that turns
@@ -572,7 +582,7 @@ async fn the_engine_video_encoder_returns_its_one_answer() {
         .unwrap()
         .unwrap();
     assert_eq!(line, "OK 3 3 2 12".to_string());
-    let _ = engine.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 #[tokio::test]
@@ -587,8 +597,8 @@ async fn the_engine_reports_its_media_and_video_capabilities() {
     let (bare, _bare_sender) = engine_with(HashMap::new()).await;
     assert!(!bare.registers_media());
     assert_eq!(bare.video_state(), None);
-    let _ = engine.child.lock().await.start_kill();
-    let _ = bare.child.lock().await.start_kill();
+    let _ = engine.child.lock().await.as_mut().unwrap().start_kill();
+    let _ = bare.child.lock().await.as_mut().unwrap().start_kill();
 }
 
 /// The production `Engine` serves a completion through the `EngineFacts::generate` seam: a real
@@ -1339,8 +1349,8 @@ async fn the_production_engine_unloads_over_its_command_channel() {
     let reaped = start(&reaped_double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None)
         .await
         .expect("the reaped double starts");
-    let _ = reaped.child.lock().await.start_kill();
-    let _ = tokio::time::timeout(QUIT_TIMEOUT, reaped.child.lock().await.wait()).await;
+    let _ = reaped.child.lock().await.as_mut().unwrap().start_kill();
+    let _ = tokio::time::timeout(QUIT_TIMEOUT, reaped.child.lock().await.as_mut().unwrap().wait()).await;
     EngineFacts::reap(&reaped).expect("the ended engine's child is reaped");
     assert!(!EngineFacts::unloaded(&reaped), "the reap is not an unload");
     EngineFacts::close(&reaped).expect("the reaped engine's close is a no-op");
@@ -2440,5 +2450,30 @@ while True:
         assert_eq!(pgid, pid, "engine spawns in its own process group via lifeline");
     }
 
+    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unloaded_engine_spawns_nothing_until_restart() {
+    let double = control_double();
+    let engine = unloaded(&double, &[], None, None, Arc::new(crate::logbuf::LogBuffer::new()), None);
+    assert!(!engine.alive().await);
+    assert_eq!(EngineFacts::alive(&engine), Some(false));
+    assert!(EngineFacts::unloaded(&engine));
+    assert_eq!(EngineFacts::max_context(&engine), 0);
+    assert_eq!(EngineFacts::known_ctx(&engine), 0);
+    assert_eq!(EngineFacts::pid(&engine), None);
+    // Closing an unloaded engine is a clean no-op.
+    assert!(EngineFacts::close(&engine).is_ok());
+    // First restart (triggered by first request via ensure_loaded) spawns the engine and activates it.
+    let res = tokio::task::spawn_blocking({
+        let e = engine.clone();
+        move || EngineFacts::restart(&e, Some(1))
+    })
+    .await
+    .unwrap();
+    assert!(res.is_ok(), "lazy restart failed: {res:?}");
+    assert!(engine.alive().await);
+    assert!(EngineFacts::max_context(&engine) > 0);
     engine.shutdown().await;
 }

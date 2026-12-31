@@ -26,16 +26,28 @@ pub(crate) async fn start_and_register_model(
             Vec::new();
         tracing::info!("starting engine for {} …", model.model_name);
         for (job_index, (job_args, job_log, job_env, job_gpu)) in jobs.into_iter().enumerate() {
-        match engine::start(
-            &engine_bin,
-            &job_args,
-            Some(&config_dir),
-            job_log.as_deref(),
-            logs.clone(),
-            job_env.as_ref(),
-        )
-        .await
-        {
+        let start_res = if lazy && !mock_engine {
+            tracing::info!("{} registered unloaded (--lazy); first request loads it", model.model_name);
+            Ok(engine::unloaded(
+                &engine_bin,
+                &job_args,
+                Some(&config_dir),
+                job_log.as_deref(),
+                logs.clone(),
+                job_env.as_ref(),
+            ))
+        } else {
+            engine::start(
+                &engine_bin,
+                &job_args,
+                Some(&config_dir),
+                job_log.as_deref(),
+                logs.clone(),
+                job_env.as_ref(),
+            )
+            .await
+        };
+        match start_res {
             Ok(eng) => {
                 tracing::info!(
                     "{} ready: context {} (can_stop {})",

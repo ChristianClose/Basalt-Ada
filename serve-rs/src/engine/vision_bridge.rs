@@ -24,13 +24,19 @@ use super::*;
 impl Engine {
     /// Whether the engine process is still running (Python's `Engine.alive`).
     pub async fn alive(&self) -> bool {
-        matches!(self.child.lock().await.try_wait(), Ok(None))
+        matches!(
+            self.child.lock().await.as_mut().map(Child::try_wait),
+            Some(Ok(None))
+        )
     }
 
     /// One control line to the engine (Python's `EngineControl._send`): the whole line plus its newline in
     /// one write. A broken pipe here is the engine being gone.
     pub(super) async fn send_command(&self, text: &str) -> Result<(), String> {
-        let mut stdin = self.stdin.lock().await;
+        let mut guard = self.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            return Err("the engine is not running".to_string());
+        };
         let payload = format!("{text}\n");
         if let Err(error) = stdin.write_all(payload.as_bytes()).await {
             return Err(format!("could not write the command to the engine: {error}"));
@@ -47,30 +53,32 @@ impl Engine {
     /// stream half-read.
     pub(super) async fn retire(&self, why: &str) {
         self.ended.store(true, Ordering::SeqCst);
-        let mut child = self.child.lock().await;
-        if matches!(child.try_wait(), Ok(None)) {
-            // Python: `not self.silent_note` — a death note already recorded stands.
-            {
-                let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
-                if note.is_none() {
-                    *note = Some(format!("{why}; the engine was retired"));
+        let mut guard = self.child.lock().await;
+        if let Some(child) = guard.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                // Python: `not self.silent_note` — a death note already recorded stands.
+                {
+                    let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
+                    if note.is_none() {
+                        *note = Some(format!("{why}; the engine was retired"));
+                    }
                 }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
             }
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
         }
     }
 
     /// The child's PID without the runtime crossing the sync `pid()` carries — for the lifecycle
     /// exchanges that already run inside a `block_on`.
     pub(super) async fn child_pid(&self) -> Option<u32> {
-        self.child.lock().await.id()
+        self.child.lock().await.as_ref().and_then(Child::id)
     }
 
     /// One signal to the child (Python's `proc.terminate()` / `proc.kill()`). A child already gone
     /// reads the signal as a no-op, as Python's `except OSError: pass` guard does.
     pub(super) async fn signal_child(&self, signal: libc::c_int) {
-        if let Some(pid) = self.child.lock().await.id() {
+        if let Some(pid) = self.child.lock().await.as_ref().and_then(Child::id) {
             unsafe { libc::kill(pid as i32, signal) };
         }
     }
@@ -78,7 +86,10 @@ impl Engine {
     /// Wait up to `budget` for the child to exit; the result is Python's `proc.poll() is not None`
     /// after the wait — true when the child exited (or had).
     pub(super) async fn wait_exited(&self, budget: Duration) -> bool {
-        let mut child = self.child.lock().await;
+        let mut guard = self.child.lock().await;
+        let Some(child) = guard.as_mut() else {
+            return true;
+        };
         match tokio::time::timeout(budget, child.wait()).await {
             Ok(_) => true,
             Err(_) => false,
@@ -107,7 +118,10 @@ impl Engine {
             let _ = self.wait_exited(QUIT_TIMEOUT).await;
         }
         // Python: `exited = proc.poll() is not None` — an engine that already ended skips the QUIT.
-        if !matches!(self.child.lock().await.try_wait(), Ok(None)) {
+        if !matches!(
+            self.child.lock().await.as_mut().map(Child::try_wait),
+            Some(Ok(None))
+        ) {
             self.ended.store(true, Ordering::SeqCst);
             return Ok(());
         }
@@ -115,10 +129,15 @@ impl Engine {
         // `proc.wait(timeout=self.quit_s)` — the engine must see EOF before shutdown. A pipe that
         // will not take the QUIT is the engine being gone: the except path terminates it.
         let pipe_broke = {
-            let mut stdin = self.stdin.lock().await;
-            stdin.write_all(QUIT_COMMAND.as_bytes()).await.is_err()
-                || stdin.flush().await.is_err()
-                || stdin.shutdown().await.is_err()
+            let mut guard = self.stdin.lock().await;
+            match guard.as_mut() {
+                Some(stdin) => {
+                    stdin.write_all(QUIT_COMMAND.as_bytes()).await.is_err()
+                        || stdin.flush().await.is_err()
+                        || stdin.shutdown().await.is_err()
+                }
+                None => true,
+            }
         };
         // Python: `except (OSError, ValueError, TimeoutExpired): proc.terminate();
         //         proc.wait(timeout=20)` — an engine that ignores QUIT is terminated first;
@@ -137,9 +156,14 @@ impl Engine {
         //          self.ended = True; progress/last/conversation reset`. The run's queues and the
         // progress figures land with the line routing and the live progress reads; `proc = None`
         // is this engine's `ended` flag — a closed engine answers no further command.
-        let exited = !matches!(self.child.lock().await.try_wait(), Ok(None));
+        let exited = !matches!(
+            self.child.lock().await.as_mut().map(Child::try_wait),
+            Some(Ok(None))
+        );
         if exited {
             self.ended.store(true, Ordering::SeqCst);
+            *self.stdin.lock().await = None;
+            *self.stdout_rx.lock().await = None;
         }
         // Python: `if not exited and self.proc is proc:
         //          raise EngineStuck("the engine is still releasing GPU/RAM; ...")`.
@@ -172,7 +196,10 @@ impl Engine {
         let deadline = monotonic_secs() + timeout;
         let mut got: Vec<String> = Vec::with_capacity(replies);
         // This encode owns the reply stream for its whole duration, as a request's read loop does.
-        let mut stdout_rx = self.stdout_rx.lock().await;
+        let mut guard = self.stdout_rx.lock().await;
+        let Some(stdout_rx) = guard.as_mut() else {
+            return EncodeOutcome::Died("the engine is not running".to_string());
+        };
         while got.len() < replies {
             let wait = (deadline - monotonic_secs()).max(ENC_WAIT_FLOOR_S);
             let line = match tokio::time::timeout(Duration::from_secs_f64(wait), stdout_rx.recv())
@@ -272,7 +299,11 @@ pub(super) async fn run_request(engine: &Engine, payload: &str, sender: mpsc::Un
     let _request_guard = engine.request_lock.lock().await;
 
     {
-        let mut stdin = engine.stdin.lock().await;
+        let mut guard = engine.stdin.lock().await;
+        let Some(stdin) = guard.as_mut() else {
+            let _ = sender.send(GenEvent::Err("the engine is not running".to_string()));
+            return;
+        };
         if let Err(error) = stdin.write_all(payload.as_bytes()).await {
             let _ = sender.send(GenEvent::Err(format!(
                 "could not write the request to the engine: {error}"
@@ -355,7 +386,11 @@ pub(super) async fn run_request(engine: &Engine, payload: &str, sender: mpsc::Un
 
     // A solo engine: no lifetime reader, so this request reads the engine's stdout directly.
     // This request already holds `request_lock`, so nothing else reads the engine's stdout.
-    let mut stdout_rx = engine.stdout_rx.lock().await;
+    let mut guard = engine.stdout_rx.lock().await;
+    let Some(stdout_rx) = guard.as_mut() else {
+        let _ = sender.send(GenEvent::Err("the engine is not running".to_string()));
+        return;
+    };
     // Set once the client leaves mid-generation: STOP the engine and drain it to DONE instead of
     // abandoning the generation (Python's `gen.close()`), so the next request does not have to
     // wait for the tokens nobody is reading anymore.

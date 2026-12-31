@@ -71,11 +71,23 @@ pub(super) fn logit_bias_from(value: &Value) -> Option<BTreeMap<i64, f64>> {
 /// then publishes the EOF sentinel to every queue, as `run_reader`'s `finally` does. INFO/READY/VIDEO
 /// are start-up lines and do not appear mid-request.
 pub(super) async fn feed_run_stdout(
-    stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
+    stdout_rx: Arc<Mutex<Option<mpsc::Receiver<EngineLine>>>>,
     run: Arc<EngineRun>,
     console: Arc<ConsoleLines>,
 ) {
-    let mut receiver = stdout_rx.lock().await;
+    let mut guard = stdout_rx.lock().await;
+    let Some(receiver) = guard.as_mut() else {
+        run.state().lock().unwrap_or_else(|e| e.into_inner()).finish(None);
+        let queues = run.queues();
+        queues.lines.put_eof();
+        queues.prompt_q.put_eof();
+        queues.trace_q.put_eof();
+        queues.cache_q.put_eof();
+        for queue in &queues.slot_q {
+            queue.put_eof();
+        }
+        return;
+    };
     let batch = run.queues().slot_q.len();
     let mut last_line: Option<String> = None;
     loop {
@@ -154,11 +166,23 @@ pub(super) async fn feed_run_stdout(
 /// then publishes the EOF sentinel to every queue. Python's reader thread (`process.py`'s
 /// `start_reader`) plays this role on a batched engine, for the life of the process.
 pub(super) async fn feed_run_batched(
-    stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
+    stdout_rx: Arc<Mutex<Option<mpsc::Receiver<EngineLine>>>>,
     run: Arc<EngineRun>,
     console: Arc<ConsoleLines>,
 ) {
-    let mut receiver = stdout_rx.lock().await;
+    let mut guard = stdout_rx.lock().await;
+    let Some(receiver) = guard.as_mut() else {
+        run.state().lock().unwrap_or_else(|e| e.into_inner()).finish(None);
+        let queues = run.queues();
+        queues.lines.put_eof();
+        queues.prompt_q.put_eof();
+        queues.trace_q.put_eof();
+        queues.cache_q.put_eof();
+        for queue in &queues.slot_q {
+            queue.put_eof();
+        }
+        return;
+    };
     let batch = run.queues().slot_q.len();
     let mut last_line: Option<String> = None;
     loop {

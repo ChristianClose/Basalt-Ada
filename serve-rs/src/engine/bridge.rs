@@ -318,9 +318,9 @@ pub async fn start(
     let batch = batch_from_info(&info);
     Ok(Engine {
         request_lock: Arc::new(Mutex::new(())),
-        stdin: Arc::new(Mutex::new(stdin)),
-        stdout_rx: Arc::new(Mutex::new(receiver)),
-        child: Arc::new(Mutex::new(child)),
+        stdin: Arc::new(Mutex::new(Some(stdin))),
+        stdout_rx: Arc::new(Mutex::new(Some(receiver))),
+        child: Arc::new(Mutex::new(Some(child))),
         max_context: Arc::new(AtomicU64::new(max_context)),
         can_stop: Arc::new(AtomicBool::new(can_stop)),
         info: Arc::new(std::sync::Mutex::new(info)),
@@ -353,6 +353,55 @@ pub async fn start(
         shared_run: Arc::new(std::sync::Mutex::new(None)),
         rt: Arc::new(tokio::runtime::Handle::current()),
     })
+}
+
+/// Construct an unloaded `Engine` for `--lazy` startup: spawns no process, holds no VRAM or pipe
+/// fds, and starts on the first request via `ensure_loaded` -> `restart()`.
+pub fn unloaded(
+    engine_bin: &Path,
+    args: &[String],
+    cwd: Option<&Path>,
+    log: Option<&Path>,
+    logs: Arc<crate::logbuf::LogBuffer>,
+    env: Option<&BTreeMap<String, String>>,
+) -> Engine {
+    Engine {
+        request_lock: Arc::new(Mutex::new(())),
+        stdin: Arc::new(Mutex::new(None)),
+        stdout_rx: Arc::new(Mutex::new(None)),
+        child: Arc::new(Mutex::new(None)),
+        max_context: Arc::new(AtomicU64::new(0)),
+        can_stop: Arc::new(AtomicBool::new(false)),
+        info: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        known_ctx: Arc::new(AtomicU64::new(0)),
+        spawn: Arc::new(SpawnConfig {
+            engine_bin: engine_bin.to_path_buf(),
+            args: args.to_vec(),
+            cwd: cwd.map(PathBuf::from),
+            log: log.map(PathBuf::from),
+            env: env.cloned(),
+        }),
+        logs,
+        sleep_lock: Arc::new(std::sync::Mutex::new(())),
+        asleep: Arc::new(AtomicBool::new(false)),
+        parked: Arc::new(std::sync::Mutex::new(None)),
+        restore_s: Arc::new(AtomicU64::new(0.0f64.to_bits())),
+        silent_note: Arc::new(std::sync::Mutex::new(None)),
+        ended: Arc::new(AtomicBool::new(true)),
+        unloaded: Arc::new(AtomicBool::new(true)),
+        run_figs: Arc::new(std::sync::Mutex::new(RunFigures::default())),
+        load_status: Arc::new(std::sync::Mutex::new(Map::new())),
+        restart_retry_s: Arc::new(AtomicU64::new(RESTART_RETRY_S.to_bits())),
+        gen: Arc::new(AtomicU64::new(0)),
+        console: Arc::new(ConsoleLines::new()),
+        slots: Arc::new(std::sync::Mutex::new(SlotState::new(0, 1))),
+        slots_cv: Arc::new(Condvar::new()),
+        ctl: Arc::new(Ctl::new()),
+        prompt_lock: Arc::new(std::sync::Mutex::new(())),
+        slot_drafts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        shared_run: Arc::new(std::sync::Mutex::new(None)),
+        rt: Arc::new(tokio::runtime::Handle::current()),
+    }
 }
 
 /// Drain the engine's stderr into the log ring as `eng`, one `logs.add` per line, until the pipe
@@ -416,20 +465,26 @@ impl Engine {
     /// Takes only the stdin lock, so it reaches the engine even while a generation holds the read loop.
     #[allow(dead_code)] // old direct-engine path, replaced by the prepare/run seams; regression tests still exercise it.
     pub async fn stop(&self) {
-        let mut stdin = self.stdin.lock().await;
-        let _ = stdin.write_all(STOP_COMMAND.as_bytes()).await;
-        let _ = stdin.flush().await;
+        let mut guard = self.stdin.lock().await;
+        if let Some(stdin) = guard.as_mut() {
+            let _ = stdin.write_all(STOP_COMMAND.as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
     }
 
     /// Ask the engine to end, then leave it to be reaped. Best-effort; used on shutdown.
     #[allow(dead_code)] // staged: the server-exit lifecycle calls this once the handler's shutdown path is wired.
     pub async fn shutdown(&self) {
         {
-            let mut stdin = self.stdin.lock().await;
-            let _ = stdin.write_all(QUIT_COMMAND.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+            let mut guard = self.stdin.lock().await;
+            if let Some(stdin) = guard.as_mut() {
+                let _ = stdin.write_all(QUIT_COMMAND.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
         }
-        let mut child = self.child.lock().await;
-        let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+        let mut guard = self.child.lock().await;
+        if let Some(child) = guard.as_mut() {
+            let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+        }
     }
 }

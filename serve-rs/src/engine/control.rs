@@ -58,7 +58,10 @@ impl Engine {
             let _request_guard = runtime.block_on(self.request_lock.lock());
             runtime.block_on(async {
                 // Python: `if not self.alive(): raise EngineDied("the engine is not running")`.
-                if !matches!(self.child.lock().await.try_wait(), Ok(None)) {
+                if !matches!(
+                    self.child.lock().await.as_mut().map(Child::try_wait),
+                    Some(Ok(None))
+                ) {
                     return Err(ControlFailure::Engine(ServerFailure::EngineDied(
                         "the engine is not running".to_string(),
                     )));
@@ -66,11 +69,17 @@ impl Engine {
                 // Python's `_send`: the whole line plus its newline in one write. A broken pipe is the
                 // engine being gone, which `_vram_command` retires and re-raises.
                 {
-                    let mut stdin = self.stdin.lock().await;
+                    let mut guard = self.stdin.lock().await;
                     let payload = format!("{command}\n");
-                    if stdin.write_all(payload.as_bytes()).await.is_err()
-                        || stdin.flush().await.is_err()
-                    {
+                    let broke = match guard.as_mut() {
+                        Some(stdin) => {
+                            stdin.write_all(payload.as_bytes()).await.is_err()
+                                || stdin.flush().await.is_err()
+                        }
+                        None => true,
+                    };
+                    if broke {
+                        drop(guard);
                         self.retire(&format!("the {what} command failed")).await;
                         return Err(ControlFailure::Engine(ServerFailure::EngineDied(
                             "the engine is not running".to_string(),
@@ -141,7 +150,12 @@ impl Engine {
                         }
                     }
                 }
-                let mut stdout_rx = self.stdout_rx.lock().await;
+                let mut guard = self.stdout_rx.lock().await;
+                let Some(stdout_rx) = guard.as_mut() else {
+                    return Err(ControlFailure::Engine(ServerFailure::EngineDied(
+                        "the engine ended".to_string(),
+                    )));
+                };
                 let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout_s);
                 loop {
                     let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -204,9 +218,11 @@ impl Engine {
     pub(super) fn kill_silent(&self) {
         self.block_on_server(|runtime| {
             runtime.block_on(async {
-                let mut child = self.child.lock().await;
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+                let mut guard = self.child.lock().await;
+                if let Some(child) = guard.as_mut() {
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+                }
             });
         });
     }

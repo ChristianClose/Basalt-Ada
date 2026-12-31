@@ -187,15 +187,16 @@ impl Engine {
             Err(message) => return Err(StartFailure { message, proc_none: true }),
         };
         {
-            *self.child.lock().await = child;
-            *self.stdin.lock().await = stdin;
-            *self.stdout_rx.lock().await = stdout_rx;
+            *self.child.lock().await = Some(child);
+            *self.stdin.lock().await = Some(stdin);
+            *self.stdout_rx.lock().await = Some(stdout_rx);
         }
 
         // Python's `_wait_ready` (process.py:416): the new engine's start-up lines.
         let (max_context, can_stop, info) = {
-            let mut receiver = self.stdout_rx.lock().await;
-            match wait_for_ready(&mut receiver).await {
+            let mut guard = self.stdout_rx.lock().await;
+            let receiver = guard.as_mut().expect("stdout_rx just installed");
+            match wait_for_ready(receiver).await {
                 Ok(values) => values,
                 Err(message) => {
                     // Python's `_abort_start(kill=True)` (process.py:369/451): the start-up lines
@@ -266,9 +267,11 @@ impl Engine {
         // activation (`start`) does not write it yet — that rides with the batched path, whose
         // console figures the STATS line switches on.
         {
-            let mut stdin = self.stdin.lock().await;
-            let _ = stdin.write_all(b"STATS\n").await;
-            let _ = stdin.flush().await;
+            let mut guard = self.stdin.lock().await;
+            if let Some(stdin) = guard.as_mut() {
+                let _ = stdin.write_all(b"STATS\n").await;
+                let _ = stdin.flush().await;
+            }
         }
         Ok(())
     }
@@ -279,9 +282,11 @@ impl Engine {
     /// port; this engine's lifetime reader ends when the child's pipe closes.
     pub(super) async fn abort_start(&self) {
         self.ended.store(true, Ordering::SeqCst);
-        let mut child = self.child.lock().await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(ABORT_START_TIMEOUT, child.wait()).await;
+        let mut guard = self.child.lock().await;
+        if let Some(child) = guard.as_mut() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(ABORT_START_TIMEOUT, child.wait()).await;
+        }
     }
 
     /// Python's `_restart` (`process.py:665`): close the engine, then try to start it again — a
@@ -335,12 +340,15 @@ impl Engine {
                     // Python: `self.proc.wait(timeout=60)` — the dead child's exit is waited for,
                     // so the retry does not race the GPU/RAM release.
                     let status = {
-                        let mut child = self.child.lock().await;
-                        match tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait()).await {
-                            Ok(Ok(status)) => Some(status),
-                            // Python: `except (TimeoutExpired, OSError): pass`, then
-                            // `if self.proc.poll() is None: raise EngineStuck(...)`.
-                            _ => None,
+                        let mut guard = self.child.lock().await;
+                        match guard.as_mut() {
+                            Some(child) => match tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait()).await {
+                                Ok(Ok(status)) => Some(status),
+                                // Python: `except (TimeoutExpired, OSError): pass`, then
+                                // `if self.proc.poll() is None: raise EngineStuck(...)`.
+                                _ => None,
+                            },
+                            None => None,
                         }
                     };
                     let Some(status) = status else {

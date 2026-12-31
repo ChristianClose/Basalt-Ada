@@ -100,12 +100,12 @@ pub(super) struct StartFailure {
 pub struct Engine {
     /// Serializes generation requests: the engine produces one completion at a time.
     pub(super) request_lock: Arc<Mutex<()>>,
-    /// The engine's stdin.
-    pub(super) stdin: Arc<Mutex<ChildStdin>>,
-    /// The post-READY engine stdout lines, fed by the lifetime reader task.
-    pub(super) stdout_rx: Arc<Mutex<mpsc::Receiver<EngineLine>>>,
-    /// The child process, for shutdown.
-    pub(super) child: Arc<Mutex<Child>>,
+    /// The engine's stdin (`None` while unloaded before first `--lazy` start).
+    pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// The post-READY engine stdout lines, fed by the lifetime reader task (`None` while unloaded).
+    pub(super) stdout_rx: Arc<Mutex<Option<mpsc::Receiver<EngineLine>>>>,
+    /// The child process, for shutdown (`None` while unloaded).
+    pub(super) child: Arc<Mutex<Option<Child>>>,
     /// The context size the engine reported at READY (Python's `self.max_context`,
     /// `process.py:365`): zeroed before every launch and stated by the new READY. Python's
     /// configured `--max-context` value (`process.py:334`) feeds `configured_ctx`, which the
@@ -292,13 +292,16 @@ impl Engine {
 /// around the async write and flush. The caller is a runtime worker or a blocking thread, as the
 /// vision encoder's seam's is.
 pub(super) struct EngineStdin {
-    pub(super) stdin: Arc<Mutex<ChildStdin>>,
+    pub(super) stdin: Arc<Mutex<Option<ChildStdin>>>,
 }
 
 impl Write for EngineStdin {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         tokio::runtime::Handle::current().block_on(async {
-            let mut stdin = self.stdin.lock().await;
+            let mut guard = self.stdin.lock().await;
+            let Some(stdin) = guard.as_mut() else {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the engine is not running"));
+            };
             stdin.write_all(buf).await?;
             stdin.flush().await?;
             Ok(buf.len())
@@ -316,13 +319,17 @@ impl Write for EngineStdin {
 /// `terminate`/`kill`/`wait` for the rest. `start_kill` ends the child; the engine honours QUIT/STOP
 /// on its own protocol, so this is the server ending a wedged engine, not a normal stop.
 pub(super) struct EngineChildProc {
-    pub(super) child: Arc<Mutex<Child>>,
+    pub(super) child: Arc<Mutex<Option<Child>>>,
 }
 
 impl EngineProc for EngineChildProc {
     fn alive(&self) -> bool {
-        tokio::runtime::Handle::current()
-            .block_on(async { matches!(self.child.lock().await.try_wait(), Ok(None)) })
+        tokio::runtime::Handle::current().block_on(async {
+            matches!(
+                self.child.lock().await.as_mut().map(Child::try_wait),
+                Some(Ok(None))
+            )
+        })
     }
 
     /// Ends the child without ever blocking: `start_kill` is itself non-blocking, so the only thing
@@ -331,13 +338,17 @@ impl EngineProc for EngineChildProc {
     /// where `Handle::block_on` panics with "cannot start a runtime from within a runtime". If the
     /// lock is held (e.g. by a `wait`), the kill is handed to a task that takes it when it frees up.
     fn terminate(&self) {
-        if let Ok(mut child) = self.child.try_lock() {
-            let _ = child.start_kill();
+        if let Ok(mut guard) = self.child.try_lock() {
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+            }
             return;
         }
         let child = Arc::clone(&self.child);
         tokio::runtime::Handle::current().spawn(async move {
-            let _ = child.lock().await.start_kill();
+            if let Some(child) = child.lock().await.as_mut() {
+                let _ = child.start_kill();
+            }
         });
     }
 
@@ -347,7 +358,10 @@ impl EngineProc for EngineChildProc {
 
     fn wait(&self, timeout: Duration) -> bool {
         tokio::runtime::Handle::current().block_on(async {
-            let mut child = self.child.lock().await;
+            let mut guard = self.child.lock().await;
+            let Some(child) = guard.as_mut() else {
+                return true;
+            };
             matches!(tokio::time::timeout(timeout, child.wait()).await, Ok(Ok(_)))
         })
     }
