@@ -270,6 +270,7 @@ int cpu_parity(const char* name, int64_t T, int64_t K, const std::vector<int64_t
     return bad;
 }
 
+#if BASALT_CUDA_CC >= 90
 // The first T in [lo, hi) (step `step`) whose product (K columns, one segment of `rows`, workspace or none) takes
 // `name`'s route on this card, or 0.
 int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64_t K, int64_t rows, size_t ws_bytes) {
@@ -279,6 +280,7 @@ int64_t find_route(const char* name, int64_t lo, int64_t hi, int64_t step, int64
         if (route_name(i8::route(&s, 1, K, t, i8::Epilogue::Store, ws_bytes)) == name) return t;
     return 0;
 }
+#endif
 
 // A Qwen4-35B-A3B read's shapes at 16739 tokens, then the tile paths around the epilogue's scale copy, each held to its
 // route: persistent CTAs of many tiles with one or two stages a tile (the copy at stage 0 behind a barrier) and with

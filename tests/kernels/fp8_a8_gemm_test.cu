@@ -152,6 +152,7 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
     }
 }
 
+#if BASALT_CUDA_CC >= 120
 // a tile schedule run through the fp8_tma launcher, as fp8_a8_gemm_f32 runs its tiers
 struct F32Out {
     float* data;
@@ -160,6 +161,7 @@ struct F32Out {
         data[static_cast<std::int64_t>(token) * rows + row] = value;
     }
 };
+#endif
 
 // us a call: the best of three rounds of 20
 template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {

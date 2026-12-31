@@ -25,6 +25,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
+    (void) l;
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;

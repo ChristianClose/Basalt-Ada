@@ -33,7 +33,8 @@ std::vector<uint8_t> fill_iq1_rows(ggml_type type, int rows, int cols, uint64_t 
     }
     if (i < buf.size()) {
         const uint64_t v = rng();
-        std::memcpy(buf.data() + i, &v, buf.size() - i);
+        const size_t tail = std::min<size_t>(buf.size() - i, sizeof(v));
+        std::memcpy(buf.data() + i, &v, tail);
     }
     // Set finite non-denormal signed FP16 superblock scales.
     for (int r = 0; r < rows; ++r) {

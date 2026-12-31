@@ -153,7 +153,7 @@ void add_err(Err& e, const float* got, const double* ref) {
 // Whether dec_moe (the device-planned tail) is built for this triple (DM_MIX).
 bool dec_moe_expected() {
     return (TG == 22 && TU == 16 && TD == 42) ||
-           ((TG == 13 && TU == 12) || (TG == 12 && TU == 13)) && (TD == 12 || TD == 13) ||
+           (((TG == 13 && TU == 12) || (TG == 12 && TU == 13)) && (TD == 12 || TD == 13)) ||
            (TG == 18 && TU == 23 && (TD == 18 || TD == 23)) ||
            (TG == 23 && TU == 12 && TD == 13);
 }
