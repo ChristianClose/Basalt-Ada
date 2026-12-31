@@ -510,3 +510,50 @@ fn the_staged_service_carries_its_configuration() {
     assert_eq!(core.model, "m");
     assert!(core.request_ctx.model.is_none());
 }
+
+#[test]
+fn share_model_state_shares_totals_history_and_last_timings_across_replicas() {
+    let (mut primary, _e1) = make_core(0);
+    let (mut replica, _e2) = make_core(0);
+    primary.gpu_index = 0;
+    replica.gpu_index = 1;
+    replica.share_model_state(&mut primary);
+    assert_eq!(primary.pool_gpu, Some(0));
+    assert_eq!(replica.pool_gpu, Some(1));
+    assert!(Arc::ptr_eq(&primary.status_lock, &replica.status_lock));
+
+    let st = Arc::new(Mutex::new(RequestStatus::default()));
+    let rate = Arc::new(Mutex::new(VecDeque::new()));
+    let ids = vec![1u32, 2, 3];
+    replica.start_request(&st, &rate, false, 1, "/v1/chat/completions", &ids, 100, None);
+    replica.settle_request(
+        &st,
+        false,
+        "/v1/chat/completions",
+        &ids,
+        7,
+        "stop",
+        false,
+        None,
+        None,
+        None,
+        1000.0,
+        None,
+        None,
+        false,
+        None,
+    );
+
+    let shared = primary.pool_accounting.as_ref().expect("primary shares accounting");
+    let acc = shared.lock().unwrap();
+    assert_eq!(acc.requests_done, 1);
+    assert_eq!(acc.totals.get("written").and_then(Value::as_i64), Some(7));
+    assert_eq!(acc.history.len(), 1);
+    assert_eq!(acc.history[0].gpu, Some(1));
+    drop(acc);
+
+    let p_metrics = primary.metrics(1010.0, false, None);
+    assert_eq!(p_metrics["totals"]["requests"], serde_json::json!(1));
+    assert_eq!(p_metrics["totals"]["written"], serde_json::json!(7));
+    assert_eq!(p_metrics["requests"].as_array().unwrap().len(), 1);
+}

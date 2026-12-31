@@ -401,7 +401,51 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         add_total_int(&mut self.totals, "written", n);
         add_total_f64(&mut self.totals, "prompt_ms", last.prompt_ms.unwrap_or(0.0));
         add_total_f64(&mut self.totals, "decode_ms", last.decode_ms.unwrap_or(0.0));
-        self.save_totals();
+        if let Some(shared) = self.pool_accounting.as_ref().map(Arc::clone) {
+            let mut acc = shared.lock().unwrap_or_else(|e| e.into_inner());
+            acc.requests_done += 1;
+            add_total_int(&mut acc.totals, "prompt", seen);
+            add_total_int(&mut acc.totals, "reused", last.reused.unwrap_or(0));
+            add_total_int(&mut acc.totals, "written", n);
+            add_total_f64(&mut acc.totals, "prompt_ms", last.prompt_ms.unwrap_or(0.0));
+            add_total_f64(&mut acc.totals, "decode_ms", last.decode_ms.unwrap_or(0.0));
+            self.requests_done = acc.requests_done;
+            self.totals = acc.totals.clone();
+            if let Some(path) = acc.totals_path.clone() {
+                if !acc.totals_broken {
+                    let mut snap = acc.totals.clone();
+                    snap.insert("since".into(), serde_json::json!(acc.totals_since as i64));
+                    snap.insert("requests".into(), serde_json::json!(acc.requests_done));
+                    crate::totals::totals_with_cost(
+                        &mut snap,
+                        acc.cost_input_per_million,
+                        acc.cost_output_per_million,
+                        acc.cost_cache_write_per_million,
+                        acc.cost_cache_hit_per_million,
+                    );
+                    snap.insert(
+                        "cost_cache_write_per_million".into(),
+                        acc.cost_cache_write_per_million.map_or(Value::Null, |v| serde_json::json!(v)),
+                    );
+                    snap.insert(
+                        "cost_cache_hit_per_million".into(),
+                        acc.cost_cache_hit_per_million.map_or(Value::Null, |v| serde_json::json!(v)),
+                    );
+                    match crate::totals::totals_write_file(&path, &snap) {
+                        Ok(()) => acc.totals_warned = false,
+                        Err(e) => {
+                            acc.totals_broken = e.kind() != std::io::ErrorKind::PermissionDenied;
+                            if acc.totals_broken || !acc.totals_warned {
+                                acc.totals_warned = true;
+                                println!("[server] warning: could not write totals to {}: {e}", path.display());
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.save_totals();
+        }
         if let Some(slot) = slot_before {
             self.slot_last.insert(
                 slot,
@@ -467,7 +511,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         }
         // A best belongs to the engine that made it: a restarted engine starts its own.
         let gen = self.engine.gen().unwrap_or(self.best.best_gen);
-        self.best.note_best(gen, &row.to_best_row());
+        let best_row = row.to_best_row();
+        self.best.note_best(gen, &best_row);
         let mut timings = None;
         // A DONE line arrived for this request: a fresh `last` the request's own generation replaced.
         if let Some(fresh) = self.engine.last() {
@@ -477,6 +522,17 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
                     Some(t) => Some((t.clone(), now() as i64)),
                     None => None,
                 };
+            }
+        }
+        if let Some(shared) = &self.pool_accounting {
+            let mut acc = shared.lock().unwrap_or_else(|e| e.into_inner());
+            acc.history.push_back(row);
+            if acc.history.len() > HISTORY_MAX {
+                acc.history.pop_front();
+            }
+            acc.best.note_best(gen, &best_row);
+            if let Some(lt) = &self.last_timings {
+                acc.last_timings = Some(lt.clone());
             }
         }
         self.last_request_at = Some(now());

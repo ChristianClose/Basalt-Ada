@@ -127,16 +127,28 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         // Python's `account = self.accounting`: the accounting is inlined into the core.
         let (hist_rows, mut totals) = {
             let _guard = self.status_lock.lock().unwrap();
-            let hist_rows: Vec<Value> = self.history.iter().map(|row| row.to_json()).collect();
-            // Python's `{"since": int(account.totals_since), "requests": account.requests_done,
-            // **account.totals}`: the totals' own keys go over the two.
-            let mut totals = Map::new();
-            totals.insert("since".to_string(), json!(self.totals_since as i64));
-            totals.insert("requests".to_string(), json!(self.requests_done));
-            for (key, value) in &self.totals {
-                totals.insert(key.clone(), value.clone());
+            if let Some(shared) = &self.pool_accounting {
+                let acc = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let hist_rows: Vec<Value> = acc.history.iter().map(|row| row.to_json()).collect();
+                let mut totals = Map::new();
+                totals.insert("since".to_string(), json!(acc.totals_since as i64));
+                totals.insert("requests".to_string(), json!(acc.requests_done));
+                for (key, value) in &acc.totals {
+                    totals.insert(key.clone(), value.clone());
+                }
+                (hist_rows, totals)
+            } else {
+                let hist_rows: Vec<Value> = self.history.iter().map(|row| row.to_json()).collect();
+                // Python's `{"since": int(account.totals_since), "requests": account.requests_done,
+                // **account.totals}`: the totals' own keys go over the two.
+                let mut totals = Map::new();
+                totals.insert("since".to_string(), json!(self.totals_since as i64));
+                totals.insert("requests".to_string(), json!(self.requests_done));
+                for (key, value) in &self.totals {
+                    totals.insert(key.clone(), value.clone());
+                }
+                (hist_rows, totals)
             }
-            (hist_rows, totals)
         };
         totals_with_cost(
             &mut totals,

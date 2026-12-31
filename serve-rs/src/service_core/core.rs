@@ -112,6 +112,10 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// The last request start or finish (Python's `last_request_at`).
     pub last_request_at: Option<f64>,
     /// The pool's GPU index when this service shares a pool's GPU (Python's `pool_gpu`).
+    /// Optional shared model-wide accounting across GPU pool replicas (`share_model_state`).
+    /// `None` for single-replica models (zero extra locking).
+    pub(crate) pool_accounting: Option<Arc<Mutex<SharedAccounting>>>,
+    /// Optional shared history/totals lock order: always `status_lock -> pool_accounting`.
     pub pool_gpu: Option<i64>,
     /// The API path, model and arrival of the request being served (Python's `request_ctx`, a
     /// `threading.local`; here a per-request field the handler sets).
@@ -166,24 +170,55 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     pub gpu_index: i64,
 }
 
+/// Model-wide accounting shared across replicas of a GPU pool (`Service::share_model_state`).
+pub(crate) struct SharedAccounting {
+    pub(crate) totals: Map<String, Value>,
+    pub(crate) totals_path: Option<PathBuf>,
+    pub(crate) requests_done: i64,
+    pub(crate) totals_since: f64,
+    pub(crate) cost_input_per_million: f64,
+    pub(crate) cost_output_per_million: f64,
+    pub(crate) cost_cache_write_per_million: Option<f64>,
+    pub(crate) cost_cache_hit_per_million: Option<f64>,
+    pub(crate) totals_broken: bool,
+    pub(crate) totals_warned: bool,
+    pub(crate) history: VecDeque<HistoryRow>,
+    pub(crate) last_timings: Option<(Timings, i64)>,
+    pub(crate) best: BestBook,
+}
+
 impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// Share request bookkeeping across replicas of one model (Python's `Service.share_model_state`,
-    /// serve/service.py:40-49): each side records its own GPU as the pool's (`pool_gpu`,
-    /// service.py:42-43) and the replica takes the primary's status lock (service.py:44) — the
-    /// lock the Monitor and the totals save take, so a pool's replicas serialise their totals
-    /// writes instead of racing on the one file.
-    ///
-    /// DEFERRED (service.py:45-48): Python also points the replica's `accounting`, `history`,
-    /// `monitor` and `request_ctx` at the primary. `accounting` is the indirection this crate
-    /// defers (see the note above `status_lock`); `history` is a per-core `VecDeque` and the
-    /// `monitor` lives on the `ServiceUnit` — sharing them needs those behind an `Arc`, which
-    /// lands with the accounting port. Until then a replica keeps its own history and monitor,
-    /// and requests it serves record on the replica (whose totals are not saved: only the
-    /// primary carries `totals_path`, server.py:786-796).
+    /// serve/service.py:40-49): shares `pool_gpu`, `status_lock`, and model-wide accounting
+    /// (`totals`, `totals_path`, `requests_done`, `totals_since`, `cost_*`, `history`, `best`,
+    /// `last_timings`). `boot_start` additionally shares the primary's `Arc<Monitor>`.
     pub fn share_model_state(&mut self, primary: &mut ServiceCore<T>) {
         self.pool_gpu = Some(self.gpu_index);
         primary.pool_gpu = Some(primary.gpu_index);
         self.status_lock = Arc::clone(&primary.status_lock);
+        let shared = match &primary.pool_accounting {
+            Some(acc) => Arc::clone(acc),
+            None => {
+                let acc = Arc::new(Mutex::new(SharedAccounting {
+                    totals: primary.totals.clone(),
+                    totals_path: primary.totals_path.clone(),
+                    requests_done: primary.requests_done,
+                    totals_since: primary.totals_since,
+                    cost_input_per_million: primary.cost_input_per_million,
+                    cost_output_per_million: primary.cost_output_per_million,
+                    cost_cache_write_per_million: primary.cost_cache_write_per_million,
+                    cost_cache_hit_per_million: primary.cost_cache_hit_per_million,
+                    totals_broken: primary.totals_broken,
+                    totals_warned: primary.totals_warned,
+                    history: primary.history.clone(),
+                    last_timings: primary.last_timings.clone(),
+                    best: primary.best.clone(),
+                }));
+                primary.pool_accounting = Some(Arc::clone(&acc));
+                acc
+            }
+        };
+        self.pool_accounting = Some(shared);
     }
 
     /// Python's `ServiceCore.__init__` with its default arguments. The `template`/`vision` arguments and
@@ -264,6 +299,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             prom: PromStats::new(),
             last_timings: None,
             last_request_at: None,
+            pool_accounting: None,
             pool_gpu: None,
             request_ctx: RequestCtx::default(),
             embeddings: RefCell::new(None),

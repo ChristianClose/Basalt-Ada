@@ -385,7 +385,17 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// The model's recent finished requests (Python's `svc.history`), newest last: the router's
     /// `requests_of` reverses and truncates them, as Python's `hist[::-1][:REQUESTS_SHOWN]` does.
     fn history(&self) -> Vec<Value> {
-        self.core.lock().unwrap().history.iter().map(|row| row.to_json()).collect()
+        let core = self.core.lock().unwrap();
+        match &core.pool_accounting {
+            Some(shared) => shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .history
+                .iter()
+                .map(|row| row.to_json())
+                .collect(),
+            None => core.history.iter().map(|row| row.to_json()).collect(),
+        }
     }
 
     /// The speeds the hardware history records for this model (Python's `svc.telemetry_extra()`).

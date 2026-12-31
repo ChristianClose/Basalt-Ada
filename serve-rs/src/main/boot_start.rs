@@ -282,8 +282,16 @@ pub(crate) async fn start_and_register_model(
         // shared_sleep` — a sleep several models share is announced once on the engine's own line
         // (server.py:757) rather than once per model — and `name=s.model if multi`, where `multi`
         // is Python's `len(settings) > 1` (server.py:591): one model needs no name to tell apart.
+        let mut shared_monitor: Option<Arc<monitor::Monitor>> = None;
         for (eng, core) in started {
-            let unit = Arc::new(service_unit::ServiceUnit::new(core, vision_card));
+            let unit = Arc::new(service_unit::ServiceUnit::new_with_monitor(
+                core,
+                vision_card,
+                shared_monitor.clone(),
+            ));
+            if shared_monitor.is_none() {
+                shared_monitor = Some(unit.monitor_arc());
+            }
             unit.start_idle_unload(router);
             unit.start_idle_sleep(
                 !banner_shared_line.1,

@@ -16,11 +16,16 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> MonitorHost for CoreHost<T>
     }
 
     fn last_timings(&self) -> Option<Value> {
-        // Python's `svc.last_timings`: the timings plus the `at` stamp the finish wrote
-        // (`service_finish.py`'s `dict(timings, at=int(time.time()))`), as the status report
-        // folds it (`service_status.rs`).
         let core = self.core.lock().unwrap();
-        let (timings, at) = core.last_timings.as_ref()?;
+        let owned;
+        let pair = match &core.pool_accounting {
+            Some(shared) => {
+                owned = shared.lock().unwrap_or_else(|e| e.into_inner()).last_timings.clone();
+                owned.as_ref()
+            }
+            None => core.last_timings.as_ref(),
+        };
+        let (timings, at) = pair?;
         let mut value = crate::service_run::timings_value(timings);
         if let Some(object) = value.as_object_mut() {
             object.insert("at".to_string(), serde_json::json!(at));
@@ -46,7 +51,7 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
     /// The request monitor the console reads and clears (Python's `svc.monitor`, built by
     /// `Service.__init__`): it reads the model, the live requests and the last timings through
     /// the same core.
-    pub(super) monitor: Monitor,
+    pub(super) monitor: Arc<Monitor>,
     /// The numbered vision sidecar's card (Python's `vision_card`); None when it has none. The
     /// service does not carry it yet — it lands with the vision sidecar config.
     pub(super) vision_card: Option<i64>,
@@ -68,6 +73,14 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
 impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
     /// Wrap a constructed service as the unit the Router drives.
     pub fn new(core: ServiceCore<T>, vision_card: Option<i64>) -> Self {
+        Self::new_with_monitor(core, vision_card, None)
+    }
+
+    pub fn new_with_monitor(
+        core: ServiceCore<T>,
+        vision_card: Option<i64>,
+        shared_monitor: Option<Arc<Monitor>>,
+    ) -> Self {
         // The engine handle and immutable identity fields are taken before the core moves behind
         // its mutex so `/health`, `served_names()`, and `prompt_progress` never block on `core.lock()`.
         let engine = Arc::clone(&core.engine);
@@ -76,11 +89,13 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
         let gpu_index = core.gpu_index;
         let more_samplers = core.more_samplers;
         let core = Arc::new(Mutex::new(core));
-        // Python's `Service.__init__`: `self.monitor = Monitor(self)`.
-        let monitor = Monitor::new(Arc::new(CoreHost {
-            core: Arc::clone(&core),
-            model: model.clone(),
-        }));
+        // Python's `Service.__init__`: `self.monitor = Monitor(self)` (shared across pool replicas).
+        let monitor = shared_monitor.unwrap_or_else(|| {
+            Arc::new(Monitor::new(Arc::new(CoreHost {
+                core: Arc::clone(&core),
+                model: model.clone(),
+            })))
+        });
         Self {
             core,
             model,
@@ -92,6 +107,10 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
             engine,
             load_state,
         }
+    }
+
+    pub fn monitor_arc(&self) -> Arc<Monitor> {
+        Arc::clone(&self.monitor)
     }
 
     /// Python's `Service.start_idle_sleep` (`service_load.py:547-562`), called per replica at

@@ -17,9 +17,13 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     ) -> Value {
         let (status, last_timings, last_request_at) = {
             let _guard = self.status_lock.lock().unwrap();
+            let lt = match &self.pool_accounting {
+                Some(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).last_timings.clone(),
+                None => self.last_timings.clone(),
+            };
             (
                 self.status.lock().unwrap().clone(),
-                self.last_timings.clone(),
+                lt,
                 self.last_request_at,
             )
         };
