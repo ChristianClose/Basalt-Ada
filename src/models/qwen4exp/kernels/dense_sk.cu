@@ -372,7 +372,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // multi-launch dp4a cliffs and raises throughput across both qkv+z and out-proj.
     if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && rows >= 2048) {
         if (rows >= 4096 && by128) {
-            if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            if (ncols <= 16) launch_mma<CH, 64, 16, 2, 2, 3>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            else if (ncols <= 32) launch_mma<CH, 64, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else if (ncols <= 128) {
             launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
