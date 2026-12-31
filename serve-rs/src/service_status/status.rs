@@ -6,6 +6,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// and last timings, for clients that poll status. `telemetry`: the hardware sampler (as
     /// [`metrics`]); `now`: the clock the uptimes are read at.
     pub fn v1_status(&self, now: f64, telemetry: Option<&Telemetry>) -> Value {
+        let tel = telemetry.map(Telemetry::current);
+        self.v1_status_with_telemetry(now, tel)
+    }
+
+    pub(crate) fn v1_status_with_telemetry(
+        &self,
+        now: f64,
+        tel: Option<(Value, Value)>,
+    ) -> Value {
         let (status, last_timings, last_request_at) = {
             let _guard = self.status_lock.lock().unwrap();
             (
@@ -16,10 +25,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         };
         // Python's `now, static = self.telemetry.current() if getattr(self, "telemetry", None)
         // else ({}, {})`.
-        let (now_tel, static_tel) = match telemetry {
-            Some(telemetry) => telemetry.current(),
-            None => (Value::Object(Map::new()), Value::Object(Map::new())),
-        };
+        let (now_tel, static_tel) =
+            tel.unwrap_or_else(|| (Value::Object(Map::new()), Value::Object(Map::new())));
         let gpus = now_tel.get("gpus").and_then(Value::as_array).cloned().unwrap_or_default();
         let gpus_static = static_tel
             .get("gpus")

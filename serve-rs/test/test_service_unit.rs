@@ -1264,3 +1264,57 @@ fn batch_mode_concurrent_reloads_run_restart_once_without_blocking_health() {
     assert_eq!(eng.restarts.load(Ordering::SeqCst), 1);
     assert!(!unit.loading());
 }
+
+#[test]
+fn telemetry_sampler_and_metrics_report_do_not_deadlock() {
+    let core = ServiceCore::new(
+        engine(4096, Some(true), None),
+        ByteTokenizer,
+        Box::new(Qwen::new()),
+        "qwen",
+        None,
+    );
+    let unit = Arc::new(ServiceUnit::new(core, None));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
+    let u_extra = Arc::clone(&unit);
+    let extra: Arc<dyn Fn() -> Map<String, Value> + Send + Sync> = Arc::new(move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+        u_extra
+            .telemetry_extra()
+            .as_object()
+            .cloned()
+            .unwrap_or_default()
+    });
+    let tel = Arc::new(Telemetry::build(Some(vec![]), Some(extra), None, |_| {
+        panic!("no GPU factory calls for empty gpu_indices")
+    }));
+    unit.set_telemetry(Some(Arc::clone(&tel)));
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("telemetry extra callback started");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let u_reader = Arc::clone(&unit);
+    let reader = std::thread::spawn(move || {
+        let _ = u_reader.metrics_report(true);
+        let _ = u_reader.v1_status();
+        let _ = done_tx.send(());
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("metrics_report and v1_status must not block or deadlock against Telemetry::extra");
+    let _ = release_tx.send(());
+    reader.join().expect("reader thread joined");
+    tel.stop();
+    tel.join();
+}

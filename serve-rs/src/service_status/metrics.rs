@@ -114,6 +114,16 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// `router.py`'s `svc.telemetry = sampler`; the Rust slice keeps it on the router, so the
     /// caller passes it). `now`: the clock the rates and the staleness are read at.
     pub fn metrics(&self, now: f64, include_slots: bool, telemetry: Option<&Telemetry>) -> Value {
+        let tel = telemetry.map(Telemetry::snapshot);
+        self.metrics_with_snapshot(now, include_slots, tel)
+    }
+
+    pub(crate) fn metrics_with_snapshot(
+        &self,
+        now: f64,
+        include_slots: bool,
+        tel: Option<Value>,
+    ) -> Value {
         // Python's `account = self.accounting`: the accounting is inlined into the core.
         let (hist_rows, mut totals) = {
             let _guard = self.status_lock.lock().unwrap();
@@ -180,10 +190,8 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         );
         // Python's `tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else
         // {"now": {"gpus": []}, "history": {}, "static": {"gpus": []}}`.
-        let tel: Value = match telemetry {
-            Some(telemetry) => telemetry.snapshot(),
-            None => json!({ "now": { "gpus": [] }, "history": {}, "static": { "gpus": [] } }),
-        };
+        let tel: Value = tel
+            .unwrap_or_else(|| json!({ "now": { "gpus": [] }, "history": {}, "static": { "gpus": [] } }));
         // Python's `_drop_stale_best` then `{k: dict(v) for k, v in self.best.items()}`. The book
         // is behind `&self` here, so the staleness clearing works on a clone: the reported figures
         // are the same (a stale book clears on every read), and `note_best` persists the book on

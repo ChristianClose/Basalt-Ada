@@ -369,10 +369,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// fallback Python takes for a service without one when it has not.
     fn metrics_report(&self, include_slots: bool) -> Value {
         let sampler = self.telemetry.lock().unwrap().clone();
+        // Snapshot telemetry BEFORE locking `self.core` so `core` and `Telemetry::st` are never nested.
+        let tel = sampler.as_deref().map(Telemetry::snapshot);
         self.core
             .lock()
             .unwrap()
-            .metrics(crate::service_finish::now(), include_slots, sampler.as_deref())
+            .metrics_with_snapshot(crate::service_finish::now(), include_slots, tel)
     }
 
     /// The model's Prometheus snapshot (Python's `svc.prom_snapshot()`).
@@ -415,10 +417,12 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// ([`RouterUnit::set_telemetry`]) and off the fallback when it has not.
     fn v1_status(&self) -> Value {
         let sampler = self.telemetry.lock().unwrap().clone();
+        // Snapshot telemetry BEFORE locking `self.core` so `core` and `Telemetry::st` are never nested.
+        let tel = sampler.as_deref().map(Telemetry::current);
         self.core
             .lock()
             .unwrap()
-            .v1_status(crate::service_finish::now(), sampler.as_deref())
+            .v1_status_with_telemetry(crate::service_finish::now(), tel)
     }
 
     // The console's `/props` seams (handler_pages.py's `_props`, 25-60). Each degrades the way

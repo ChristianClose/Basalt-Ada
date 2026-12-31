@@ -303,10 +303,15 @@ impl Telemetry {
         );
         let thread = std::thread::spawn(move || {
             while !thread_stopped.load(Ordering::SeqCst) {
+                let mut s = {
+                    let mut st = thread_st.lock().unwrap_or_else(|e| e.into_inner());
+                    sample_base(&mut st)
+                };
+                // Run `extra` outside `Telemetry::st` so it can safely lock `ServiceUnit::core`
+                // without inverting the lock order against `metrics_report`/`v1_status`.
+                apply_extra(&mut s, &thread_extra);
                 {
                     let mut st = thread_st.lock().unwrap_or_else(|e| e.into_inner());
-                    let mut s = sample_base(&mut st);
-                    apply_extra(&mut s, &thread_extra);
                     record_once(&mut st, s);
                 }
                 if let Some(t) = &thread_tick {

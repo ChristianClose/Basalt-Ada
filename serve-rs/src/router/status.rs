@@ -69,10 +69,14 @@ impl Router {
     /// What a model does now: its pool's busiest replica, with the rate of every replica
     /// (Python's `_run_state`).
     pub(super) fn run_state_of(&self, svc: &Arc<dyn RouterUnit>) -> Value {
-        let runs: Vec<Value> = {
+        let replicas = {
             let state = self.state.lock().unwrap();
-            state.replicas_for(svc).iter().map(|replica| replica.run_state_report()).collect()
+            state.replicas_for(svc)
         };
+        let runs: Vec<Value> = replicas
+            .iter()
+            .map(|replica| replica.run_state_report())
+            .collect();
         let mut lead = runs
             .iter()
             .min_by_key(|run| live_order_rank(run.get("state").and_then(Value::as_str).unwrap_or("")))
