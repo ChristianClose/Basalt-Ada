@@ -214,8 +214,8 @@ impl Engine {
         self.can_stop.load(Ordering::SeqCst)
     }
 
-    /// The engine's `INFO` facts (Python's `self.info`), as the handler's logit-bias check reads
-    /// them; the service's reads go through [`EngineFacts::info`].
+    /// The engine's `INFO` facts (Python's `self.info`); service reads go through [`EngineFacts::info`].
+    #[allow(dead_code)]
     pub fn info(&self) -> HashMap<String, String> {
         self.info.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

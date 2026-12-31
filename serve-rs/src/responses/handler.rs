@@ -388,10 +388,15 @@ pub(super) fn responses_stream(
         let result = unit.run(args, &mut |item| {
             if matches!(item, ServiceItem::Ping) {
                 if last.elapsed().as_secs() >= 15 {
-                    let _ = tx.blocking_send(Ok(sse_event(&asm.in_progress())));
+                    if tx.blocking_send(Ok(sse_event(&asm.in_progress()))).is_err() {
+                        return ServiceFlow::Stop;
+                    }
                     last = std::time::Instant::now();
-                } else {
-                    let _ = tx.blocking_send(Ok(SseEvent::default().comment("keep-alive")));
+                } else if tx
+                    .blocking_send(Ok(SseEvent::default().comment("keep-alive")))
+                    .is_err()
+                {
+                    return ServiceFlow::Stop;
                 }
             } else {
                 for event in feed_item(&mut asm, &item) {

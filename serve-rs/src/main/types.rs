@@ -254,10 +254,9 @@ pub(crate) struct ModelInfo {
 /// server's lifetime; the chat milestone drives requests through them.
 pub(crate) struct AppState {
     pub(crate) models: Vec<ModelInfo>,
-    /// Each engine, appended as it reaches READY — empty while its model is still starting, which
-    /// is why this is shared rather than a plain `Vec` built before the socket opens. The chat
-    /// routes read their engine facts off the router's granted replica; this is what the raw
-    /// routes' bias check reads, and it tolerates a model whose engine has not arrived.
+    /// Each engine, appended as it reaches READY so its stdin pipe stays alive for the server's
+    /// lifetime. Route handlers read live engine facts off the router's granted replica.
+    #[allow(dead_code)]
     pub(crate) engines: Arc<std::sync::Mutex<Vec<engine::Engine>>>,
     /// Each model's tokenizer, index-aligned with `models`/`engines`, so the chat handler can decode the
     /// engine's tokens.

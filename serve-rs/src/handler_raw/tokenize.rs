@@ -39,7 +39,7 @@ pub(crate) fn resolve_model(
     // A model still being registered is waited for, bounded (Python's `router.await_model`). Only a
     // string name can be waited for; the registry-less router answers every wait at once.
     if let Some(name) = name {
-        if let Err(failure) = state.router.await_model(name) {
+        if let Err(failure) = blocking(|| state.router.await_model(name)) {
             return Err(model_failure_response(&failure));
         }
     }

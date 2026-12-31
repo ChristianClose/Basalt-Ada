@@ -1123,3 +1123,55 @@ fn unit_prepare_downloads_media_outside_vision_lock() {
     assert!(res.is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn control_load_releases_core_lock_so_model_and_served_names_never_stall() {
+    struct BlockingLoadEngine {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+        alive: std::sync::atomic::AtomicBool,
+    }
+    impl EngineFacts for BlockingLoadEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive.load(Ordering::SeqCst))
+        }
+        fn model_path(&self) -> Option<String> {
+            Some("/models/qwen.gguf".to_string())
+        }
+        fn restart(&self, _tries: Option<i64>) -> Result<(), ServerFailure> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let eng = Arc::new(BlockingLoadEngine {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+        alive: std::sync::atomic::AtomicBool::new(false),
+    });
+    let core = ServiceCore::new(eng, ByteTokenizer, Box::new(Qwen::new()), "qwen", None);
+    let unit = Arc::new(ServiceUnit::new(core, None));
+
+    let u = Arc::clone(&unit);
+    let handle = std::thread::spawn(move || u.control_load());
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("control_load entered restart");
+
+    assert!(unit.core.try_lock().is_ok(), "core.lock() must be released during control_load");
+    assert_eq!(unit.model(), "qwen");
+    assert_eq!(unit.served_names(), vec!["qwen".to_string(), "qwen.gguf".to_string()]);
+    assert!(unit.loading());
+
+    let _ = release_tx.send(());
+    assert!(handle.join().unwrap().is_ok());
+    assert!(!unit.loading());
+}

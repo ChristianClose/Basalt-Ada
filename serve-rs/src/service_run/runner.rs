@@ -385,40 +385,42 @@ fn run_chat_impl<T: ControlSource + DetokSource + CoreTokenizer>(
         }
     };
 
-    // Phase 3: admission + load under brief core lock.
+    // Phase 3: admission under brief core lock, then lock-free ensure_loaded so a reload never
+    // stalls /health, /status, /metrics, or other readers. Uses `ids.len()` without forcing
+    // server-side BPE tokenization on GENT text prompts.
     let mut body_err: Option<SoloFailure> = None;
     let mut disconnected = false;
-    let ids_for_start: Vec<u32> = current_prompt_ids(&mut ids, None);
+    let prompt_tokens_start = ids.len();
     let mut gprompt0: Option<i64> = None;
     access.with(|core| {
-        core.start_request(
+        core.start_request_n(
             &st,
             &rate,
             par,
             wait_key.key(),
             path_ref,
-            &ids_for_start,
+            prompt_tokens_start,
             max_new,
             live.as_ref().map(|l| Arc::clone(l)),
         );
-        match core.ensure_loaded() {
-            Ok(()) => {
-                if forced_now && has_grammar {
-                    gprompt0 = compute_gprompt0(
-                        &mut ids,
-                        &mut max_new,
-                        &opening_text,
-                        &tok,
-                        engine.max_context() as i64,
-                    );
-                }
-            }
-            Err(e) => {
-                st.lock().unwrap().busy = false;
-                body_err = Some(server_to_solo(e));
+    });
+    match access.ensure_loaded() {
+        Ok(()) => {
+            if forced_now && has_grammar {
+                gprompt0 = compute_gprompt0(
+                    &mut ids,
+                    &mut max_new,
+                    &opening_text,
+                    &tok,
+                    engine.max_context() as i64,
+                );
             }
         }
-    });
+        Err(e) => {
+            st.lock().unwrap().busy = false;
+            body_err = Some(server_to_solo(e));
+        }
+    }
     if let Some(g) = gprompt0 {
         if g > 0 && (g as i64) < ids.len() {
             let mut map = sampling.as_object().cloned().unwrap_or_default();

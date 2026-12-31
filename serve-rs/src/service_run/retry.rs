@@ -351,13 +351,16 @@ pub(super) fn settle_and_emit_tail<'a, T: ControlSource + DetokSource + CoreToke
         if let Some(l) = &live {
             l.set_state(LiveState::Finished);
         }
-        let ids_for_settle: Vec<u32> = current_prompt_ids(&mut ids, cont_prompt.as_ref());
+        let prompt_tokens_settle = cont_prompt
+            .as_ref()
+            .map(|v| v.len() as i64)
+            .unwrap_or_else(|| ids.len());
         timings = access.with(|core| {
-            core.settle_request(
+            core.settle_request_n(
                 &st,
                 par,
                 path_ref,
-                &ids_for_settle,
+                prompt_tokens_settle,
                 n,
                 &finish,
                 cancel.is_set(),

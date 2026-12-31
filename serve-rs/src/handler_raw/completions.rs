@@ -97,22 +97,6 @@ pub async fn completions(
     if let Some(stop) = stop {
         sampling.insert("stop".to_string(), stop.clone());
     }
-    // The logit bias is checked against the engine's vocabulary facts. Before the engine has started
-    // there is nothing to check against, so it passes through unchecked, as Python's `checked_bias`
-    // does with an unstarted engine.
-    let (info, batch) = {
-        let engine_slot = state.engines.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            engine_slot.get(index).map(|engine| engine.info()),
-            engine_slot.get(index).map_or(0, |engine| engine.batch()),
-        )
-    };
-    match crate::logit_bias::checked(request.get("logit_bias"), info.as_ref(), batch) {
-        Ok(bias) => {
-            sampling.insert(crate::logit_bias::REQUEST_KEY.to_string(), json!(bias));
-        }
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-    }
 
     // Register the request under its response id (Python's `_open_live`), take the model's turn —
     // which may wait for a swap — and load it (Python's `_take_turn` + `self.svc.load()`). The turn
@@ -149,6 +133,15 @@ pub async fn completions(
     let unit = turn.replica();
     if let Err(failure) = blocking(|| unit.load()) {
         return server_failure_response(&failure, state.router.stopping());
+    }
+    // Check `logit_bias` against the granted replica after load (matching `/v1/chat/completions`),
+    // so an initially-unloaded or pooled replica validates against its own vocabulary and batch.
+    let info = unit.engine_info();
+    match crate::logit_bias::checked(request.get("logit_bias"), info.as_ref(), unit.batch()) {
+        Ok(bias) => {
+            sampling.insert(crate::logit_bias::REQUEST_KEY.to_string(), json!(bias));
+        }
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     }
     let args = RawRunArgs {
         prompt: prompt.clone(),

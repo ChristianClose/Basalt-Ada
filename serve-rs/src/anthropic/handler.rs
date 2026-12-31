@@ -402,7 +402,9 @@ pub(super) fn messages_stream(
         let result = unit.run(args, &mut |item| {
             let events = emitter.feed(&item);
             if events.is_empty() && matches!(item, ServiceItem::Ping) {
-                let _ = tx.blocking_send(Ok(SseEvent::default().comment("keep-alive")));
+                if tx.blocking_send(Ok(SseEvent::default().comment("keep-alive"))).is_err() {
+                    return ServiceFlow::Stop;
+                }
             }
             for event in events {
                 if tx.blocking_send(Ok(sse_event(&event))).is_err() {

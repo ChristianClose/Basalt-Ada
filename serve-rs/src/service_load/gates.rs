@@ -290,6 +290,82 @@ pub(crate) fn run_ensure_loaded_body(snap: &LoadSnapshot) -> Result<(), ServerFa
     Ok(())
 }
 
+/// Runs `ensure_loaded` without holding `core.lock()`, assuming the caller already holds `core.fifo`
+/// (or the request's turn). Used by `ServiceUnit::unit_load`, `control_load`, `unit_prepare`,
+/// `unit_count_tokens`, `unit_run_raw`, and `run_chat_unit` so `/health`, `/status`, `/metrics`,
+/// and `load_progress` never stall behind a 30-90s engine reload.
+pub(crate) fn ensure_loaded_shared<T: CoreTokenizer + ControlSource + DetokSource>(
+    core_arc: &Arc<Mutex<ServiceCore<T>>>,
+) -> Result<(), ServerFailure> {
+    let (kind, snap, on_loaded, early) = {
+        let mut core = core_arc.lock().unwrap();
+        if core.external_sleep {
+            (
+                LoadKind::Weights,
+                None,
+                None,
+                Some(Err(ServerFailure::GpuBusy(
+                    "the model was put to sleep externally; POST /wake before using it".into(),
+                ))),
+            )
+        } else if let Some(e) = &core.boot_error {
+            (
+                LoadKind::Weights,
+                None,
+                None,
+                Some(Err(ServerFailure::EngineStartError {
+                    message: e.message().to_string(),
+                    log: e.log().map(str::to_string),
+                    shown: e.shown(),
+                })),
+            )
+        } else if core.loaded() && !vision_down_of(core.vision.as_ref()) && !core.engine.asleep() {
+            (LoadKind::Weights, None, None, Some(Ok(())))
+        } else {
+            let kind = if core.engine.asleep() {
+                LoadKind::Wake
+            } else {
+                LoadKind::Weights
+            };
+            core.set_load_state(true, kind);
+            (kind, Some(core.load_snapshot()), core.on_loaded.clone(), None)
+        }
+    };
+    if let Some(res) = early {
+        return res;
+    }
+    let snap = snap.expect("load snapshot");
+    let out = run_ensure_loaded_body(&snap);
+    {
+        let mut core = core_arc.lock().unwrap();
+        core.set_load_state(false, kind);
+        match &out {
+            Ok(()) => {
+                core.last_request_at = Some(crate::service_core::now());
+            }
+            Err(e) => {
+                if core.booting {
+                    let kept = match e {
+                        ServerFailure::EngineStartError { .. } => e.clone(),
+                        other => ServerFailure::EngineStartError {
+                            message: other.message().to_string(),
+                            log: None,
+                            shown: false,
+                        },
+                    };
+                    core.boot_error = Some(kept);
+                }
+            }
+        }
+    }
+    if out.is_ok() {
+        if let Some(f) = on_loaded {
+            f();
+        }
+    }
+    out
+}
+
 /// The model lifecycle: the load/wake/ensure cluster and its helpers — the rest of
 /// `serve/service_load.py` (`ServiceLoad`) that the request gates above only precede. The engine's
 /// lifecycle commands are defaulted seams on [`EngineFacts`](crate::service_core::EngineFacts); the

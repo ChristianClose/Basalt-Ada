@@ -369,7 +369,9 @@ pub(super) fn stream_chat(
             let progress_unit = Arc::clone(&unit);
             emitter.enable_progress(Box::new(move || progress_unit.prompt_progress(n_prompt)));
         }
-        let _ = tx.blocking_send(Ok(wire_event(emitter.start())));
+        if tx.blocking_send(Ok(wire_event(emitter.start()))).is_err() {
+            return;
+        }
         let result = unit.run(args, &mut |item| {
             for wire in emitter.feed(&item) {
                 if tx.blocking_send(Ok(wire_event(wire))).is_err() {

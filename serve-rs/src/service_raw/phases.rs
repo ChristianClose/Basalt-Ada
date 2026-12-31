@@ -195,16 +195,23 @@ impl<T: ControlSource + DetokSource + CoreTokenizer> ServiceCore<T> {
     /// The raw run's admission phase — the dequeue, `ensure_loaded` and the status registration
     /// (service_raw.py:94-117) — under the caller's lock: it writes the core's plain fields
     /// (`slot_requests`, `live_reqs`, `last_request_at`, the load state).
-    pub fn run_raw_admit(&mut self, run: &mut RawRun<'_, T>) {
-        // The dequeue + `ensure_loaded` + the status registration (service_raw.py:94-109). `run_raw`
-        // registers inline — not through `start_request` — because its `api` is `"completions"` and
-        // its `model` is the service's own, neither of which `start_request` derives.
+    pub(crate) fn run_raw_unqueue(&mut self, run: &RawRun<'_, T>) {
         self.unqueue(run.wait_key.key());
-        match self.ensure_loaded() {
-            Ok(()) => {}
-            Err(e) => {
-                run.body_err = Some(server_to_solo(e));
-            }
+    }
+
+    pub fn run_raw_admit(&mut self, run: &mut RawRun<'_, T>) {
+        self.unqueue(run.wait_key.key());
+        let loaded = self.ensure_loaded();
+        self.run_raw_register(run, loaded);
+    }
+
+    pub(crate) fn run_raw_register(
+        &mut self,
+        run: &mut RawRun<'_, T>,
+        loaded: Result<(), ServerFailure>,
+    ) {
+        if let Err(e) = loaded {
+            run.body_err = Some(server_to_solo(e));
         }
         if run.body_err.is_none() {
             let key = Arc::as_ptr(&run.st) as usize;
@@ -401,12 +408,12 @@ impl<T: ControlSource + DetokSource + CoreTokenizer> ServiceCore<T> {
             l.set_state(LiveState::Finished);
         }
         if body_err.is_none() {
-            let ids_for_settle = current_prompt_ids(&mut run.ids, None);
-            run.timings = self.settle_request(
+            let prompt_tokens = run.ids.len();
+            run.timings = self.settle_request_n(
                 &run.st,
                 run.par,
                 &run.path,
-                &ids_for_settle,
+                prompt_tokens,
                 run.n,
                 &run.finish,
                 run.cancel.is_set(),

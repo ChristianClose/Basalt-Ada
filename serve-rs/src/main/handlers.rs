@@ -102,7 +102,7 @@ pub(crate) async fn run_log_stream(
     after: Option<i64>,
     limit: i64,
     instance: Option<String>,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    tx: tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) {
     let _permit = permit; // one stream slot, held for the life of the stream
     let mut after = after;
@@ -117,7 +117,7 @@ pub(crate) async fn run_log_stream(
             let event = axum::response::sse::Event::default()
                 .event("logs")
                 .data(serde_json::to_string(&snapshot).unwrap_or_default());
-            if tx.send(Ok(event)).is_err() {
+            if tx.send(Ok(event)).await.is_err() {
                 break; // the client is gone
             }
             after = Some(snapshot.next);
@@ -133,7 +133,7 @@ pub(crate) async fn run_log_stream(
             Ok(Err(_)) => break,
             Err(_) => {
                 let beat = axum::response::sse::Event::default().comment("heartbeat");
-                if tx.send(Ok(beat)).is_err() {
+                if tx.send(Ok(beat)).await.is_err() {
                     break;
                 }
                 heartbeat = std::time::Instant::now();
@@ -163,10 +163,10 @@ pub(crate) async fn api_logs_stream(State(state): State<Arc<AppState>>, req: Req
             &json!({ "error": { "message": "Too many log streams (maximum 8)" } }),
         );
     };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
     let logs = state.logs.clone();
     tokio::spawn(run_log_stream(logs, permit, after, limit, instance, tx));
-    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx));
     axum::response::IntoResponse::into_response(sse)
 }
 
@@ -180,7 +180,7 @@ pub(crate) async fn api_logs_stream(State(state): State<Arc<AppState>>, req: Req
 pub(crate) async fn run_state_stream(
     ui_state: Arc<ui_state::UIState>,
     permit: tokio::sync::OwnedSemaphorePermit,
-    tx: tokio::sync::mpsc::UnboundedSender<Result<axum::response::sse::Event, std::convert::Infallible>>,
+    tx: tokio::sync::mpsc::Sender<Result<axum::response::sse::Event, std::convert::Infallible>>,
 ) {
     let _permit = permit; // one stream slot, held for the life of the stream
     let mut rx = ui_state.subscribe();
@@ -218,7 +218,7 @@ pub(crate) async fn run_state_stream(
         } else {
             axum::response::sse::Event::default().comment("heartbeat")
         };
-        if tx.send(Ok(event)).is_err() {
+        if tx.send(Ok(event)).await.is_err() {
             break; // the client is gone
         }
     }
@@ -242,9 +242,9 @@ pub(crate) async fn api_state_stream(State(state): State<Arc<AppState>>) -> Resp
             &json!({ "error": { "message": "Too many UI streams (maximum 8)" } }),
         );
     };
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
     tokio::spawn(run_state_stream(ui_state, permit, tx));
-    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+    let sse = axum::response::sse::Sse::new(tokio_stream::wrappers::ReceiverStream::new(rx));
     axum::response::IntoResponse::into_response(sse)
 }
 

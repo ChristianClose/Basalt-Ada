@@ -5,7 +5,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     for ServiceUnit<T>
 {
     fn model(&self) -> String {
-        self.core.lock().unwrap().model.clone()
+        self.model.clone()
     }
 
     fn prompt_progress(&self, n_prompt: Option<i64>) -> Option<PromptProgressView> {
@@ -23,7 +23,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     }
 
     fn gpu_index(&self) -> Option<i64> {
-        Some(self.core.lock().unwrap().gpu_index)
+        Some(self.gpu_index)
     }
 
     fn vision_card(&self) -> Option<i64> {
@@ -33,7 +33,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// Python's `require_more_samplers` (service_load.py:334-338) reads the service's own
     /// `--more-samplers` flag (service_core.py:326); the request gates read it off the unit.
     fn more_samplers(&self) -> bool {
-        self.core.lock().unwrap().more_samplers
+        self.more_samplers
     }
 
     /// Python's `svc.monitor`: the console's monitor routes read and clear it through the
@@ -82,22 +82,28 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// load is the core's ensure, with the idle clock touched as Python's
     /// `target.last_request_at = time.time()` does.
     fn control_load(&self) -> Result<(), ServerFailure> {
-        let mut core = self.core.lock().unwrap();
-        if !core.fifo.try_acquire() {
+        let fifo = {
+            let core = self.core.lock().unwrap();
+            Arc::clone(&core.fifo)
+        };
+        if !fifo.try_acquire() {
             return Err(ServerFailure::ModelBusy(MODEL_BUSY_MESSAGE.to_string()));
         }
-        let result = (|| {
-            {
-                let status = core.status.lock().unwrap();
-                if status.busy || status.queued > 0 {
-                    return Err(ServerFailure::ModelBusy(MODEL_BUSY_MESSAGE.to_string()));
-                }
+        let busy = {
+            let core = self.core.lock().unwrap();
+            let status = core.status.lock().unwrap();
+            status.busy || status.queued > 0
+        };
+        let result = if busy {
+            Err(ServerFailure::ModelBusy(MODEL_BUSY_MESSAGE.to_string()))
+        } else {
+            let out = self.unit_ensure_loaded_with_fifo_held();
+            if out.is_ok() {
+                self.core.lock().unwrap().last_request_at = Some(crate::service_finish::now());
             }
-            core.ensure_loaded()?;
-            core.last_request_at = Some(crate::service_finish::now());
-            Ok(())
-        })();
-        core.fifo.release();
+            out
+        };
+        fifo.release();
         result
     }
 
@@ -224,7 +230,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     }
 
     fn served_names(&self) -> Vec<String> {
-        self.core.lock().unwrap().served_names()
+        let mut names = vec![self.model.clone()];
+        if let Some(path) = self.engine.model_path() {
+            if !path.is_empty() {
+                let normalized = path.replace('\\', "/");
+                let base = normalized.rsplit('/').next().unwrap_or("");
+                names.push(base.to_string());
+            }
+        }
+        names
     }
 
     fn model_entry(&self) -> Value {

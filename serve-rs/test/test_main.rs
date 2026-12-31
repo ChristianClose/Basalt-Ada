@@ -867,7 +867,7 @@ async fn the_log_stream_route_refuses_a_bad_query_and_a_full_ring() {
 async fn the_log_stream_producer_frames_the_ring_and_stops_on_disconnect() {
     let logs = Arc::new(logbuf::LogBuffer::new());
     logs.add("srv", "first line");
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let permit = logs.try_acquire_client().expect("a stream slot");
     let producer_logs = logs.clone();
     let producer = tokio::spawn(run_log_stream(producer_logs, permit, None, 500, None, tx));
@@ -920,7 +920,7 @@ async fn the_state_stream_route_refuses_a_full_publisher() {
 #[tokio::test]
 async fn the_state_stream_producer_frames_and_stops_on_disconnect() {
     let ui_state = Arc::new(ui_state::UIState::new(empty_router()));
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let permit = ui_state.try_acquire_client().expect("a stream slot");
     let producer_ui = ui_state.clone();
     let producer = tokio::spawn(run_state_stream(producer_ui, permit, tx));

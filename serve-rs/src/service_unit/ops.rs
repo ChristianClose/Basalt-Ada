@@ -89,8 +89,11 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
             }
         }
 
-        // The admission (dequeue + ensure_loaded + the status registration), under the lock.
-        self.core.lock().unwrap().run_raw_admit(&mut run);
+        // The admission: unqueue under brief lock, run `ensure_loaded` without holding `core.lock()`,
+        // then register status under brief lock.
+        self.core.lock().unwrap().run_raw_unqueue(&run);
+        let loaded = self.unit_ensure_loaded_with_fifo_held();
+        self.core.lock().unwrap().run_raw_register(&mut run, loaded);
 
         // The generation, without the lock: status readers run while it blocks.
         let gen = run.generate(emit);
@@ -146,75 +149,9 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + crate::prompt::PromptToken
     }
 
     /// Runs `ensure_loaded` without holding `core.lock()`, assuming `core.fifo` is already held
-    /// by the caller (e.g., `unit_load` or `PrepareCtx::encode_items` / `prompt_ids_with`).
+    /// by the caller (e.g., `unit_load`, `control_load`, `unit_run_raw`, or `PrepareCtx`).
     pub(super) fn unit_ensure_loaded_with_fifo_held(&self) -> Result<(), ServerFailure> {
-        let (kind, snap, on_loaded, early) = {
-            let mut core = self.core.lock().unwrap();
-            if core.external_sleep {
-                (
-                    LoadKind::Weights,
-                    None,
-                    None,
-                    Some(Err(ServerFailure::GpuBusy(
-                        "the model was put to sleep externally; POST /wake before using it".into(),
-                    ))),
-                )
-            } else if let Some(e) = &core.boot_error {
-                (
-                    LoadKind::Weights,
-                    None,
-                    None,
-                    Some(Err(ServerFailure::EngineStartError {
-                        message: e.message().to_string(),
-                        log: e.log().map(str::to_string),
-                        shown: e.shown(),
-                    })),
-                )
-            } else if core.loaded() && !vision_down_of(core.vision.as_ref()) && !core.engine.asleep() {
-                (LoadKind::Weights, None, None, Some(Ok(())))
-            } else {
-                let kind = if core.engine.asleep() {
-                    LoadKind::Wake
-                } else {
-                    LoadKind::Weights
-                };
-                core.set_load_state(true, kind);
-                (kind, Some(core.load_snapshot()), core.on_loaded.clone(), None)
-            }
-        };
-        if let Some(res) = early {
-            return res;
-        }
-        let snap = snap.expect("load snapshot");
-        let out = run_ensure_loaded_body(&snap);
-        {
-            let mut core = self.core.lock().unwrap();
-            core.set_load_state(false, kind);
-            match &out {
-                Ok(()) => {
-                    core.last_request_at = Some(crate::service_core::now());
-                }
-                Err(e) => {
-                    if core.booting {
-                        let kept = match e {
-                            ServerFailure::EngineStartError { .. } => e.clone(),
-                            other => ServerFailure::EngineStartError {
-                                message: other.message().to_string(),
-                                log: None,
-                                shown: false,
-                            },
-                        };
-                        core.boot_error = Some(kept);
-                    }
-                }
-            }
-        }
-        if out.is_ok() {
-            if let Some(f) = on_loaded {
-                f();
-            }
-        }
-        out
+        crate::service_load::ensure_loaded_shared(&self.core)
     }
 
     pub(super) fn unit_prepare(&self, args: &ChatPrepareArgs) -> Result<ChatPrepared, PrepareFailure> {

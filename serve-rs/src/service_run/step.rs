@@ -104,6 +104,13 @@ impl<T: ControlSource + DetokSource + CoreTokenizer> CoreAccess<'_, T> {
             }
         }
     }
+
+    pub(super) fn ensure_loaded(&mut self) -> Result<(), ServerFailure> {
+        match self {
+            CoreAccess::Direct(core) => core.ensure_loaded(),
+            CoreAccess::Shared(arc) => crate::service_load::ensure_loaded_shared(arc),
+        }
+    }
 }
 
 pub(super) struct StepEnv<'a, T: ControlSource + DetokSource + CoreTokenizer> {

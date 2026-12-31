@@ -20,6 +20,21 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         max_new: i64,
         live: Option<Arc<LiveRequest>>,
     ) {
+        self.start_request_n(st, rate, par, wait_key, path, ids.len() as i64, max_new, live);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_request_n(
+        &mut self,
+        st: &Arc<Mutex<RequestStatus>>,
+        rate: &Arc<Mutex<VecDeque<(f64, i64)>>>,
+        par: bool,
+        wait_key: usize,
+        path: &str,
+        prompt_tokens: i64,
+        max_new: i64,
+        live: Option<Arc<LiveRequest>>,
+    ) {
         let lock = self.status_lock.clone();
         let _guard = lock.lock().unwrap();
         let key = Arc::as_ptr(st) as usize;
@@ -41,7 +56,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             let mut s = st.lock().unwrap();
             s.busy = true;
             s.phase = "reading the prompt".to_string();
-            s.prompt_tokens = ids.len() as i64;
+            s.prompt_tokens = prompt_tokens;
             s.generated = 0;
             s.started = started;
             s.first_token = None;
@@ -194,6 +209,44 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         cut_thinking: bool,
         raw_ids: Option<&[u32]>,
     ) -> Option<Timings> {
+        self.settle_request_n(
+            st,
+            par,
+            path,
+            ids.len() as i64,
+            n,
+            finish,
+            cancel_set,
+            before_gen,
+            reused0,
+            prompt_ms0,
+            arrived,
+            admitted,
+            kv_refused,
+            cut_thinking,
+            raw_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn settle_request_n(
+        &mut self,
+        st: &Arc<Mutex<RequestStatus>>,
+        par: bool,
+        path: &str,
+        prompt_tokens: i64,
+        n: i64,
+        finish: &str,
+        cancel_set: bool,
+        before_gen: Option<u64>,
+        reused0: Option<i64>,
+        prompt_ms0: Option<f64>,
+        arrived: f64,
+        admitted: Option<f64>,
+        kv_refused: Option<&str>,
+        cut_thinking: bool,
+        raw_ids: Option<&[u32]>,
+    ) -> Option<Timings> {
         let lock = self.status_lock.clone();
         let _guard = lock.lock().unwrap();
         let key = Arc::as_ptr(st) as usize;
@@ -230,7 +283,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             timings = self.finish_request(
                 st,
                 path,
-                ids,
+                prompt_tokens,
                 n,
                 finish,
                 cancel_set,
@@ -298,7 +351,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         &mut self,
         st: &Arc<Mutex<RequestStatus>>,
         path: &str,
-        ids: &[u32],
+        prompt_tokens: i64,
         n: i64,
         finish: &str,
         cancel_set: bool,
@@ -338,7 +391,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             (Some(fr), r) if fr != 0 && r != 0 => Some(py_round(fr as f64 / r as f64, 3)),
             _ => None,
         };
-        let seen = prompt_tokens_seen(ids.len() as i64, &last);
+        let seen = prompt_tokens_seen(prompt_tokens, &last);
         // The request's accounting. Python accounts against `self.accounting` (a replica shares the
         // primary's counters); that indirection lands with the router port, so a service accounts
         // against itself until then.

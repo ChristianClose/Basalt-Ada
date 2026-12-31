@@ -347,4 +347,86 @@ mod retry_tests {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!pt.tokens_known());
     }
+
+    #[test]
+    fn gent_text_prompt_run_never_invokes_server_side_bpe_encode() {
+        struct CountingTok(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl crate::prompt::PromptTokenizer for CountingTok {
+            fn encode(
+                &self,
+                text: &str,
+                _parse_special: bool,
+                _plain: &[(i64, i64)],
+                _cuts: &[i64],
+            ) -> Vec<u32> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                vec![1; text.len()]
+            }
+        }
+        struct GentEngine;
+        impl EngineFacts for GentEngine {
+            fn max_context(&self) -> u64 {
+                4096
+            }
+            fn generate(
+                &self,
+                pass: &mut EnginePass<'_>,
+                emit: &mut dyn FnMut(SoloYield) -> SoloFlow,
+            ) -> Result<(), SoloFailure> {
+                if let PassPrompt::Text(pt) = &mut pass.prompt {
+                    pt.n = Some(42);
+                }
+                let _ = emit(SoloYield::Token(PickToken {
+                    id: b'!' as i64,
+                    lp: None,
+                }));
+                Ok(())
+            }
+        }
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut pt = PromptText::new(
+            Box::new(CountingTok(std::sync::Arc::clone(&calls))),
+            "a long GENT prompt that the engine tokenizes".to_string(),
+            vec![],
+            String::new(),
+            false,
+            vec![],
+        );
+        let tok = ByteTokenizer;
+        let mut svc = ServiceCore::new(
+            Arc::new(GentEngine),
+            tok,
+            Box::new(Qwen::new()),
+            "test-gent",
+            None,
+        );
+        let cancel = Arc::new(WakeEvent::new());
+        let req = RunRequest {
+            ids: PassPrompt::Text(&mut pt),
+            thinking: false,
+            tools: None,
+            max_new: 16,
+            sampling: None,
+            cancel: &cancel,
+            force: None,
+            session: None,
+            live: None,
+            stream_tools: false,
+            pin_session: false,
+        };
+        let mut done: Option<DoneFacts> = None;
+        svc.run(req, &mut |item| {
+            if let ServiceItem::Done(d) = item {
+                done = Some(*d);
+            }
+            ServiceFlow::Continue
+        })
+        .expect("GENT run succeeds");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "GENT text prompt run must not eagerly invoke server-side PromptTokenizer::encode"
+        );
+        assert_eq!(done.expect("done emitted").prompt_tokens, 42);
+    }
 }
