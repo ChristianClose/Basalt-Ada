@@ -755,20 +755,21 @@ async fn the_production_engine_batches_concurrent_requests_through_the_generate_
     // The held SlotState reflects the run: every slot released when its request ended, and
     // every one keeps the conversation it served for the next turn. The batched run is shared
     // across the concurrent requests and persists.
-    let state = engine.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(
-        state.busy.iter().all(|&busy| !busy),
-        "every slot was released when its request ended"
-    );
-    assert!(
-        state.held.iter().all(|&held| held > 0),
-        "every slot holds its conversation for the next turn"
-    );
-    assert!(
-        state.used.iter().all(|&used| used > 0.0),
-        "every slot recorded when it last ran"
-    );
-    drop(state);
+    {
+        let state = engine.slots.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            state.busy.iter().all(|&busy| !busy),
+            "every slot was released when its request ended"
+        );
+        assert!(
+            state.held.iter().all(|&held| held > 0),
+            "every slot holds its conversation for the next turn"
+        );
+        assert!(
+            state.used.iter().all(|&used| used > 0.0),
+            "every slot recorded when it last ran"
+        );
+    }
     assert!(
         engine
             .shared_run

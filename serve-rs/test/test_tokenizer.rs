@@ -427,6 +427,39 @@ mod encode_tests {
     }
 
     #[test]
+    fn encode_plain_mixed_hit_and_miss_preserves_exact_order() {
+        let tk = test_tokenizer("qwen35");
+        // Warm cache with "ab" only, then encode a string mixing cached ("ab") and cold ("c", "<", ">") pieces.
+        assert_eq!(tk.encode("ab", false, &[], &[]).unwrap(), vec![2]);
+        let mixed = "ab<c>ab<c>ab";
+        let got = tk.encode(mixed, false, &[], &[]).unwrap();
+        // "ab" -> [2], "<" -> [5], "c" -> [3], ">" -> [6]
+        assert_eq!(got, vec![2, 5, 3, 6, 2, 5, 3, 6, 2]);
+        assert_eq!(tk.decode(&got), mixed);
+    }
+
+    #[test]
+    fn encode_plain_warm_cache_avoids_per_piece_allocations() {
+        let tk = test_tokenizer("qwen35");
+        let input = "ab<c>".repeat(100); // 400 pieces ("ab", "<", "c", ">" x 100)
+        let expected = tk.encode(&input, false, &[], &[]).unwrap();
+        let pre = PreTokenizer::for_pre("qwen35").unwrap();
+        super::super::counting_alloc::enable();
+        let _pieces = pre.split(&input);
+        let pretok_allocs = super::super::counting_alloc::count_and_disable();
+        // Second call is 100% warm-cache: encode_plain itself must add O(1) allocs, not O(N) per piece.
+        super::super::counting_alloc::enable();
+        let got = tk.encode(&input, false, &[], &[]).unwrap();
+        let total_allocs = super::super::counting_alloc::count_and_disable();
+        assert_eq!(got, expected);
+        let encode_overhead = total_allocs.saturating_sub(pretok_allocs);
+        assert!(
+            encode_overhead < 16,
+            "warm-cache encode_plain overhead was {encode_overhead} allocs (total={total_allocs}, pretok={pretok_allocs}) for 400 pieces"
+        );
+    }
+
+    #[test]
     fn ignore_merges_uses_a_whole_entry() {
         // "abc" is a whole vocabulary entry that no merge produces: qwen4 (ignore_merges) takes it directly...
         let q4 = test_tokenizer("qwen4");

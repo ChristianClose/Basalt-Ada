@@ -247,7 +247,7 @@ impl<T: DetokSource> RawRun<'_, T> {
         });
 
         // The pass is done with the prompt; release the borrow so the post-pass logic can read `ids`.
-        drop(pass);
+        let _ = pass;
 
         // Read back the pass's state before releasing the borrows of `n`/`detok`/`stops`/`finish`.
         let outcome = RawGenOutcome {
@@ -257,7 +257,7 @@ impl<T: DetokSource> RawRun<'_, T> {
             broke: pl.broke,
             seg_len: pl.seg_len,
         };
-        drop(pl);
+        let _ = pl;
         outcome
     }
 

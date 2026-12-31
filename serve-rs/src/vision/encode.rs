@@ -228,8 +228,10 @@ impl Vision {
                 seen.insert(source.clone(), data);
             }
             let data = seen.get(source.as_str()).expect("the source was just read").clone();
-            out.push(data.clone());
-            crate::vision_debug::push_data(data);
+            if crate::vision_debug::is_reporting() {
+                crate::vision_debug::push_data(data.clone());
+            }
+            out.push(data);
         }
         Ok(out)
     }

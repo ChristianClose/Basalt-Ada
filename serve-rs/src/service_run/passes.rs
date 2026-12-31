@@ -301,7 +301,7 @@ pub(super) fn run_one_pass<'a, T: ControlSource + DetokSource + CoreTokenizer>(
                 }
             });
 
-            drop(pass);
+            let _ = pass;
 
             let pl_n = pl.n;
             let pl_last_print = pl.last_print;

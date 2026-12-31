@@ -168,11 +168,14 @@ static LOCAL_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = 
 static PINNED_DNS: LazyLock<std::sync::Arc<PinnedResolver>> =
     LazyLock::new(|| std::sync::Arc::new(PinnedResolver::default()));
 
+const PINNED_DNS_MAX: usize = 256;
+
 static REMOTE_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
     reqwest::blocking::Client::builder()
         .dns_resolver(PINNED_DNS.clone())
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .pool_idle_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs_f64(IMAGE_READ_S))
         .user_agent(USER_AGENT)
         .build()
@@ -299,11 +302,14 @@ pub(super) fn read_allowed_url(source: &str, allowed: &ImageSources, kind: &Kind
         .as_ref()
         .map_err(|e| fetch_failed(e))?;
     if !is_ip(&host) {
-        PINNED_DNS
+        let mut pinned = PINNED_DNS
             .0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(host.clone(), addresses);
+            .unwrap_or_else(|e| e.into_inner());
+        if pinned.len() >= PINNED_DNS_MAX && !pinned.contains_key(&host) {
+            pinned.clear();
+        }
+        pinned.insert(host.clone(), addresses);
     }
     let mut response = client.get(source).send().map_err(|e| {
         if e.is_timeout() {

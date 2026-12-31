@@ -269,42 +269,41 @@ impl Encoder {
             return Ok(Vec::new());
         }
         let mut out: Vec<u32> = Vec::with_capacity(pieces.len());
-        let mut resolved: Vec<Option<Vec<u32>>> = Vec::with_capacity(pieces.len());
-        let mut missing_idx: Vec<usize> = Vec::new();
+        let mut missing_slots: Vec<(usize, usize)> = Vec::new();
         {
             let cache = self.0.piece_cache.read().unwrap_or_else(|e| e.into_inner());
             for (i, &piece) in pieces.iter().enumerate() {
                 if let Some(got) = cache.get(piece) {
-                    resolved.push(Some(got.clone()));
+                    out.extend_from_slice(got);
                 } else {
-                    resolved.push(None);
-                    missing_idx.push(i);
+                    missing_slots.push((out.len(), i));
                 }
             }
         }
-        if missing_idx.is_empty() {
-            for item in resolved {
-                if let Some(got) = item {
-                    out.extend_from_slice(&got);
-                }
-            }
+        if missing_slots.is_empty() {
             return Ok(out);
         }
         // Compute each unique missing piece once outside the cache lock.
-        let mut local_misses: HashMap<&str, Vec<u32>> = HashMap::with_capacity(missing_idx.len());
-        for &i in &missing_idx {
+        let mut local_misses: HashMap<&str, Vec<u32>> = HashMap::with_capacity(missing_slots.len());
+        let mut extra_tokens = 0usize;
+        for &(_, i) in &missing_slots {
             let piece = pieces[i];
-            if !local_misses.contains_key(piece) {
+            if let Some(got) = local_misses.get(piece) {
+                extra_tokens += got.len();
+            } else {
                 let got = self.piece_ids(piece)?;
+                extra_tokens += got.len();
                 local_misses.insert(piece, got);
             }
         }
-        for (i, slot) in resolved.iter().enumerate() {
-            match slot {
-                Some(got) => out.extend_from_slice(got),
-                None => out.extend_from_slice(&local_misses[pieces[i]]),
-            }
+        let mut merged: Vec<u32> = Vec::with_capacity(out.len() + extra_tokens);
+        let mut cursor = 0usize;
+        for &(insert_at, piece_idx) in &missing_slots {
+            merged.extend_from_slice(&out[cursor..insert_at]);
+            merged.extend_from_slice(&local_misses[pieces[piece_idx]]);
+            cursor = insert_at;
         }
+        merged.extend_from_slice(&out[cursor..]);
         {
             let mut cache = self.0.piece_cache.write().unwrap_or_else(|e| e.into_inner());
             for (piece, got) in local_misses {
@@ -316,7 +315,7 @@ impl Encoder {
                 }
             }
         }
-        Ok(out)
+        Ok(merged)
     }
 
     /// The ids for one pre-tokenized piece — the cache-miss half of `encode_plain`.

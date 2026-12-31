@@ -149,9 +149,17 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
         // Fetch all remote/local media bytes OUTSIDE `vision.lock()` so slow URL downloads never
         // stall other requests checking cache/video state or reading local media.
         let mut raw_images: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut raw_image_bytes = 0usize;
         for source in &image_sources {
             if !raw_images.contains_key(source.as_str()) {
                 let raw = load_image(source.as_str(), Some(&self.image_sources))?;
+                raw_image_bytes = raw_image_bytes.saturating_add(raw.len());
+                if raw_image_bytes > crate::vision::IMAGE_REQUEST_BYTES {
+                    return Err(format!(
+                        "the request's images are larger than {} MiB",
+                        crate::vision::IMAGE_REQUEST_BYTES >> 20
+                    ));
+                }
                 raw_images.insert(source.clone(), raw);
             }
         }
@@ -238,7 +246,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
                 let video_max_tokens = self.video_max_tokens;
                 let jobs: Vec<crate::vision::Job> = media
                     .iter()
-                    .zip(datas.iter())
+                    .zip(datas.into_iter())
                     .map(|(item, data)| {
                         let kind = item.get("type").and_then(Value::as_str).unwrap_or("").to_string();
                         let opts = if kind == "image" {
@@ -254,7 +262,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> PrepareCtx<T> {
                             }
                             Some(map)
                         };
-                        (kind, data.clone(), opts)
+                        (kind, data, opts)
                     })
                     .collect();
                 guard.encode_media(&jobs)?
