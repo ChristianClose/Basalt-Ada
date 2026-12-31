@@ -87,6 +87,9 @@ int main() {
         expect("missing shipped list: whole vocabulary",
                read_draft_vocab("draft_vocab_test_absent.txt", false, 1000, 4, 4, ids, note).empty() && ids.empty());
         expect("missing given list: refused", !read_draft_vocab("draft_vocab_test_absent.txt", true, 1000, 4, 4, ids, note).empty());
+        expect("invalid n_vocab <= 0: refused", !run("badvocab", ten, true, 0, 4, 4).err.empty());
+        expect("invalid negative n_vocab: refused", !run("negvocab", ten, true, -5, 4, 4).err.empty());
+        expect("invalid chunk <= 0: refused", !run("badchunk", ten, true, 1000, 0, 4).err.empty());
     }
     std::printf("spec_draft_vocab_test: %d failures\n", failures);
     return failures ? 1 : 0;

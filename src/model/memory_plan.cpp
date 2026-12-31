@@ -61,10 +61,13 @@ void settle(MemoryPlan& p) {
     p.verdict = held >= p.experts_total && p.fits_full() ? "fits" : "ram";
 }
 
+constexpr uint64_t kSlotAlignBytes = 256;
+constexpr uint64_t kMaxRamCapSlots = 1u << 20;
+
 TierFit plan_tier(const TierAsk& a) {
     TierFit f;
     for (uint64_t b : a.blob) {
-        f.one_each += (b + 255) / 256 * 256;
+        f.one_each += (b + kSlotAlignBytes - 1) / kSlotAlignBytes * kSlotAlignBytes;
         f.one_each_ram += b;
     }
     if (f.one_each == 0) return f;
@@ -98,7 +101,7 @@ TierFit plan_tier(const TierAsk& a) {
     total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
-    const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
+    const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, kMaxRamCapSlots);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
@@ -132,7 +135,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     if (peers != nullptr && peers->rooms.size() > 1) {   // ExpertTier::peer_spec: blocks of layers, one slot of each a unit
         PeerSpec s;
         s.deal = PeerDeal::Blocks;
-        for (uint64_t b : t.blob) s.unit.push_back((b + 255) / 256 * 256);
+        for (uint64_t b : t.blob) s.unit.push_back((b + kSlotAlignBytes - 1) / kSlotAlignBytes * kSlotAlignBytes);
         s.block_most = t.n_expert;
         s.reserve = peers->reserve;
         s.reserves = peers->reserves;
@@ -157,6 +160,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
 }
 
 int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::function<bool(int64_t)>& ok) {
+    if (step <= 0) return 0;
     lo = (lo + step - 1) / step * step;
     hi = hi / step * step;
     if (hi < lo || !ok(lo)) return 0;

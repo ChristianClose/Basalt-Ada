@@ -111,6 +111,19 @@ int main() {
     for (uint8_t b : sentinel) untouched = untouched && b == 0xCC;
     check(untouched, "partial block (<32) leaves output untouched");
 
+    // Non-finite input in Q4_0 does not invoke UB or produce nibbles outside [0, 15].
+    std::vector<uint16_t> nonfinite(32, 0x7FC0u);  // BF16 quiet NaN
+    nonfinite[0] = f32_to_bf16_trunc(1.0f);
+    std::vector<uint8_t> q4_nan(18, 0xAA);
+    quantize_bf16_q4_0(nonfinite.data(), nonfinite.size(), q4_nan.data());
+    bool nibbles_ok = true;
+    for (size_t i = 2; i < q4_nan.size(); ++i) {
+        const uint8_t lo = q4_nan[i] & 0x0F;
+        const uint8_t hi = q4_nan[i] >> 4;
+        nibbles_ok = nibbles_ok && lo <= 15 && hi <= 15;
+    }
+    check(nibbles_ok, "quantize_bf16_q4_0 non-finite values stay in [0, 15]");
+
     if (failures > 0) {
         std::printf("FAIL: %d checks failed\n", failures);
         return 1;

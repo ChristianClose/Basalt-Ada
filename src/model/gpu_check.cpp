@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 namespace basalt::model {
 
@@ -76,8 +77,10 @@ bool read_gpu_trace(const std::string& path, GpuTrace& t, std::string& err) {
     }
     char magic[8];
     int64_t head[2];
+    constexpr int64_t kMaxTraceSteps = 1 << 20;
     bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, kMagic, 8) == 0 && std::fread(head, sizeof head[0], 2, f) == 2 &&
-              head[0] > 0 && head[1] >= 0 && head[1] < (1 << 20);
+              head[0] > 0 && head[1] >= 0 && head[1] < kMaxTraceSteps &&
+              (size_t) head[1] <= (std::numeric_limits<size_t>::max() / sizeof(float)) / (size_t) head[0];
     if (ok) {
         t.n_vocab = head[0];
         t.tokens.resize((size_t) head[1]);

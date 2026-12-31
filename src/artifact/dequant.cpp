@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < kRefFirstElems; ++j) std::printf(" %.6g", f8[j]);
                 std::printf("\n");
             }
-            if (t.type == kTypeIQ4_XS) break;
+            if (t.type == kTypeIQ4_XS) break; // stop after the first IQ4_XS tensor
         }
         std::printf("%s\n  Q2_0 tensors spot-checked: %d\n  symbolic invariant violations: %d -> %s\n",
                     argv[1], checked, bad, bad ? "FAIL" : "PASS");

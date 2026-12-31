@@ -28,6 +28,7 @@ std::string read_draft_vocab(const std::string& path, bool given, int n_vocab, i
                              std::vector<int32_t>& ids, std::string& note) {
     ids.clear();
     note.clear();
+    if (n_vocab <= 0 || chunk <= 0) return "invalid draft vocabulary geometry";
     std::FILE* f = basalt::platform::open_file_utf8(path, "rb");
     if (!f) return given ? "cannot open" : "";
     std::string text;

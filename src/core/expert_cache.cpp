@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/units.hpp"
 
 #include <algorithm>
@@ -47,6 +48,10 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
     std::memcpy(hdr, raw_file.data() + at, sizeof hdr);
     at += sizeof hdr;
     const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
+    if (version != kProfileVersion) {
+        err = "read_expert_profile: unsupported profile version " + std::to_string(version);
+        return false;
+    }
     if ((int64_t) nl != n_layers || (int64_t) ne != n_expert) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
@@ -95,7 +100,6 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
     }
     ranked = std::move(parsed);
     slots = (int64_t) want;
-    (void) version;   // a future format bumps it; the layout check above is what protects this reader today
     return true;
 }
 
@@ -155,7 +159,7 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
     const uint32_t hdr[kProfileHeaderWords] = {kProfileVersion, (uint32_t) n_layers, (uint32_t) n_expert,
                                                (uint32_t) ranked.size(), (uint32_t) ranked.size()};
     const std::string tmp = path + ".tmp";
-    std::FILE* f = std::fopen(tmp.c_str(), "wb");
+    std::FILE* f = platform::open_file_utf8(tmp, "wb");
     if (f == nullptr) {
         err = "write_expert_profile: cannot create " + tmp;
         return false;

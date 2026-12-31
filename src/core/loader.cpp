@@ -154,9 +154,14 @@ void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
         const uint16_t dh = basalt::kernels::f16_from_f32(d);
         std::memcpy(o, &dh, 2);
         constexpr int kHalfBlock = (int) (kQ4_0BlockElems / 2);
+        auto clamp_nibble = [&](float v) {
+            if (!std::isfinite(v)) return 0;
+            const int q = (int) std::clamp(v * id + kQ4_0RoundBias, 0.0f, (float) kQ4_0MaxNibble);
+            return q;
+        };
         for (int i = 0; i < kHalfBlock; ++i) {
-            const int lo = std::min(kQ4_0MaxNibble, (int) (int8_t) (x[i] * id + kQ4_0RoundBias));
-            const int hi = std::min(kQ4_0MaxNibble, (int) (int8_t) (x[kHalfBlock + i] * id + kQ4_0RoundBias));
+            const int lo = clamp_nibble(x[i]);
+            const int hi = clamp_nibble(x[kHalfBlock + i]);
             o[2 + i] = (uint8_t) (lo | (hi << 4));
         }
     }

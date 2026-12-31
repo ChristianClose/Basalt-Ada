@@ -37,10 +37,13 @@ struct WinRec {
     int64_t pos = 0;
 };
 
+constexpr uint64_t kFnv1aOffsetBasis = 14695981039346656037ull;
+constexpr uint64_t kFnv1aPrime = 1099511628211ull;
+
 uint64_t logits_sum(const std::vector<float>& v) {
-    uint64_t h = 1469598103934665603ull;
+    uint64_t h = kFnv1aOffsetBasis;
     const unsigned char* b = reinterpret_cast<const unsigned char*>(v.data());
-    for (size_t i = 0; i < v.size() * sizeof(float); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    for (size_t i = 0; i < v.size() * sizeof(float); ++i) h = (h ^ b[i]) * kFnv1aPrime;
     return h;
 }
 

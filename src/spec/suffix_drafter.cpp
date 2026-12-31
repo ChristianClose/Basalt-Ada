@@ -19,7 +19,9 @@ uint64_t mix(uint64_t x) {
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)) {
-    while (max_cap_ < capacity_tokens * 2) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
+    constexpr size_t kMaxPowerOfTwo = size_t{1} << (sizeof(size_t) * 8 - 1);
+    const size_t want = capacity_tokens >= kMaxPowerOfTwo / 2 ? kMaxPowerOfTwo : capacity_tokens * 2;
+    while (max_cap_ < want && max_cap_ < kMaxPowerOfTwo) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
     size_t cap = std::min(max_cap_, kFirstCap);
     table_.assign(cap, Slot{});
     long_.assign(cap, Slot{});

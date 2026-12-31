@@ -30,7 +30,8 @@ using platform::now_us;
 double ReaderStats::percentile(double q) const {
     if (read_us.empty()) return 0.0;
     std::vector<float> v(read_us);
-    const size_t k = std::min(v.size() - 1, (size_t) (q * (double) (v.size() - 1) + 0.5));
+    const double q_clamped = std::clamp(q, 0.0, 1.0);
+    const size_t k = std::min(v.size() - 1, (size_t) (q_clamped * (double) (v.size() - 1) + 0.5));
     std::nth_element(v.begin(), v.begin() + (ptrdiff_t) k, v.end());
     return v[k];
 }

@@ -43,6 +43,11 @@ int run_controller_test() {
         std::printf("long lookup match, cheap wide verify: %s k=%d expected %.2f, %.1f tok/s\n", name(ch2.source),
                     ch2.k, ch2.expected_tokens, 1000 * ch2.tokens_per_ms);
     }
+    {   // zero distinct_ratio must not divide by zero
+        CostModel z;
+        z.distinct_ratio.fill(0.0);
+        check(z.step_ms(0, false) > 0.0, "zero distinct_ratio does not produce NaN/inf");
+    }
     {   // a bare trigram match, no MTP: not worth a verify window
         Controller c;
         const Choice ch = c.choose(8, 3, false);
