@@ -452,3 +452,29 @@ fn bounded_gives_a_read_its_deadline() {
     .unwrap_err();
     assert_eq!(failed.message(), "no");
 }
+
+#[test]
+fn pinned_resolver_refcounts_concurrent_pins_and_cleans_up_on_drop() {
+    let resolver = PinnedResolver::default();
+    let addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+
+    let g1 = resolver.pin("example.com", vec![addr]);
+    let g2 = resolver.pin("example.com", vec![addr]);
+    let g_other = resolver.pin("cdn.example.com", vec![addr]);
+    assert_eq!(resolver.0.lock().unwrap().get("example.com").map(|(_, r)| *r), Some(2));
+    assert_eq!(resolver.0.lock().unwrap().len(), 2);
+
+    drop(g1);
+    assert_eq!(
+        resolver.0.lock().unwrap().get("example.com").map(|(_, r)| *r),
+        Some(1),
+        "dropping one concurrent pin must keep the entry active for the other"
+    );
+
+    drop(g2);
+    assert!(!resolver.0.lock().unwrap().contains_key("example.com"));
+    assert_eq!(resolver.0.lock().unwrap().len(), 1);
+
+    drop(g_other);
+    assert!(resolver.0.lock().unwrap().is_empty());
+}

@@ -38,11 +38,12 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn reap_ends_a_child_that_ignores_terminate() {
     let _guard = guard();
     // Traps SIGTERM so it survives terminate(), and sleeps long enough that only kill ends it.
-    let child = popen(sh("trap '' TERM; sleep 600")).expect("start the stubborn child");
+    let mut child = popen(sh("trap '' TERM; sleep 600")).expect("start the stubborn child");
     std::thread::sleep(std::time::Duration::from_millis(200));
 
     assert!(reap(1.0) >= 1);
     assert!(!alive(child.id()));
+    let _ = child.wait();
     // Nothing is left running, so the next reap has nothing to end.
     assert_eq!(reap(1.0), 0);
 }
@@ -50,8 +51,9 @@ fn reap_ends_a_child_that_ignores_terminate() {
 #[test]
 fn reap_ends_a_child_and_counts_it() {
     let _guard = guard();
-    let _child = popen(sh("sleep 600")).expect("start a child");
+    let mut child = popen(sh("sleep 600")).expect("start a child");
     assert!(reap(1.0) >= 1);
+    let _ = child.wait();
     assert_eq!(reap(1.0), 0);
 }
 
@@ -60,7 +62,7 @@ fn reap_ends_a_child_and_counts_it() {
 #[test]
 fn the_child_has_its_own_process_group() {
     let _guard = guard();
-    let child = popen(sh("sleep 600")).expect("start a child");
+    let mut child = popen(sh("sleep 600")).expect("start a child");
     // process_group(0) makes the child its own group leader: its pgid is its pid, and it differs
     // from the server's group.
     let child_group = unsafe { libc_group(child.id()) };
@@ -68,6 +70,7 @@ fn the_child_has_its_own_process_group() {
     assert_eq!(child_group, child.id() as i32, "the child is not its own group leader");
     assert_ne!(child_group, server_group);
     reap(1.0);
+    let _ = child.wait();
 }
 
 #[cfg(unix)]
@@ -102,7 +105,7 @@ fn the_child_does_not_inherit_the_ignored_sigpipe() {
     let _guard = guard();
     // The Rust runtime ignores SIGPIPE; an ignored disposition survives exec, so the child must
     // have it reset. SigIgn in /proc/<pid>/status bit 12 (SIGPIPE - 1) must be clear.
-    let child = popen(sh("sleep 600")).expect("start a child");
+    let mut child = popen(sh("sleep 600")).expect("start a child");
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
     let sig_ign = status
         .lines()
@@ -112,6 +115,7 @@ fn the_child_does_not_inherit_the_ignored_sigpipe() {
         .unwrap_or(0);
     assert_eq!(sig_ign & (1 << (::libc::SIGPIPE - 1)), 0, "SIGPIPE reached the child still ignored");
     reap(1.0);
+    let _ = child.wait();
 }
 
 // -- the spawn reports a missing program --------------------------------
@@ -128,16 +132,19 @@ fn a_missing_binary_raises_from_popen_itself() {
 #[test]
 fn repeated_starts_all_work_through_the_one_anchor() {
     let _guard = guard();
-    let mut pids = Vec::new();
+    let mut children = Vec::new();
     for _ in 0..3 {
         let child = popen(sh("sleep 600")).expect("start a child");
-        pids.push(child.id());
+        children.push(child);
     }
-    assert_eq!(pids.len(), 3);
-    for pid in pids {
-        assert!(alive(pid));
+    assert_eq!(children.len(), 3);
+    for child in &children {
+        assert!(alive(child.id()));
     }
     assert!(reap(1.0) >= 3);
+    for mut child in children {
+        let _ = child.wait();
+    }
 }
 
 // -- runnable -----------------------------------------------------------

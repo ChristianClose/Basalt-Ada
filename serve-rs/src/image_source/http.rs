@@ -132,7 +132,43 @@ pub(super) fn read_capped(
 }
 
 #[derive(Default)]
-struct PinnedResolver(std::sync::Mutex<std::collections::HashMap<String, Vec<SocketAddr>>>);
+pub(super) struct PinnedResolver(pub(super) std::sync::Mutex<std::collections::HashMap<String, (Vec<SocketAddr>, usize)>>);
+
+impl PinnedResolver {
+    pub(super) fn pin(&self, host: &str, addrs: Vec<SocketAddr>) -> PinGuard<'_> {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(host) {
+            Some((existing, refs)) => {
+                *existing = addrs;
+                *refs += 1;
+            }
+            None => {
+                map.insert(host.to_string(), (addrs, 1));
+            }
+        }
+        PinGuard {
+            resolver: self,
+            host: host.to_string(),
+        }
+    }
+}
+
+pub(super) struct PinGuard<'a> {
+    resolver: &'a PinnedResolver,
+    host: String,
+}
+
+impl Drop for PinGuard<'_> {
+    fn drop(&mut self) {
+        let mut map = self.resolver.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, refs)) = map.get_mut(&self.host) {
+            *refs = refs.saturating_sub(1);
+            if *refs == 0 {
+                map.remove(&self.host);
+            }
+        }
+    }
+}
 
 impl reqwest::dns::Resolve for PinnedResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -142,7 +178,7 @@ impl reqwest::dns::Resolve for PinnedResolver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&host)
-            .cloned();
+            .map(|(list, _)| list.clone());
         Box::pin(async move {
             match addrs {
                 Some(list) => Ok(Box::new(list.into_iter()) as reqwest::dns::Addrs),
@@ -167,8 +203,6 @@ static LOCAL_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = 
 
 static PINNED_DNS: LazyLock<std::sync::Arc<PinnedResolver>> =
     LazyLock::new(|| std::sync::Arc::new(PinnedResolver::default()));
-
-const PINNED_DNS_MAX: usize = 256;
 
 static REMOTE_HTTP_CLIENT: LazyLock<Result<reqwest::blocking::Client, String>> = LazyLock::new(|| {
     reqwest::blocking::Client::builder()
@@ -301,16 +335,11 @@ pub(super) fn read_allowed_url(source: &str, allowed: &ImageSources, kind: &Kind
     let client = REMOTE_HTTP_CLIENT
         .as_ref()
         .map_err(|e| fetch_failed(e))?;
-    if !is_ip(&host) {
-        let mut pinned = PINNED_DNS
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if pinned.len() >= PINNED_DNS_MAX && !pinned.contains_key(&host) {
-            pinned.clear();
-        }
-        pinned.insert(host.clone(), addresses);
-    }
+    let _pin_guard = if !is_ip(&host) {
+        Some(PINNED_DNS.pin(&host, addresses))
+    } else {
+        None
+    };
     let mut response = client.get(source).send().map_err(|e| {
         if e.is_timeout() {
             timeout_refused(allowed, kind, source)
