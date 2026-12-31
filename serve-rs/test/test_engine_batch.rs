@@ -136,3 +136,110 @@ fn a_continued_run_tells_the_grammar_where_the_prompt_ends() {
     );
     assert_eq!(gen_keys_with_gprompt(keys, false, 42), keys);
 }
+
+#[test]
+fn drain_slot_and_release_slot_handle_infinite_end_without_panicking() {
+    let q = crate::engine_run::Queue::new();
+    q.put_line("BT 0 248046".to_string());
+    q.put_line("BDONE 0 1 stop 10.0 5.0 1 1 0 0 0 0".to_string());
+    let cancel = WakeEvent::new();
+    let is_current = || true;
+    let alive = || true;
+    let batch_progress = || monotonic_secs();
+    let on_silence = |what: &str| SoloFailure::Died(what.to_string());
+    let seams = DrainSeams {
+        is_current: &is_current,
+        alive: &alive,
+        batch_progress: &batch_progress,
+        on_silence: &on_silence,
+    };
+    let mut received = Some(0i64);
+    let outcome = drain_slot(&q, 0, f64::INFINITY, Some(&cancel), 300.0, &seams, &mut received);
+    match outcome {
+        DrainState::Done(fields) => {
+            assert_eq!(fields[0], "BDONE");
+            assert_eq!(fields[1], "0");
+            assert_eq!(fields[2], "1");
+            assert_eq!(fields[3], "stop");
+        }
+        other => panic!(
+            "expected DrainState::Done, got {}",
+            match other {
+                DrainState::Gone => "Gone",
+                DrainState::Wait => "Wait",
+                DrainState::Done(_) => unreachable!(),
+            }
+        ),
+    }
+    assert_eq!(received, Some(1));
+
+    // Also cover the `SlotBackground::run` (`end = f64::INFINITY, stop_ev = None`) path.
+    let run = Arc::new(EngineRun::new(false, 1));
+    run.queues().slot_q[0].put_line("BDONE 0 2 stop 10.0 5.0 1 1 0 0 0 0".to_string());
+    let slots = Arc::new(Mutex::new(SlotState::new(1, 1)));
+    slots.lock().unwrap().busy[0] = true;
+    let slots_cv = Arc::new(Condvar::new());
+    let slot_drafts = Arc::new(Mutex::new(HashMap::new()));
+    let gen = Arc::new(AtomicU64::new(1));
+    let bg = SlotBackground {
+        q: Arc::clone(&run.queues().slot_q[0]),
+        run,
+        slots: Arc::clone(&slots),
+        slots_cv,
+        slot_drafts,
+        slot: 0,
+        prompt_size: Some(10),
+        received: Some(2),
+        cancel: None,
+        gen,
+        born: 1,
+        silence_s: 300.0,
+    };
+    bg.run();
+    assert!(!slots.lock().unwrap().busy[0], "SlotBackground::run must free the slot after BDONE");
+}
+
+#[test]
+fn release_slot_when_done_with_unset_cancel_frees_slot_without_panicking() {
+    let run = Arc::new(EngineRun::new(false, 1));
+    run.queues().slot_q[0].put_line("BDONE 0 3 stop 10.0 5.0 1 1 0 0 0 0".to_string());
+    let slots = Arc::new(Mutex::new(SlotState::new(1, 1)));
+    slots.lock().unwrap().busy[0] = true;
+    let slots_cv = Arc::new(Condvar::new());
+    let ctl = Arc::new(Ctl::new());
+    let prompt_lock = Arc::new(Mutex::new(()));
+    let slot_drafts = Arc::new(Mutex::new(HashMap::new()));
+    let gen = Arc::new(AtomicU64::new(1));
+    let is_current = || true;
+    let alive = || true;
+    let death_note = || String::new();
+    let batch_progress = || monotonic_secs();
+    let info = Mutex::new(HashMap::new());
+    let run_figs = Mutex::new(crate::engine::RunFigures::default());
+    let ctx = BatchCtx {
+        run: &run,
+        slots: &slots,
+        slots_cv: &slots_cv,
+        ctl: &ctl,
+        prompt_lock: &prompt_lock,
+        slot_drafts: &slot_drafts,
+        gen: &gen,
+        is_current: &is_current,
+        alive: &alive,
+        death_note: &death_note,
+        batch_progress: &batch_progress,
+        silence_s: 300.0,
+        info: &info,
+        max_context: 4096,
+        run_figs: &run_figs,
+    };
+    let cancel = Arc::new(WakeEvent::new());
+    match release_slot_when_done(&ctx, 0, Some(10), 1.0, Some(&cancel), 1, Some(3)) {
+        SlotRelease::Freed(Some(fields)) => {
+            assert_eq!(fields[0], "BDONE");
+            assert_eq!(fields[2], "3");
+        }
+        other => panic!("expected SlotRelease::Freed(Some(..)), got {other:?}"),
+    }
+    assert!(!slots.lock().unwrap().busy[0], "slot 0 must be freed on normal EOS completion");
+}

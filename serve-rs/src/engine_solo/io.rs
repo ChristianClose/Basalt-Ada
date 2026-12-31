@@ -146,7 +146,11 @@ pub fn generate_once(
                 }
             }
             // Python: `lines.get(timeout=min(wait, 0.5))` — the plain poll; a wake arrives at once.
-            let item = match lines.get_timeout(Duration::from_secs_f64(wait.min(WAIT_CAP_S))) {
+            let poll_s = {
+                let raw = wait.min(WAIT_CAP_S);
+                if raw.is_finite() { raw.max(0.0) } else { WAIT_CAP_S }
+            };
+            let item = match lines.get_timeout(Duration::from_secs_f64(poll_s)) {
                 Ok(item) => item,
                 Err(QueueEmpty) => {
                     if cancel.is_set() {
@@ -238,10 +242,10 @@ pub fn generate_once(
                     ),
                 ));
                 break 'drain;
-            } else if left.is_infinite() {
+            } else if !left.is_finite() {
                 Ok(lines.get())
             } else {
-                lines.get_timeout(Duration::from_secs_f64(left))
+                lines.get_timeout(Duration::from_secs_f64(left.max(0.0)))
             };
             match item {
                 Ok(QueueItem::Wake) => continue,

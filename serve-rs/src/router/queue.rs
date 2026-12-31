@@ -327,8 +327,9 @@ impl Router {
     /// variable's is, not the router's clock.
     pub fn wait(&self, turn: &Arc<Turn>, timeout_s: Option<f64>) -> Result<bool, ServerFailure> {
         let mut state = self.state.lock().unwrap();
-        let deadline =
-            timeout_s.map(|timeout| Instant::now() + Duration::from_secs_f64(timeout.max(0.0)));
+        let deadline = timeout_s
+            .filter(|timeout| timeout.is_finite())
+            .map(|timeout| Instant::now() + Duration::from_secs_f64(timeout.max(0.0)));
         loop {
             if turn.live.lock().unwrap().state != TurnState::Waiting {
                 break;
@@ -387,9 +388,14 @@ impl Router {
             if self.wait(turn, Some(0.0))? {
                 return Ok(());
             }
-            let poll = Duration::from_secs_f64(
-                self.poll_s(turn, crate::handler_routes::TURN_POLL_S).max(0.0),
-            );
+            let poll = Duration::from_secs_f64({
+                let raw = self.poll_s(turn, crate::handler_routes::TURN_POLL_S);
+                if raw.is_finite() {
+                    raw.max(0.0)
+                } else {
+                    crate::handler_routes::TURN_POLL_S
+                }
+            });
             tokio::select! {
                 changed = rx.changed() => {
                     if changed.is_err() {

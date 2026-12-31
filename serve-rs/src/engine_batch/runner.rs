@@ -15,7 +15,12 @@ pub(super) struct QueueLines {
 
 impl LineQueue for QueueLines {
     fn get(&mut self, timeout: f64) -> Result<Option<String>, QueueEmpty> {
-        let end = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+        let clamped = if timeout.is_finite() {
+            timeout.max(0.0)
+        } else {
+            crate::engine_control::WAIT_CAP_S
+        };
+        let end = Instant::now() + Duration::from_secs_f64(clamped);
         loop {
             let now = Instant::now();
             if now >= end {

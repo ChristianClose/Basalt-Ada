@@ -58,12 +58,20 @@ pub(super) fn drain_slot(
         } else {
             SLOT_DRAIN_LONG_STEP_S
         };
-        let mut wait = step.min(Duration::from_secs_f64((end - monotonic_secs()).max(0.0)));
-        if silence_s > 0.0 {
+        let mut wait = if end.is_finite() {
+            let rem = (end - monotonic_secs()).clamp(0.0, step.as_secs_f64());
+            Duration::from_secs_f64(rem)
+        } else {
+            step
+        };
+        if silence_s > 0.0 && silence_s.is_finite() {
             // Python: `deadline = max(heard, batch_progress) + silence; wait = min(wait,
             //          deadline - now)`.
             let deadline = heard.max((seams.batch_progress)()) + silence_s;
-            wait = wait.min(Duration::from_secs_f64((deadline - monotonic_secs()).max(0.0)));
+            let rem = deadline - monotonic_secs();
+            if rem.is_finite() {
+                wait = wait.min(Duration::from_secs_f64(rem.max(0.0)));
+            }
         }
         match q.get_timeout(wait) {
             Ok(QueueItem::Line(line)) => {
