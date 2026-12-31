@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/units.hpp"
 #include <cmath>
 #include <exception>
 #include <string>
@@ -70,7 +71,7 @@ bool Verifier::capture_batch(int R, std::string& err) {
     size_t free_after = 0;
     basalt::core::gpu_mem_info(&free_after, &total_b);
     basalt::log::info("basalt verify", "captured the batch window for %d rows (%.1f MiB)", R,
-                      free_before > free_after ? (double) (free_before - free_after) / 1048576.0 : 0.0);
+                      free_before > free_after ? (double) (free_before - free_after) / basalt::units::kBytesPerMiBF : 0.0);
     return true;
 }
 

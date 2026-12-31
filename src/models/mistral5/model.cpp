@@ -28,6 +28,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -232,7 +233,7 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     dhead_[0] = {w, n, K};
     dmap_[0] = map;
     basalt::log::info("basalt mistral5", "draft head: %lld of %d tokens (%s, %.0f MiB)", (long long) n, V, path.c_str(),
-                      (double) mx8_bytes(n, K) / 1048576.0);
+                      (double) mx8_bytes(n, K) / basalt::units::kBytesPerMiBF);
     return true;
 }
 
@@ -530,8 +531,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
-                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / basalt::units::kBytesPerMiBF, (double) cells / basalt::units::kBytesPerMiBF,
+                      (double) slot_bytes(g, mtp_, verify_rows_) / basalt::units::kBytesPerMiBF, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / basalt::units::kBytesPerMiBF);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -708,7 +709,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         }
         prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
-                          (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
+                          (double) prompt_reserve_bytes_ / basalt::units::kBytesPerMiBF, max_off, max_off == 1 ? "" : "s");
     }
     (void) req;
     if (dmap_[0]) {   // the head's rows are on the card now

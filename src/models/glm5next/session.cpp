@@ -16,6 +16,7 @@
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/units.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/prefill_plan.hpp"
@@ -146,7 +147,7 @@ int GlmSession::window_cap() {
             basalt::log::warn("basalt glm5next session",
                               "no window fits: %.0f MiB free, the pass still takes %.0f MiB outside a window and a "
                               "token's window costs %.0f MiB",
-                              free_bytes / 1048576.0, own / 1048576.0, one / 1048576.0);
+                              free_bytes / basalt::units::kBytesPerMiBF, own / basalt::units::kBytesPerMiBF, one / basalt::units::kBytesPerMiBF);
             return 0;
         }
         core::ExpertTier* t = model_.tier();
@@ -157,18 +158,18 @@ int GlmSession::window_cap() {
             t->shrink();
             basalt::log::warn("basalt glm5next session",
                               "%.0f MiB short of a window: the expert tier gives up the card copies beside its arena",
-                              need / 1048576.0);
+                              need / basalt::units::kBytesPerMiBF);
             continue;
         }
         if (!t->lend(need)) {
             basalt::log::warn("basalt glm5next session",
                               "%.0f MiB short of a window, and the expert tier cannot give up that much of its card copies",
-                              need / 1048576.0);
+                              need / basalt::units::kBytesPerMiBF);
             return 0;
         }
         basalt::log::warn("basalt glm5next session",
                           "the expert tier gives up %.0f MiB of card copies so a window fits; fewer experts stay on the card",
-                          need / 1048576.0);
+                          need / basalt::units::kBytesPerMiBF);
     }
 }
 
@@ -616,7 +617,7 @@ void GlmSession::open_ring(GlmForward* f, int total) {
     }
     if (!pm->open_ring())
         basalt::log::info("basalt glm5next session", "no room for the expert ring (%.2f GiB): the prompt stages its experts per launch",
-                          pm->ring_bytes() / 1073741824.0);
+                          pm->ring_bytes() / basalt::units::kBytesPerGiBF);
 }
 
 void GlmSession::end_prompt() {

@@ -2,6 +2,7 @@
 #include "models/hy4flash/session_internal.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::hy4flash {
 
@@ -229,8 +230,8 @@ model::Result Session::prepare() {
         basalt::core::gpu_mem_info(&free1, &total);
         m_.drafter_bytes() = free0 > free1 ? free0 - free1 : 0;
         dfly_.release();
-        basalt::log::info("basalt hy4flash", "a slot's drafter takes %.0f MiB, its rings %.0f MiB", (double) m_.drafter_bytes() / 1048576.0,
-                          (double) running_bytes() / 1048576.0);
+        basalt::log::info("basalt hy4flash", "a slot's drafter takes %.0f MiB, its rings %.0f MiB", (double) m_.drafter_bytes() / basalt::units::kBytesPerMiBF,
+                          (double) running_bytes() / basalt::units::kBytesPerMiBF);
     }
     set_card(0);
     return {};

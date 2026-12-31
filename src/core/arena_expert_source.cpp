@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::core {
 
@@ -130,7 +131,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     // (a shared arena, --shared-expert-arena, may already be in RAM for another engine: not checked)
     if (basalt::platform::HostMemory hm; shared_arena_file.empty() && basalt::platform::host_available_memory(hm)) {
         const uint64_t need = want + (uint64_t) blob;
-        const double gib = 1073741824.0;
+        const double gib = basalt::units::kBytesPerGiBF;
         char buf[512];
         if (hm.cgroup_limit < need) {
             std::snprintf(buf, sizeof buf,
@@ -268,7 +269,7 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
     n_expert_ = n_expert;
     reads_ = 0;
     note_ = filled ? a->note + "; filled by another engine, nothing read" : a->note;
-    gib_per_s_ = arena_s > 0 ? (double) want / 1073741824.0 / arena_s : 0.0;
+    gib_per_s_ = arena_s > 0 ? (double) want / basalt::units::kBytesPerGiBF / arena_s : 0.0;
     return true;
 }
 

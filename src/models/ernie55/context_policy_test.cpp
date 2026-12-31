@@ -1,4 +1,5 @@
 // src/models/ernie55/context_policy_test.cpp - unit tests for ERNIE-5.5 elastic KV context planning and split ceiling.
+#include "basalt/units.hpp"
 #include "models/ernie55/context_policy.hpp"
 
 #include <cstdio>
@@ -68,7 +69,7 @@ int main() {
     check(startup_positions(kMax, 2, 100) == 2 * kElasticKvBaseBatch, "N below the bases holds the bases");
 
     // Tighter spare (300 MiB on Card 1) limits ceiling below 262K.
-    const double tight[2] = {4.0 * (double) (1ull << 30), 300.0 * 1048576.0};
+    const double tight[2] = {4.0 * (double) (1ull << 30), 300.0 * basalt::units::kBytesPerMiBF};
     const int64_t ceil2 = split_ceiling(kElasticKvBaseBatch, kMax, 2, tight, cells);
     check(ceil2 > kElasticKvBaseBatch && ceil2 < kMax, "300 MiB spare on Card 1 caps ceiling below 262K");
 

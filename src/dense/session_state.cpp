@@ -1,5 +1,6 @@
 // src/dense/session_state.cpp - a dense session's state out of the forward: the running state's checkpoints, the cells'
 // save and restore, and the KV pool's growth and trim.
+#include "basalt/units.hpp"
 #include "session_internal.hpp"
 
 namespace basalt::dense {
@@ -117,8 +118,8 @@ std::string Session::kv_pool_line() const {
     if (st_.pooled.empty()) return {};
     char line[200];
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                  (double) m_.kv_pool.pool.free() / 1048576.0, (double) m_.kv_pool.pool.budget() / 1048576.0,
-                  (long long) st_.pooled.backed(), (double) st_.pooled.backing() / 1048576.0);
+                  (double) m_.kv_pool.pool.free() / basalt::units::kBytesPerMiBF, (double) m_.kv_pool.pool.budget() / basalt::units::kBytesPerMiBF,
+                  (long long) st_.pooled.backed(), (double) st_.pooled.backing() / basalt::units::kBytesPerMiBF);
     return line;
 }
 

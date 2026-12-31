@@ -22,6 +22,7 @@
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
@@ -162,7 +163,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
         dev_.emplace(name, std::move(d));
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
-                 (double) total / (1024.0 * 1024.0 * 1024.0));
+                 (double) total / basalt::units::kBytesPerGiBF);
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
@@ -436,7 +437,7 @@ bool DsModel::resolve_context(int64_t requested, std::string& err) {
     context_room_ = full > backed ? full - backed : 0;
     core::LoadProgress::kv(core::LoadProgress::cuda(0), backed, ctx_);
     basalt::log::info("basalt deepseek41", "context %lld tokens (caches of a full context: %.2f GiB, --kv %s)%s%s%s", (long long) ctx_,
-                 (double) full / (1024.0 * 1024.0 * 1024.0), cache_format_ == CacheFormat::Fp8 ? "fp8" : "fp16",
+                 (double) full / basalt::units::kBytesPerGiBF, cache_format_ == CacheFormat::Fp8 ? "fp8" : "fp16",
                  cards() > 1 ? " (per card where they stand)" : "",
                  note.empty() ? "" : "; ", note.c_str());
     return true;
@@ -668,7 +669,7 @@ bool DsModel::split_place(const model::SplitCut& cut, const std::vector<int>& de
                       device_, cut_, g.n_layers - 1, second_);
     if (split_dsp_head_ > 0)
         basalt::log::info("basalt deepseek41", "drafter card %d (%.2f GiB beside it)", drafter_card_,
-                          (double) (drafter_card_ == 0 ? split_dsp_card0_ : split_dsp_head_) / (1024.0 * 1024.0 * 1024.0));
+                          (double) (drafter_card_ == 0 ? split_dsp_card0_ : split_dsp_head_) / basalt::units::kBytesPerGiBF);
     return true;
 }
 
@@ -896,7 +897,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                 kernels::q6k_vproxy_pack(head->ptr, (int) pack_.geo.n_embd, pack_.geo.n_vocab, vhead_proxy_, nullptr);
                 if (cudaDeviceSynchronize() == cudaSuccess) {
                     basalt::log::info("basalt deepseek41", "q6k_vhead proxy: %.0f MiB on GPU %d",
-                                      (double) pb / (1024.0 * 1024.0), head->device);
+                                      (double) pb / basalt::units::kBytesPerMiBF, head->device);
                     for (auto& s : sessions)
                         if (s) attach_session_vhead(*s);
                 } else {

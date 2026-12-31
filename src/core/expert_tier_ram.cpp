@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/units.hpp"
 #include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
@@ -480,7 +481,7 @@ bool ExpertTier::land_ram(std::string& err) {
                 if (!first) first = &pin;
             }
         }
-        constexpr double GiB = 1073741824.0;
+        constexpr double GiB = basalt::units::kBytesPerGiBF;
         basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned (%.2f GiB through host VMM), %.2f GiB pageable",
                           pinned / GiB, vmm / GiB, pageable / GiB);
         if (first)
@@ -507,7 +508,7 @@ bool ExpertTier::land_ram(std::string& err) {
                             ? ram_compact_span_[(size_t) l]
                             : s_.layers[(size_t) l].blob_bytes * (uint64_t) cover_;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
-                 (double) loaded_bytes / 1073741824.0, cover_, n_expert_, s);
+                 (double) loaded_bytes / basalt::units::kBytesPerGiBF, cover_, n_expert_, s);
     return true;
 }
 

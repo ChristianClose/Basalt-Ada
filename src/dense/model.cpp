@@ -19,6 +19,7 @@
 #include "basalt/log.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -592,7 +593,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
             return false;
     }
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
-                      (double) budget / 1073741824.0, (double) pool_conv_bytes(m, 1) / 1048576.0,
+                      (double) budget / basalt::units::kBytesPerGiBF, (double) pool_conv_bytes(m, 1) / basalt::units::kBytesPerMiBF,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }
@@ -662,7 +663,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         }
         m->mmproj->release();
         basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in %s RAM, on the card per request",
-                          (double) m->encoder->weights_bytes() / 1073741824.0,
+                          (double) m->encoder->weights_bytes() / basalt::units::kBytesPerGiBF,
                           m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||

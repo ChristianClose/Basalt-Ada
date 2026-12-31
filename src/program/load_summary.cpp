@@ -2,6 +2,7 @@
 #include "basalt/program/load_summary.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +25,7 @@ std::string pct(unsigned long long a, unsigned long long b) {
 }
 std::string gib(unsigned long long bytes) {
     char b[32];
-    std::snprintf(b, sizeof b, "%.1f", (double) bytes / 1073741824.0);
+    std::snprintf(b, sizeof b, "%.1f", (double) bytes / basalt::units::kBytesPerGiBF);
     return b;
 }
 }  // namespace

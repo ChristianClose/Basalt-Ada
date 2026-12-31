@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -78,7 +79,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const double gib = (double) bytes / 1073741824.0;
+    const double gib = (double) bytes / basalt::units::kBytesPerGiBF;
 
     if (!share_group.empty()) {
         const std::string key =
@@ -189,7 +190,7 @@ bool RamTable::await_ready(std::string& err) {
     if (shared_.await_ready(pending_part_.c_str())) {
         attached_ = true;
         basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM, duplicate read skipped",
-                          pending_part_.c_str(), (double) bytes_ / 1073741824.0);
+                          pending_part_.c_str(), (double) bytes_ / basalt::units::kBytesPerGiBF);
         pending_path_.clear();
         pending_part_.clear();
         pending_offset_ = 0;

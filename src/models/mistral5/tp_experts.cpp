@@ -4,6 +4,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/expert_spill.hpp"
+#include "basalt/units.hpp"
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -163,7 +164,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "tensor-mode experts: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
                       "(%d pool workers, RAM tier %.1f GiB)", (long long) n[0], p.dev[0], (long long) n[1], p.dev[1],
-                      (long long) n[2], p.pool->workers(), (double) p.ram_total / 1073741824.0);
+                      (long long) n[2], p.pool->workers(), (double) p.ram_total / basalt::units::kBytesPerGiBF);
     return true;
 }
 
@@ -344,7 +345,7 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         p.shrunk[r] = !all;
         if (!ok || (gained[r] > 0 && !all))
             basalt::log::warn("basalt mistral5", "GPU %d expert tier takes back %.2f of %.2f GiB lent (%lld MiB free)%s%s",
-                              p.dev[r], (double) gained[r] / 1073741824.0, (double) lent / 1073741824.0,
+                              p.dev[r], (double) gained[r] / basalt::units::kBytesPerGiBF, (double) lent / basalt::units::kBytesPerGiBF,
                               (long long) (fr[r] >> 20), ok ? "" : ": ", e.c_str());
     };
     worker.run_pair([&] { const core::OnDevice on(p.dev[0]); grow_r(0); }, [&] { grow_r(1); });

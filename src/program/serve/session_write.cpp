@@ -1,5 +1,6 @@
 // src/program/serve/session_write.cpp - the session server's writes of a conversation: its capture, the streamed write
 // and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
+#include "basalt/units.hpp"
 #include "card_kv.hpp"
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
@@ -340,7 +341,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           basalt::core::ConversationStore::room_text(disk.put_room(disk_estimate, disk_queue_cap())),
                           (unsigned long long) (disk.queued_bytes() >> 20),
                           (long long) o.conversation_cache_disk_queue_mib,
-                          (double) disk.volume_free() / 1073741824.0, o.conversation_cache_dir.c_str());
+                          (double) disk.volume_free() / basalt::units::kBytesPerGiBF, o.conversation_cache_dir.c_str());
         return true;
     }
     if (to_disk && !disk.takes(disk_estimate, disk_queue_cap())) {
@@ -384,7 +385,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         const size_t bytes = image.bytes();
         if (conversations->put(std::move(image), held))
             basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
-                              live.size(), (double) bytes / 1048576.0,
+                              live.size(), (double) bytes / basalt::units::kBytesPerMiBF,
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     }
     report_conversations();
@@ -452,7 +453,7 @@ bool SessionRuntime::park_untiered() {
     const size_t bytes = image.bytes();
     conversations->put_slot(std::move(image), bs.size());
     basalt::log::info("basalt serve", "conversation cache: the outgoing conversation of %zu tokens went to RAM (%.0f MiB) in %.0f ms",
-                      live.size(), (double) bytes / 1048576.0, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                      live.size(), (double) bytes / basalt::units::kBytesPerMiBF, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (reused) basalt::log::info("basalt serve", "park KV: reused %zu MiB", reused >> 20);
     report_conversations();
     return true;

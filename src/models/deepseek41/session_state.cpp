@@ -1,4 +1,5 @@
 // src/models/deepseek41/session_state.cpp - Session state: running state, memory limits, expert counts and map, cell save and restore, KV trim and room.
+#include "basalt/units.hpp"
 #include "models/deepseek41/session_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -181,8 +182,8 @@ std::string Session::kv_pool_line() const {
     const core::KvPool& p = m_.kv_pool(0).pool;
     uint64_t backed = 0;
     for (const CardKv& c : kv_by_card()) backed += c.bytes;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / basalt::units::kBytesPerMiBF,
+                  (double) p.budget() / basalt::units::kBytesPerMiBF, (double) backed / basalt::units::kBytesPerMiBF);
     return line;
 }
 

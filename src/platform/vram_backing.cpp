@@ -2,6 +2,7 @@
 #include "basalt/platform/vram_backing.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -104,7 +105,7 @@ ULONG CALLBACK on_power(PVOID, ULONG type, PVOID) {
     const uint64_t back = restore_vram_backing(&refused);
     if (back > 0 || refused > 0)
         basalt::log::info("basalt serve", "going to sleep: %.2f GiB of VRAM backing committed again%s",
-                          (double) back / 1073741824.0,
+                          (double) back / basalt::units::kBytesPerGiBF,
                      refused > 0 ? " (the commit limit refused the rest: the VRAM may not survive the sleep)" : "");
     return 0;
 }

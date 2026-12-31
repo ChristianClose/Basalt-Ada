@@ -2,6 +2,7 @@
 // allocation still read back intact, a region judged only once, a freed address reused by a new allocation,
 // restore_vram_backing, cudaFree afterwards.
 #include "basalt/platform/vram_backing.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -74,8 +75,8 @@ int main() {
     check(!s.evictions, "the eviction count reads and nothing was evicted from this process");
     const uint64_t after = private_bytes();
     std::printf("     released %.3f GiB in %llu regions, kept %.3f GiB; private %.3f -> %.3f GiB\n",
-                (double) s.released_bytes / 1073741824.0, (unsigned long long) s.released_regions,
-                (double) s.kept_bytes / 1073741824.0, (double) charged / 1073741824.0, (double) after / 1073741824.0);
+                (double) s.released_bytes / basalt::units::kBytesPerGiBF, (unsigned long long) s.released_regions,
+                (double) s.kept_bytes / basalt::units::kBytesPerGiBF, (double) charged / basalt::units::kBytesPerGiBF, (double) after / basalt::units::kBytesPerGiBF);
     check(s.released_bytes >= n, "the allocation's whole backing is released");
     check(charged - after >= n, "the process commit falls by at least the allocation");
 

@@ -8,6 +8,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -137,7 +138,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     const size_t pinned = Stage::kSlots * (T * H * 2 + L.kv_bytes) + L.tap_rows.size() * T * H * 2 + L.state_bytes +
                           core::StagedCopy::kBufs * kStatePiece;
     basalt::log::info("basalt dense", "prompt split: CUDA%d reads layers %d-%d of prompts over %d tokens; %.2f GiB of page-locked "
-                      "hand-off buffers", dev, l_min, g.n_layers - 1, 2 * kChunk, (double) pinned / 1073741824.0);
+                      "hand-off buffers", dev, l_min, g.n_layers - 1, 2 * kChunk, (double) pinned / basalt::units::kBytesPerGiBF);
     return p;
 }
 

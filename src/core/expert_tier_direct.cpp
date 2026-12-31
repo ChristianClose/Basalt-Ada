@@ -5,6 +5,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -189,7 +190,7 @@ void ExpertTier::seed_direct_ext() {
     }
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     basalt::log::info(s_.area.c_str(), "VRAM direct file tier seeded %zu ext experts (%.2f GiB) in %.2f s",
-                      seeded, (double) total_bytes / 1073741824.0, sec);
+                      seeded, (double) total_bytes / basalt::units::kBytesPerGiBF, sec);
 }
 
 int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start) {

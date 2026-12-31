@@ -1,5 +1,6 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
+#include "basalt/units.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
 
@@ -618,8 +619,8 @@ Flow SessionRequest::complete_begin() {
     }
     basalt::log::info("basalt decode host", "ms/window: %s; adapt thread %.3f; swaps copied %.1f MiB in, %.1f MiB out",
                       phases.c_str(), (double) (adapt.worker_ns - adapt0_.worker_ns) / (w * 1e6),
-                      (double) (adapt.in_bytes - adapt0_.in_bytes) / 1048576.0,
-                      (double) (adapt.out_bytes - adapt0_.out_bytes) / 1048576.0);
+                      (double) (adapt.in_bytes - adapt0_.in_bytes) / basalt::units::kBytesPerMiBF,
+                      (double) (adapt.out_bytes - adapt0_.out_bytes) / basalt::units::kBytesPerMiBF);
     return Flow::proceed;
 }
 

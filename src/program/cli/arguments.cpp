@@ -12,6 +12,7 @@
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -277,7 +278,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             basalt::log::error("basalt generate", "--resident-budget-gib needs a finite number > 0");
             return 2;
         }
-        o.resident_budget = (uint64_t) (gib * 1073741824.0);
+        o.resident_budget = (uint64_t) (gib * basalt::units::kBytesPerGiBF);
         o.resident_budget_given = true;
         break;
     }

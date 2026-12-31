@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/units.hpp"
 #include "common.hpp"
 
 #include <numeric>
@@ -179,7 +180,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             }
             dense_size = kept;
             basalt::log::info("basalt hc8", "the draft layer's hyper-connection matrices as 8-bit copies only (%.1f MiB "
-                                 "of bf16 left out)", (double) staged / 1048576.0);
+                                 "of bf16 left out)", (double) staged / basalt::units::kBytesPerMiBF);
         }
         const cudaError_t alloc = cudaMalloc((void**) &dense_, dense_size);
         if (alloc != cudaSuccess) {
@@ -435,7 +436,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 vram_ += tb;
                 basalt::log::info("basalt mtp", "draft K/V: %d slot stores in place, %lld pages apart; %.1f MiB of "
                                   "working K/V backed whole, %.1f MiB of page tables", n_stores_, (long long) view_pages_,
-                                  (double) vb / 1048576.0, (double) tb / 1048576.0);
+                                  (double) vb / basalt::units::kBytesPerMiBF, (double) tb / basalt::units::kBytesPerMiBF);
             }
         }
     }
@@ -538,15 +539,15 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
     if (mtp_vram_slots_ > 0) {
         basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f MiB [%d/%d VRAM LRU + %.0f MiB mapped RAM], dense %.0f), files read in %.2f s",
-                     (double) vram_ / 1048576.0, (double) mtp_vram_slots_ * blob / 1048576.0,
-                     mtp_vram_slots_, (int) mtp_n_expert_, (double) mtp_n_expert_ * blob / 1048576.0,
-                     (double) tensors_.back().off / 1048576.0, files_s);
+                     (double) vram_ / basalt::units::kBytesPerMiBF, (double) mtp_vram_slots_ * blob / basalt::units::kBytesPerMiBF,
+                     mtp_vram_slots_, (int) mtp_n_expert_, (double) mtp_n_expert_ * blob / basalt::units::kBytesPerMiBF,
+                     (double) tensors_.back().off / basalt::units::kBytesPerMiBF, files_s);
     } else {
         basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                     (double) vram_ / 1048576.0, (double) mtp_n_expert_ * blob / 1048576.0,
-                     (double) tensors_.back().off / 1048576.0, files_s,
+                     (double) vram_ / basalt::units::kBytesPerMiBF, (double) mtp_n_expert_ * blob / basalt::units::kBytesPerMiBF,
+                     (double) tensors_.back().off / basalt::units::kBytesPerMiBF, files_s,
                      files_s > 0 ? ((double) mtp_n_expert_ * blob + (double) tensors_.back().off) /
-                                       1048576.0 / files_s : 0.0);
+                                       basalt::units::kBytesPerMiBF / files_s : 0.0);
     }
     return true;
 }

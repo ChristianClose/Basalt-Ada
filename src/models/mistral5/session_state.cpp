@@ -14,6 +14,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -255,14 +256,14 @@ std::string Session::kv_pool_line() const {
         const core::KvPool& p0 = m_.kv_pool(0).pool;
         const core::KvPool& p1 = m_.kv_pool(1).pool;
         std::snprintf(line, sizeof line, "KV pool %.0f/%.0f of %.0f/%.0f MiB free, this slot backs %.0f/%.0f MiB",
-                      (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0,
-                      (double) p0.budget() / 1048576.0, (double) p1.budget() / 1048576.0,
-                      (double) pk_.backing() / 1048576.0, (double) r1_.pk.backing() / 1048576.0);
+                      (double) p0.free() / basalt::units::kBytesPerMiBF, (double) p1.free() / basalt::units::kBytesPerMiBF,
+                      (double) p0.budget() / basalt::units::kBytesPerMiBF, (double) p1.budget() / basalt::units::kBytesPerMiBF,
+                      (double) pk_.backing() / basalt::units::kBytesPerMiBF, (double) r1_.pk.backing() / basalt::units::kBytesPerMiBF);
         return line;
     }
     const core::KvPool& p = m_.kv_pool().pool;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / basalt::units::kBytesPerMiBF,
+                  (double) p.budget() / basalt::units::kBytesPerMiBF, (double) pk_.backing() / basalt::units::kBytesPerMiBF);
     return line;
 }
 

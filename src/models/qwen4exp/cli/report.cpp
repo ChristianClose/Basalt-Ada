@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -131,7 +132,7 @@ void print_speculation(const SpeculationReport& report) {
                         (long long) swaps_total, o.adapt_every, ms_adapt / rounds);
         if (src.complement_ready())
             std::printf("%-24s %.2f GiB of experts in RAM, %lld exchanged with the VRAM tier, %lld blob reads from "
-                        "the file\n", "resident RAM", (double) src.resident_bytes() / 1073741824.0,
+                        "the file\n", "resident RAM", (double) src.resident_bytes() / basalt::units::kBytesPerGiBF,
                         (long long) src.exchanges(), (long long) src.file_reads());
         if (srcp == &src) {  // CS-T: the RAM and file tiers (the GPU cache's share is the hit rate above)
             std::printf("%-24s decode: RAM %lld blobs, files %lld blobs, %.1f MB read from the files\n",
@@ -146,7 +147,7 @@ void print_speculation(const SpeculationReport& report) {
         if (use_mtp && rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), MTP prompt %.1f ms, %.0f MiB of VRAM\n", "mtp",
                         mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, mtp.ms_prefill,
-                        (double) mtp.vram_bytes() / 1048576.0);
+                        (double) mtp.vram_bytes() / basalt::units::kBytesPerMiBF);
 }
 
 double print_generation(const Options& o, const std::vector<int64_t>& produced, int64_t n_prompt,

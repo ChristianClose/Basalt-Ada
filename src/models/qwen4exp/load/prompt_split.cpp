@@ -8,6 +8,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -306,7 +307,7 @@ int prompt_split(Context& context) {
                 if (avail < need + keep) {
                     char why[160];
                     std::snprintf(why, sizeof why, "RAM: %.1f GiB pinnable, it takes %.1f GiB beside %.1f GiB kept",
-                                  (double) avail / 1073741824.0, (double) need / 1073741824.0, (double) keep / 1073741824.0);
+                                  (double) avail / basalt::units::kBytesPerGiBF, (double) need / basalt::units::kBytesPerGiBF, (double) keep / basalt::units::kBytesPerGiBF);
                     basalt::core::log_prompt_split_off("basalt generate", why);
                 } else {
                     split_stages = (int) pstages.size() + 1;

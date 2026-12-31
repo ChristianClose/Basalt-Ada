@@ -1,5 +1,6 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
+#include "basalt/units.hpp"
 #include "park_due.hpp"
 #include "session_runtime.hpp"
 
@@ -251,8 +252,8 @@ bool SessionRuntime::park_idle_slot(int b) {
     char where[96];
     if (!has_conv) std::snprintf(where, sizeof where, "uncached");
     else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
-                                   (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
-    else if (written) std::snprintf(where, sizeof where, "to disk from the session (%.0f MiB)", (double) written_bytes / 1048576.0);
+                                   (double) bytes / basalt::units::kBytesPerMiBF, (unsigned long long) (conversations->locked_bytes() >> 20));
+    else if (written) std::snprintf(where, sizeof where, "to disk from the session (%.0f MiB)", (double) written_bytes / basalt::units::kBytesPerMiBF);
     else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
     else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
     basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",

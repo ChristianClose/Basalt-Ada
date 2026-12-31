@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/units.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -97,7 +98,7 @@ int resident_load(Context& context) {
             const uint64_t copy = o.resident_budget > 0 ? requested : std::min({auto_resident_bytes, complement, room_avail});
             const uint64_t file_bytes = complement - std::min(copy, room_total);
             if (o.resident_budget > 0 && requested > room_avail) {
-                constexpr double kGiB = 1073741824.0;
+                constexpr double kGiB = basalt::units::kBytesPerGiBF;
                 basalt::log::warn("basalt generate", "--resident-budget-gib %s exceeds available-room estimate %s (%.1f GiB "
                                      "available, %.1f GiB reserve/cache/driver overhead); total-room cap %s",
                              gib_text(o.resident_budget).c_str(), gib_text(room_avail).c_str(), (double) avail / kGiB,
@@ -105,7 +106,7 @@ int resident_load(Context& context) {
                              gib_text(room_total).c_str());
             }
             if (avail > 0) {
-                constexpr double kGiB = 1073741824.0;
+                constexpr double kGiB = basalt::units::kBytesPerGiBF;
                 basalt::log::info("basalt generate", "RAM floor %.1f GiB (%.1f file cache) of %.1f GiB free, %.1f GiB "
                                      "experts on SSD, RAM copy target %.1f GiB",
                                   (double) (avail - room_avail) / kGiB, (double) cache_keep / kGiB, (double) avail / kGiB,
@@ -167,7 +168,7 @@ int resident_load(Context& context) {
                                                     basalt::core::FileExpertSource::kResidentWhatFits, &rank, o.serve);
             if (resident_ok) {
                 basalt::log::warn("basalt generate", "the whole complement does not fit in RAM (%s); the hottest %.2f GiB "
-                                     "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / 1073741824.0);
+                                     "are kept in RAM", whole_err.c_str(), (double) src.resident_bytes() / basalt::units::kBytesPerGiBF);
             }
             else
                 err = whole_err + "; " + err;
@@ -194,7 +195,7 @@ int resident_load(Context& context) {
                 if (o.serve) basalt::platform::watch_resident_ram(true, src.resident_bytes());
                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                      "cache; adaptive swaps %s",
-                             (double) src.resident_bytes() / 1073741824.0,
+                             (double) src.resident_bytes() / basalt::units::kBytesPerGiBF,
                              src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                              (long long) xcache.resident(),
                              o.adapt_every > 0 && o.adapt_swaps > 0 ? "on" : "off");

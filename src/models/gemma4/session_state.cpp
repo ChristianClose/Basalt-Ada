@@ -1,5 +1,6 @@
 // src/models/gemma4/session_state.cpp - a Gemma 4 session's state out of the forward: the rings' checkpoints, the full
 // layers' cells, the KV pool's growth and trim, and the expert counts.
+#include "basalt/units.hpp"
 #include "models/gemma4/session_internal.hpp"
 
 namespace basalt::models::gemma4 {
@@ -157,8 +158,8 @@ std::string Session::kv_pool_line() const {
     if (pooled_.empty()) return {};
     char line[200];
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                  (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
-                  (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+                  (double) m_.kv_pool().pool.free() / basalt::units::kBytesPerMiBF, (double) m_.kv_pool().pool.budget() / basalt::units::kBytesPerMiBF,
+                  (long long) pooled_.backed(), (double) pooled_.backing() / basalt::units::kBytesPerMiBF);
     return line;
 }
 

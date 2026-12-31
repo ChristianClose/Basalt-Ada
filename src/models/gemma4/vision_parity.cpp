@@ -10,6 +10,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/units.hpp"
 #include "models/gemma4/vision.hpp"
 
 #include <chrono>
@@ -77,7 +78,7 @@ int main(int argc, char** argv) {
     if (!gpu.init(mp, cells, err)) { std::printf("cuda init: %s\n", err.c_str()); return 2; }
     const int patch = mp.hp().patch, k = mp.hp().merge, width = mp.hp().proj;
     std::printf("encoder: %d layers, %d wide, cells of %d x %d patches, device region %.0f MiB (weights %.0f MiB) for %d cells\n",
-                mp.hp().layers, mp.hp().embd, k, k, gpu.device_bytes() / 1048576.0, gpu.weights_bytes() / 1048576.0, cells);
+                mp.hp().layers, mp.hp().embd, k, k, gpu.device_bytes() / basalt::units::kBytesPerMiBF, gpu.weights_bytes() / basalt::units::kBytesPerMiBF, cells);
     for (const std::string& path : images) {
         std::ifstream f(path, std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

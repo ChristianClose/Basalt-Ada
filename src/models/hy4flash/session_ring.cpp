@@ -1,4 +1,5 @@
 // src/models/hy4flash/session_ring.cpp - Session expert ring and file reads, the CPU share and plan, share layers and the away staging, and the zero-copy checks.
+#include "basalt/units.hpp"
 #include "models/hy4flash/session_internal.hpp"
 
 namespace basalt::models::hy4flash {
@@ -82,7 +83,7 @@ bool Session::ring_open(int want_cap, bool allow_shrink) {
     away_.assign((size_t) (g_.n_layers - g_.n_dense), {});
     if (ring_cap_ < g_.n_expert)
         basalt::log::info("basalt hy4flash", "expert ring: %d of %d experts per layer (%.2f GiB)",
-                          ring_cap_, g_.n_expert, (double) expert_ring_bytes(ring_cap_) / 1073741824.0);
+                          ring_cap_, g_.n_expert, (double) expert_ring_bytes(ring_cap_) / basalt::units::kBytesPerGiBF);
     return true;
 }
 

@@ -2,6 +2,7 @@
 // driver library).  Read the header first.
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -143,7 +144,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     CUdeviceptr p = 0;
     const auto refused = [&](const char* op, CUresult error, uint64_t off) {
         basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
-                          op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
+                          op, off / basalt::units::kBytesPerGiBF, n / basalt::units::kBytesPerGiBF, dev, error_name(error), (int) error);
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }

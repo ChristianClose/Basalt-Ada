@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::qwen35 {
 
@@ -368,10 +369,10 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
     basalt::log::info("basalt qwen35", "%zu tensors, %.2f GiB on the GPU, %.2f GiB of embedding in %s; "
-                      "%.2f GiB free", n_tensors_, (double) dev_bytes_ / 1073741824.0, (double) embd_bytes / 1073741824.0,
-                      embd_ ? "page-locked RAM" : "VRAM", (double) free_b / 1073741824.0);
+                      "%.2f GiB free", n_tensors_, (double) dev_bytes_ / basalt::units::kBytesPerGiBF, (double) embd_bytes / basalt::units::kBytesPerGiBF,
+                      embd_ ? "page-locked RAM" : "VRAM", (double) free_b / basalt::units::kBytesPerGiBF);
     if (split_at_ > 0 && !many)
-        basalt::log::info("basalt qwen35", "layer split: %.2f GiB of layers %d-%d on CUDA%d", (double) peer_bytes_ / 1073741824.0, split_at_,
+        basalt::log::info("basalt qwen35", "layer split: %.2f GiB of layers %d-%d on CUDA%d", (double) peer_bytes_ / basalt::units::kBytesPerGiBF, split_at_,
                           g.n_layers - 1, req.gpus.cards[1].device);
     o.host_embedding_bytes = embd_ ? embd_bytes : 0;
     o.gpu_weight_bytes = dev_bytes_ + peer_bytes_ + (embd_dev_ ? embd_bytes : 0);
@@ -397,7 +398,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         basalt::log::info("basalt qwen35", "K/V streaming: %lld of %lld cells per attention layer in VRAM, %.2f GiB in page-locked "
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
-                          (double) host_b / 1073741824.0);
+                          (double) host_b / basalt::units::kBytesPerGiBF);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
     if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
         err = basalt::core::refuse_settings(why);
@@ -491,7 +492,7 @@ bool Loaded::split_place(const model::SplitCut& cut, const std::vector<int>& dev
         const int end = i + 1 < cut.first.size() ? cut.first[i + 1] : geo_->n_layers;
         char buf[96];
         std::snprintf(buf, sizeof buf, " layers %d-%d (%.2f GiB) on CUDA%d%s", cut.first[i], end - 1,
-                      (double) cut.need[i] / 1073741824.0, devices[i], i + 1 == devices.size() ? "" : ",");
+                      (double) cut.need[i] / basalt::units::kBytesPerGiBF, devices[i], i + 1 == devices.size() ? "" : ",");
         line += buf;
     }
     basalt::log::info("basalt qwen35", "%s", line.c_str());

@@ -6,6 +6,7 @@
 
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -26,7 +27,7 @@ void Engine::vram_commit_sweep() {
     const basalt::platform::BackingSweep sweep = basalt::platform::release_vram_backing();
     if (sweep.released_bytes >= (64ull << 20))
         basalt::log::info("basalt serve", "VRAM commit: %.2f GiB more given back (%.2f GiB in all)",
-                          (double) sweep.released_bytes / 1073741824.0, (double) sweep.total_released / 1073741824.0);
+                          (double) sweep.released_bytes / basalt::units::kBytesPerGiBF, (double) sweep.total_released / basalt::units::kBytesPerGiBF);
 }
 
 // the prompt path's loan with `live` slots: its chunk as large as fits, and the first slot it covers
@@ -111,7 +112,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
     }
     src.homes_commit();
     basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
-                 (double) src.homes_bytes() / 1048576.0);
+                 (double) src.homes_bytes() / basalt::units::kBytesPerMiBF);
     return true;
 }
 
@@ -306,8 +307,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                     src.home_release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             const uint64_t freed = src.homes_reclaim() + src.homes_compact();
             basalt::log::info("basalt serve", "VRAM: %zu RAM homes released, %.0f MiB freed, %.0f MiB kept for the "
-                              "prompt loan (slots from %lld)", released, (double) freed / 1048576.0,
-                              (double) src.homes_bytes() / 1048576.0,
+                              "prompt loan (slots from %lld)", released, (double) freed / basalt::units::kBytesPerMiBF,
+                              (double) src.homes_bytes() / basalt::units::kBytesPerMiBF,
                               (long long) std::min<int64_t>(loan_from, xcache.slots()));
         }
     }
@@ -320,7 +321,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     basalt::log::info("basalt serve", "%s: the expert cache %lld -> %lld of %lld slots "
                          "(%.2f of %.2f GiB), %lld MiB free now, prompt chunk %lld, in %.0f ms%s",
                  asked.c_str(), (long long) before, (long long) xcache.slots(), (long long) xcache.full_slots(),
-                 (double) xcache.mapped_bytes() / 1073741824.0, (double) xcache.full_bytes() / 1073741824.0,
+                 (double) xcache.mapped_bytes() / basalt::units::kBytesPerGiBF, (double) xcache.full_bytes() / basalt::units::kBytesPerGiBF,
                  (long long) (free_b >> 20), (long long) o.prefill_chunk,
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), note.c_str());
     char line[400];
@@ -339,7 +340,7 @@ int Engine::init_memory() {
     // experts the copy left out
     if (const uint64_t held = basalt::core::host_plan_release(); held > 0)
         basalt::log::info("basalt serve", "RAM: %.2f GiB held for host buffers not made, given back",
-                          (double) held / 1073741824.0);
+                          (double) held / basalt::units::kBytesPerGiBF);
     if (g.dense()) return 0;   // no experts: no RAM copy to top up, no tiers to report
     if (srcp == &src && src.complement_ready() && o.resident_budget == 0) {
         int64_t n_top = 0;
@@ -349,15 +350,15 @@ int Engine::init_memory() {
         if (add > 0) {
             basalt::platform::watch_resident_ram(true, src.resident_bytes() + add);
             basalt::log::info("basalt generate", "RAM top-up: +%.2f GiB, %lld experts (total %.2f GiB)",
-                         (double) add / 1073741824.0, (long long) n_top,
-                         (double) (src.resident_bytes() + add) / 1073741824.0);
+                         (double) add / basalt::units::kBytesPerGiBF, (long long) n_top,
+                         (double) (src.resident_bytes() + add) / basalt::units::kBytesPerGiBF);
         }
     }
     report_expert_tiers();
     // a VRAM shrink's RAM homes stop 256 MiB above the reserve
     src.set_homes_reserve(256ull << 20);
     if (const uint64_t avail = basalt::platform::available_memory(); avail > 0)
-        basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / 1073741824.0);
+        basalt::log::info("basalt serve", "RAM %.2f GiB free", (double) avail / basalt::units::kBytesPerGiBF);
     return 0;
 }
 

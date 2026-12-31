@@ -1,5 +1,6 @@
 // src/models/museglimmer/session_state.cpp - a Muse Glimmer session's state out of the forward: the rings' checkpoints, the
 // global layers' cells, the KV pool's growth and trim.
+#include "basalt/units.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
 namespace basalt::models::museglimmer {
@@ -178,8 +179,8 @@ std::string Session::kv_pool_line() const {
         backing += pooled_[(size_t) c].backing();
     }
     char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
-                  (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / basalt::units::kBytesPerMiBF,
+                  (double) budget / basalt::units::kBytesPerMiBF, (long long) pooled_[0].backed(), (double) backing / basalt::units::kBytesPerMiBF);
     return line;
 }
 

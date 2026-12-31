@@ -18,6 +18,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -189,7 +190,7 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
     succ_ = ds;
     col_of_ = dc;
     basalt::log::info("basalt dflash2", "selector rows of %zu listed tokens on the device, the whole codebooks in %.1f MiB of "
-                      "pinned host memory", n, (double) ((size_t) sel_rows_ * rank * 4) / 1048576.0);
+                      "pinned host memory", n, (double) ((size_t) sel_rows_ * rank * 4) / basalt::units::kBytesPerMiBF);
     return true;
 }
 
@@ -626,7 +627,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         const uint64_t bytes = lane_bytes(c_, N, zs[k], mapped) + (lane_[k].ws.partial_floats + lane_[k].ws.tickets_n) * 4;
         basalt::log::info("basalt dflash2", "lane %d: %d tap rows (%d scratch, %s taps), %.1f MiB on the device",
                           k, lane_[k].rows, lane_[k].scratch_rows, mapped ? "mapped host" : "device",
-                          (double) bytes / 1048576.0);
+                          (double) bytes / basalt::units::kBytesPerMiBF);
     }
     // the block's input rows: the anchor (set per draft), then the mask token
     std::vector<int32_t> tk((size_t) RB, c_.mask_id);

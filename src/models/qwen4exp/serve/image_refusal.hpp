@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/image_refusal.hpp - the room for an image in free VRAM or in lent expert-cache slots.
 #pragma once
 
+#include "basalt/units.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -30,11 +31,11 @@ inline std::string image_lend_refusal(int64_t k, int64_t room, uint64_t need, in
         std::snprintf(buf, sizeof buf,
                       "the image needs %.2f GiB of expert-cache slots and the cache's %lld live slots hold %.2f GiB "
                       "(%lld of them can be lent)",
-                      (double) need / 1073741824.0, (long long) live_slots, (double) live_bytes / 1073741824.0,
+                      (double) need / basalt::units::kBytesPerGiBF, (long long) live_slots, (double) live_bytes / basalt::units::kBytesPerGiBF,
                       (long long) room);
     else
         std::snprintf(buf, sizeof buf, "the image needs %lld expert-cache slots (%.2f GiB) and %lld can be lent",
-                      (long long) k, (double) need / 1073741824.0, (long long) room);
+                      (long long) k, (double) need / basalt::units::kBytesPerGiBF, (long long) room);
     return buf;
 }
 

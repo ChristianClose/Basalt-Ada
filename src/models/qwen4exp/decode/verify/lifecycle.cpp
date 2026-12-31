@@ -32,6 +32,7 @@
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -627,7 +628,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
-                 (double) arena_b / 1048576.0,
+                 (double) arena_b / basalt::units::kBytesPerMiBF,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")
                                      : (all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : ""));
     return true;

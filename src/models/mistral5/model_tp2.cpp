@@ -19,6 +19,7 @@
 #include "basalt/platform/process.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 
@@ -476,7 +477,7 @@ bool Mistral5Model::draft_vocab_tp2(std::string& err) {
     basalt::log::info("basalt mistral5",
                       "tensor-mode sharded draft head: %lld + %lld of %d tokens across GPU %d/%d (%s, %.0f + %.0f MiB)",
                       (long long) n0, (long long) n1, V, device_, dev1_, path.c_str(),
-                      (double) w0_bytes / 1048576.0, (double) w1_bytes / 1048576.0);
+                      (double) w0_bytes / basalt::units::kBytesPerMiBF, (double) w1_bytes / basalt::units::kBytesPerMiBF);
     return true;
 }
 
@@ -733,7 +734,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
             basalt::log::warn("basalt mistral5", "tensor-mode mx_vhead proxy skipped (insufficient VRAM)");
         } else {
             basalt::log::info("basalt mistral5", "tensor-mode sharded mx_vhead proxy: %.0f + %.0f MiB across GPU %d/%d",
-                              (double) vb0 / 1048576.0, (double) vb1 / 1048576.0, device_, dev1_);
+                              (double) vb0 / basalt::units::kBytesPerMiBF, (double) vb1 / basalt::units::kBytesPerMiBF, device_, dev1_);
         }
     }
 

@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/units.hpp"
 
 #include <cstdio>
 
@@ -146,7 +147,7 @@ int sessions(Context& context) {
                 cudaMalloc(&st.i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
                 cudaGetLastError();
                 basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of int8 projections", st.dev,
-                                   (double) bytes / 1048576.0);
+                                   (double) bytes / basalt::units::kBytesPerMiBF);
                 return 1;
             }
             if (!i8.place(*context.model_file, st.wt, (uint8_t*) st.i8, lb, le, false, st.dev, st.i8_q8_1, *context.reads, err)) {
@@ -154,7 +155,7 @@ int sessions(Context& context) {
                 return 1;
             }
             basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
-                              (double) bytes / 1048576.0);
+                              (double) bytes / basalt::units::kBytesPerMiBF);
         }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {
@@ -198,7 +199,7 @@ int sessions(Context& context) {
         size_t fb = 0, tb = 0;
         basalt::core::gpu_mem_info(&fb, &tb);
         basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights; %.2f GiB free (its session "
-                             "follows the split search)", st.dev, (double) fb / 1073741824.0);
+                             "follows the split search)", st.dev, (double) fb / basalt::units::kBytesPerGiBF);
     }
     GpuStage* const last_st = stages.empty() ? nullptr : stages.back().get();
 
@@ -316,18 +317,18 @@ int sessions(Context& context) {
                              (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                              (long long) o.max_context, ss.kv_disk->file_path().c_str(),
                              (int) ss.kv_disk->bypasses_cache(),
-                             (double) ss.kv_disk->host_bytes() / 1048576.0);
+                             (double) ss.kv_disk->host_bytes() / basalt::units::kBytesPerMiBF);
                 basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
                                   "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-layer rings %.2f MiB pinned)",
-                             (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
-                             (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
-                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
-                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+                             (double) plan.pinned / basalt::units::kBytesPerMiBF, (double) plan.pageable / basalt::units::kBytesPerMiBF,
+                             (double) plan.vram / basalt::units::kBytesPerMiBF, (double) actual.pinned / basalt::units::kBytesPerMiBF,
+                             (double) actual.pageable / basalt::units::kBytesPerMiBF, (double) actual.vram / basalt::units::kBytesPerMiBF,
+                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / basalt::units::kBytesPerMiBF);
             } else {
                 basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                      "%.2f GiB of pinned RAM",
                              (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / basalt::units::kBytesPerGiBF);
             }
         }
         // the PLE block above built everything but the history, which session_init has just carved
@@ -368,7 +369,7 @@ int sessions(Context& context) {
             return 1;
         }
         basalt::log::info("basalt generate", "TP=2: sharded session state %.2f GiB/GPU (%lld tokens)",
-                          (double) tp_sbytes / 1073741824.0, (long long) o.max_context);
+                          (double) tp_sbytes / basalt::units::kBytesPerGiBF, (long long) o.max_context);
     }
     for (size_t i = 0; i < stages.size(); ++i) {
         GpuStage& st = *stages[i];
@@ -400,7 +401,7 @@ int sessions(Context& context) {
         basalt::core::gpu_mem_info(&fb, &tb);
         basalt::log::info("basalt generate", "layer split: CUDA%d holds its weights, session [%lld, %lld)%s; "
                              "%.2f GiB free", st.dev, (long long) st.lb, (long long) st.le,
-                     last ? " and the head" : "", (double) fb / 1073741824.0);
+                     last ? " and the head" : "", (double) fb / basalt::units::kBytesPerGiBF);
     }
 
     // the slots: every stage carves o.batch more sessions like its own (same layer range and context), one per
@@ -529,7 +530,7 @@ int sessions(Context& context) {
                 if (b == 0 && slot0_shared) {
                     bslot_ss[k].push_back(SlotSession(&stage_ss, SlotDelete{false}));
                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
-                                      k == 0 ? "the solo" : "the stage's", (double) bytes / 1073741824.0);
+                                      k == 0 ? "the solo" : "the stage's", (double) bytes / basalt::units::kBytesPerGiBF);
                     continue;
                 }
                 void* buf = nullptr;
@@ -552,8 +553,8 @@ int sessions(Context& context) {
                             basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                                  "(%.2f GiB, %.2f GiB free, %.2f GiB kept for reserve, runtime buffers "
                                                  "and minimum expert cache); %d slot%s",
-                                              o.batch, b, dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0,
-                                              (double) keep_b / 1073741824.0, b, b == 1 ? "" : "s");
+                                              o.batch, b, dev, (double) bytes / basalt::units::kBytesPerGiBF, (double) fb / basalt::units::kBytesPerGiBF,
+                                              (double) keep_b / basalt::units::kBytesPerGiBF, b, b == 1 ? "" : "s");
                             slot_limit = slot_limit_info("slot_budget", dev, bytes, fb, keep_b);
                             fit = b;
                             break;
@@ -574,7 +575,7 @@ int sessions(Context& context) {
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
                                          "(%.2f GiB, %.2f GiB free); %d slot%s", o.batch, b, dev,
-                                 (double) bytes / 1073741824.0, (double) fb / 1073741824.0, b, b == 1 ? "" : "s");
+                                 (double) bytes / basalt::units::kBytesPerGiBF, (double) fb / basalt::units::kBytesPerGiBF, b, b == 1 ? "" : "s");
                     slot_limit = slot_limit_info("slot_allocation_failed", dev, bytes,
                                                  measured ? std::optional<uint64_t>(fb) : std::nullopt);
                     fit = b;
@@ -592,13 +593,13 @@ int sessions(Context& context) {
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;
                 basalt::log::info("basalt generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
-                             (long long) slot_cap[(size_t) b], (double) bytes / 1073741824.0);
+                             (long long) slot_cap[(size_t) b], (double) bytes / basalt::units::kBytesPerGiBF);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
             basalt::log::info("basalt generate", "slots: %d slot sessions on CUDA%d (%.2f GiB in all); %.2f GiB free",
-                         (int) bslot_ss[k].size(), dev, (double) total / 1073741824.0, (double) fb / 1073741824.0);
+                         (int) bslot_ss[k].size(), dev, (double) total / basalt::units::kBytesPerGiBF, (double) fb / basalt::units::kBytesPerGiBF);
         }
         for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
         if (fit < 1) {
@@ -636,9 +637,9 @@ int sessions(Context& context) {
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
             basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
-                                 "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
-                         (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
-                         (double) kept / 1073741824.0);
+                                 "the expert cache would otherwise hold", o.batch, (double) per_slot / basalt::units::kBytesPerGiBF,
+                         (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / basalt::units::kBytesPerGiBF,
+                         (double) kept / basalt::units::kBytesPerGiBF);
             if (tp_on) {
                 auto& tp = *context.tp;
                 const basalt::core::OnDevice on1(tp.dev);
@@ -812,7 +813,7 @@ int sessions(Context& context) {
                  cudaHostAlloc((void**) &tp.head_xfer, (size_t) max_t * (size_t) tp.head_r1 * sizeof(float),
                                cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)) {
                 basalt::log::error("basalt generate", "TP=2 rank 1: no room for head_i8 slice (%.1f MiB)",
-                                   (double) slice_bytes / 1048576.0);
+                                   (double) slice_bytes / basalt::units::kBytesPerMiBF);
                 return 1;
             }
             const int file = context.reads->file(hr.path);
@@ -839,7 +840,7 @@ int sessions(Context& context) {
                 return true;
             });
             basalt::log::info("basalt generate", "TP=2 LM head split: rank 0 [0, %d), rank 1 [%d, %lld) (%.1f MiB on CUDA%d)",
-                              tp.head_r0, tp.head_r0, (long long) n_vocab, (double) slice_bytes / 1048576.0, tp.dev);
+                              tp.head_r0, tp.head_r0, (long long) n_vocab, (double) slice_bytes / basalt::units::kBytesPerMiBF, tp.dev);
         }
     }
     std::vector<float> logits((size_t) n_vocab);

@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/q80_screen.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::core {
 
@@ -72,11 +73,11 @@ void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
     std::string free_s;
     if (have_free) {
         char b[64];
-        std::snprintf(b, sizeof(b), " and %.0f MiB is free", (double) free_b / 1048576.0);
+        std::snprintf(b, sizeof(b), " and %.0f MiB is free", (double) free_b / basalt::units::kBytesPerMiBF);
         free_s = b;
     }
     basalt::log::warn("basalt mtp", "the draft head over %lld tokens needs %.0f MiB of VRAM%s.",
-                 (long long) n_tokens, (double) bytes / 1048576.0, free_s.c_str());
+                 (long long) n_tokens, (double) bytes / basalt::units::kBytesPerMiBF, free_s.c_str());
     basalt::log::info("basalt mtp", "hint: a smaller draft vocabulary (--draft-vocab when converting the model), "
                          "a smaller --max-context, or closing what else uses the GPU leaves it room.");
 }
@@ -124,7 +125,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         if (head->planes()) basalt::kernels::q80p_pack(hw, (int) g_->n_embd, n_vocab_, nullptr);
         cudaDeviceSynchronize();
         vram_ += nb * 18;
-        basalt::log::info("basalt mtp", "draft head: Q4_0 over the whole vocabulary (%.1f MiB)", (double) (nb * 18) / 1048576.0);
+        basalt::log::info("basalt mtp", "draft head: Q4_0 over the whole vocabulary (%.1f MiB)", (double) (nb * 18) / basalt::units::kBytesPerMiBF);
     }
     const bool screened = q4 && q4_mode() == 3 && basalt::kernels::q80_screen_supported((int) g_->n_embd);
     if (screened && screen_ == nullptr) {   // the whole vocabulary through the head's 2-bit screen, no subset
@@ -139,7 +140,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         cudaDeviceSynchronize();
         vram_ += sb + xb;
         basalt::log::info("basalt mtp", "draft head: the whole vocabulary through its 2-bit screen (%.1f MiB)",
-                          (double) sb / 1048576.0);
+                          (double) sb / basalt::units::kBytesPerMiBF);
     }
     // a list given on its own (--draft-vocab) is scored as given or refused
     if (draft_vocab_.held && ((q4 && q4_mode() == 2) || screened)) {
@@ -207,7 +208,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 basalt::core::device_copy(dvocab_, map.data(), map.size() * 4, cudaMemcpyHostToDevice);
                 vram_ += (uint64_t) (n_dvocab_ * row_bytes) + map.size() * 4 + (uint64_t) n_xcap_ * 4;
                 basalt::log::info("basalt mtp", "draft head over %lld tokens (%.1f MiB)", (long long) n_dvocab_,
-                             (double) (n_dvocab_ * row_bytes) / 1048576.0);
+                             (double) (n_dvocab_ * row_bytes) / basalt::units::kBytesPerMiBF);
                 if (q4) {   // the subset's rows in Q4_0, scored in their place
                     const size_t nb = (size_t) n_dvocab_ * (size_t) (g_->n_embd / 32);
                     if (cudaMalloc((void**) &q4_, nb * 18) != cudaSuccess) {
@@ -217,7 +218,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                     basalt::kernels::q80_to_q40(dhead_, q4_, (int64_t) nb, nullptr);
                     cudaDeviceSynchronize();
                     vram_ += nb * 18;
-                    basalt::log::info("basalt mtp", "draft head: its rows scored in Q4_0 (%.1f MiB)", (double) (nb * 18) / 1048576.0);
+                    basalt::log::info("basalt mtp", "draft head: its rows scored in Q4_0 (%.1f MiB)", (double) (nb * 18) / basalt::units::kBytesPerMiBF);
                 }
             }
             if (exp_flag("spec_log", 0) != 0) diag_map_ = map;

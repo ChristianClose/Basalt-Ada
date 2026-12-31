@@ -8,6 +8,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -129,7 +130,7 @@ int Engine::init_verify() {
                 ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), basalt::kernels::solo_window_rows(o.batch, o.spec));
                 if (ok_s && gs.window_arena_planned != 0 && gs.ver.arena_held() != gs.window_arena_planned)
                     basalt::log::warn("basalt serve", "layer split, CUDA%d verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
-                                      gs.dev, (double) gs.ver.arena_held() / 1048576.0, (double) gs.window_arena_planned / 1048576.0);
+                                      gs.dev, (double) gs.ver.arena_held() / basalt::units::kBytesPerMiBF, (double) gs.window_arena_planned / basalt::units::kBytesPerMiBF);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -237,7 +238,7 @@ int Engine::init_verify() {
     }
     if (window_arena_planned != 0 && ver.arena_held() != window_arena_planned)
         basalt::log::warn("basalt serve", "verify window arena %.1f MiB, the expert cache was sized for %.1f MiB",
-                          (double) ver.arena_held() / 1048576.0, (double) window_arena_planned / 1048576.0);
+                          (double) ver.arena_held() / basalt::units::kBytesPerMiBF, (double) window_arena_planned / basalt::units::kBytesPerMiBF);
     const bool tap_hc_mean = df_on && !dflash2.config().causal;
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
         if (!multi_gpu) {
@@ -391,8 +392,8 @@ int Engine::capture_windows() {
         if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) vram_sweep_used = total_b - free_b;
         else (void) cudaGetLastError();
         basalt::log::info("basalt serve", "VRAM commit: %.2f GiB of VRAM backing given back to the commit (%llu regions; "
-                          "%.2f GiB kept)", (double) sweep.released_bytes / 1073741824.0,
-                          (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / 1073741824.0);
+                          "%.2f GiB kept)", (double) sweep.released_bytes / basalt::units::kBytesPerGiBF,
+                          (unsigned long long) sweep.released_regions, (double) sweep.kept_bytes / basalt::units::kBytesPerGiBF);
     }
     ple_table.rearm_keepalive();   // a long load must not lapse the SSD keep-alive window before the first request
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds

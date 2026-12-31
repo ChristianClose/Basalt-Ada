@@ -4,6 +4,7 @@
 // without a floor.
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/units.hpp"
 #include "engine.hpp"
 #include "pool_floor_room.hpp"
 
@@ -111,7 +112,7 @@ bool Engine::hold_pool_floor(std::string& e) {
             return false;
         if (sd.cache->slots() == slots)
             basalt::log::info("basalt kv", "%sthe KV floor's %.0f MiB fit the room beside the expert cache: the placement is as "
-                                 "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / 1048576.0);
+                                 "without it", basalt::core::card_prefix(card.label).c_str(), (double) bytes / basalt::units::kBytesPerMiBF);
         if (!basalt::core::hold_kv_floor(*kv_pools[(size_t) k], o.kv_floor, {card.label, card.plan}, card.room, e)) return false;
     }
     return true;

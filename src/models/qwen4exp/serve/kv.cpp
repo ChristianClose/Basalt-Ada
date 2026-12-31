@@ -2,6 +2,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "../load/split_budget.hpp"
 #include "admission.hpp"
 #include "engine.hpp"
@@ -332,7 +333,7 @@ bool Engine::pipe_give_back(std::string& e) {
             (void) cudaGetLastError();
             return 0.0;
         }
-        return (double) free_b / 1048576.0;
+        return (double) free_b / basalt::units::kBytesPerMiBF;
     };
     const int dev1 = stages[0]->dev;
     const double before0 = free_mib(home_dev()), before1 = free_mib(dev1);
@@ -764,7 +765,7 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
     ++kv_moves;
     basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
                          "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
-                 (double) mapped_delta / 1048576.0, (long long) before, (long long) xc.slots(),
+                 (double) mapped_delta / basalt::units::kBytesPerMiBF, (long long) before, (long long) xc.slots(),
                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     kv_ceiling_note();
     return true;
@@ -884,7 +885,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     }
     if (sd.idx == 0 && !peer_take(off, e)) return false;
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
-                      (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
+                      (double) add / basalt::units::kBytesPerMiBF, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
     if (planned) {
         if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {

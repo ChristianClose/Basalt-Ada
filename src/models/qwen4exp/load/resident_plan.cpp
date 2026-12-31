@@ -2,6 +2,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/units.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "peer_keep.hpp"
@@ -298,7 +299,7 @@ int resident_plan(Context& context) {
         }
         if (!o.resident_cpu_experts || skip_uma_resident || o.resident_budget_given) {
             gv.resident = true;
-            gv.resident_gb = skip_uma_resident ? 0.0 : (double) o.resident_budget / 1073741824.0;
+            gv.resident_gb = skip_uma_resident ? 0.0 : (double) o.resident_budget / basalt::units::kBytesPerGiBF;
         }
         if (o.pool_affinity_given) {
             gv.pool_affinity = true;

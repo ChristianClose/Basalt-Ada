@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/units.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
 
@@ -57,7 +58,7 @@ int vision(Context& context) {
             if (auto_ple_in_ram(ap)) {
                 o.ple_io = "ram";
                 basalt::log::info("basalt generate", "n-gram table: auto-selected --ple-io ram on integrated GPU (%.2f GiB)",
-                                  (double) table_b / 1073741824.0);
+                                  (double) table_b / basalt::units::kBytesPerGiBF);
             }
         }
         basalt::kernels::PleIoOptions pio;
@@ -243,17 +244,17 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
             return 1;
         }
-        const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+        const double weights = (double) vis_enc.weights_bytes() / basalt::units::kBytesPerMiBF;
         const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
         const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         if (tp_on)
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
                               "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+                              weights, memory, (double) tmp_bytes / basalt::units::kBytesPerGiBF, context.tp->dev, seconds);
         else
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
                               "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
+                              weights, memory, (double) tmp_bytes / basalt::units::kBytesPerGiBF, seconds);
     }
 
     float* d_parts = nullptr;

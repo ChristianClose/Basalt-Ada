@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 #include <algorithm>
 #include <cmath>
 #include <string>
@@ -161,7 +162,7 @@ bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, LoadPl
         }
     }
     basalt::log::info("basalt hc8", "8-bit hyper-connection copies, %.0f MiB of VRAM",
-                 (double) basalt::kernels::hc8_bytes() / 1048576.0);
+                 (double) basalt::kernels::hc8_bytes() / basalt::units::kBytesPerMiBF);
     return true;
 }
 

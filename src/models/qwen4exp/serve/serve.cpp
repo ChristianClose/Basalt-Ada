@@ -6,6 +6,7 @@
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "session.hpp"
 
@@ -114,7 +115,7 @@ void Engine::warm_pipe_graphs() {
             const basalt::core::OnDevice on(dev);
             size_t f = 0, t = 0;
             basalt::core::gpu_mem_info(&f, &t);
-            return (double) f / 1048576.0;
+            return (double) f / basalt::units::kBytesPerMiBF;
         };
         cudaDeviceSynchronize();
         const double a0 = free_mib(0), b0 = free_mib(dev1);
@@ -206,7 +207,7 @@ void Engine::warm_batch_graphs() {
     batch_graphs_warm = last == ver.max_t();
     basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
                       last, std::chrono::duration<double>(Clock::now() - t0).count(),
-                      f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0,
+                      f0 > f1 ? (double) (f0 - f1) / basalt::units::kBytesPerMiBF : 0.0,
                       batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
     warm_pipe_graphs();
 }

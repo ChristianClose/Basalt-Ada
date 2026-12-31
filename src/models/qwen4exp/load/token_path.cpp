@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "basalt_version.h"
 #include "context.hpp"
 
@@ -263,7 +264,7 @@ int token_path(Context& context) {
                     released += srcp->release((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             if (released > 0)
                 basalt::log::info("basalt generate", "expert arena: %.2f GiB of VRAM-held experts handed back to the OS",
-                             (double) released / (1024.0 * 1024.0 * 1024.0));
+                             (double) released / basalt::units::kBytesPerGiBF);
             int64_t pf = 0;
             for (size_t i = 0; i < host_res.size(); ++i)
                 if (host_res[i] == basalt::core::kNotResident) {

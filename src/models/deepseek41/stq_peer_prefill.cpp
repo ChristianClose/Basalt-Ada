@@ -15,6 +15,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/units.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"   // gather_f32_to_f16, swiglu_interleaved_clamped_f16
 #include "models/deepseek41/prefill_plan.hpp"
 
@@ -189,8 +190,8 @@ struct StqPeerPrefill::Impl {
             std::snprintf(buf, sizeof buf,
                           "deepseek41: stq peer prefill: not enough free VRAM on the peer card "
                           "(free %.1f MiB, reserve %.1f MiB, need %.1f MiB)",
-                          (double) free_b / 1048576.0, (double) d.peer_reserve_bytes / 1048576.0,
-                          (double) min_need / 1048576.0);
+                          (double) free_b / basalt::units::kBytesPerMiBF, (double) d.peer_reserve_bytes / basalt::units::kBytesPerMiBF,
+                          (double) min_need / basalt::units::kBytesPerMiBF);
             err = buf;
             return false;
         }

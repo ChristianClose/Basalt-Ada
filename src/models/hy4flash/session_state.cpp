@@ -1,4 +1,5 @@
 // src/models/hy4flash/session_state.cpp - Session state: KV back, trim and pool, expert counts and map, info words, memory limits, running state and cell save and restore.
+#include "basalt/units.hpp"
 #include "models/hy4flash/session_internal.hpp"
 
 namespace basalt::models::hy4flash {
@@ -29,8 +30,8 @@ void Session::kv_trim(int64_t positions) {
 std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
-                  (double) p.budget() / 1048576.0, (double) (pk_[0].backing() + pk_[1].backing()) / 1048576.0);
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / basalt::units::kBytesPerMiBF,
+                  (double) p.budget() / basalt::units::kBytesPerMiBF, (double) (pk_[0].backing() + pk_[1].backing()) / basalt::units::kBytesPerMiBF);
     return line;
 }
 

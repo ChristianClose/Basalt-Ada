@@ -1,5 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "helpers.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -7,7 +8,7 @@ namespace basalt::models::qwen4exp::generate {
 // A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
 std::string gib_text(uint64_t bytes) {
     char buf[32];
-    std::snprintf(buf, sizeof buf, "%.1f", std::floor((double) bytes / 1073741824.0 * 10.0) / 10.0);
+    std::snprintf(buf, sizeof buf, "%.1f", std::floor((double) bytes / basalt::units::kBytesPerGiBF * 10.0) / 10.0);
     return buf;
 }
 

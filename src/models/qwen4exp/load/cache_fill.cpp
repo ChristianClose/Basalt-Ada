@@ -5,6 +5,7 @@
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "context.hpp"
 #include "split_budget.hpp"
 #include <atomic>
@@ -153,8 +154,8 @@ int cache_fill(Context& context) {
                 if (model_bytes > vram + peer_vram + ram)
                     basalt::log::warn("basalt", "model %.1f GiB, free VRAM + RAM %.1f GiB: the rest is read from "
                                          "the SSD while generating (slow)",
-                                 (double) model_bytes / 1073741824.0,
-                                 (double) (vram + peer_vram + ram) / 1073741824.0);
+                                 (double) model_bytes / basalt::units::kBytesPerGiBF,
+                                 (double) (vram + peer_vram + ram) / basalt::units::kBytesPerGiBF);
             }
         }
     }
@@ -301,8 +302,8 @@ int cache_fill(Context& context) {
 
         basalt::log::info("basalt generate", "layer split, CUDA%d: %.2f GiB free of %.2f, %d MiB reserved "
                              "(+%lld MiB for what loads after) -> %.2f GiB for experts (%zu slots)",
-                          st.dev, (double) fb / 1073741824.0, (double) tb / 1073741824.0, o.vram_reserve_mib,
-                          (long long) (post_b >> 20), (double) room / 1073741824.0, sized.size());
+                          st.dev, (double) fb / basalt::units::kBytesPerGiBF, (double) tb / basalt::units::kBytesPerGiBF, o.vram_reserve_mib,
+                          (long long) (post_b >> 20), (double) room / basalt::units::kBytesPerGiBF, sized.size());
 
         // as CUDA0 (cache_size.cpp): the elastic KV's tail of this stage's sessions (--vram-elastic stays off under a split)
         if (kv_floor > 0) {
@@ -336,7 +337,7 @@ int cache_fill(Context& context) {
                                  "reserved, %lld MiB for runtime buffers; needs at least %lld slots / %lld MiB). "
                                  "Set --vram-reserve-mib lower, use fewer slots (--max-running), a shorter context "
                                  "(--max-context), a smaller chunk (--prefill) or --kv nvfp4",
-                               st.dev, (double) fb / 1073741824.0, o.vram_reserve_mib, (long long) (post_b >> 20),
+                               st.dev, (double) fb / basalt::units::kBytesPerGiBF, o.vram_reserve_mib, (long long) (post_b >> 20),
                                (long long) mc.slots, (long long) (mc.bytes >> 20));
             return 1;
         }
@@ -676,7 +677,7 @@ int cache_fill(Context& context) {
                               "TP=2 MoE sliced & uploaded %lld half-experts/GPU (%.2f GiB/GPU) in %.2fs (%.1f GB/s); "
                               "slot 0 verified on both ranks; free VRAM CUDA0 %.2f GiB, CUDA%d %.2f GiB",
                               (long long) n_exp, xcache.gib(), load_s, (double) (2 * lay.total) / 1e9 / std::max(load_s, 1e-6),
-                              (double) fb0 / 1073741824.0, tp.dev, (double) fb1 / 1073741824.0);
+                              (double) fb0 / basalt::units::kBytesPerGiBF, tp.dev, (double) fb1 / basalt::units::kBytesPerGiBF);
         }
     }
 

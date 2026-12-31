@@ -1,4 +1,5 @@
 // src/models/inkling2/session_state.cpp - a session's cache state: positions, trims, copies, saved cells, KV room and the experts' counts.
+#include "basalt/units.hpp"
 #include "models/inkling2/session_internal.hpp"
 
 namespace basalt::models::inkling2 {
@@ -408,8 +409,8 @@ std::string Session::kv_pool_line() const {
     char line[200];
     const core::KvPool& p = m_.kv_pool(0).pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
-                  (double) p.free() / 1048576.0, (double) p.budget() / 1048576.0, (long long) backed_,
-                  (double) backing_bytes() / 1048576.0);
+                  (double) p.free() / basalt::units::kBytesPerMiBF, (double) p.budget() / basalt::units::kBytesPerMiBF, (long long) backed_,
+                  (double) backing_bytes() / basalt::units::kBytesPerMiBF);
     return line;
 }
 

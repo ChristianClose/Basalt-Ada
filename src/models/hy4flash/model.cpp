@@ -17,6 +17,7 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 #include "models/hy4flash/context_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -495,7 +496,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.vision) {
         if (!vis_.stage(pack_.vision, g.n_embd, err)) return {model::Status::Error, "hy4flash: vision: " + err};
         basalt::log::info("basalt hy4flash", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows the "
-                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / 1048576.0);
+                          "expert tier's slots while it is read", (double) vis_.weights_bytes() / basalt::units::kBytesPerMiBF);
     }
     // the Engram table before the context and the tier are sized: under --ple-io ram its RAM is taken and held here,
     // and its bytes are a part of the start's one pass

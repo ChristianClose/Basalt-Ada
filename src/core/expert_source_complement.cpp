@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::core {
 
@@ -168,14 +169,14 @@ bool FileExpertSource::plan_cache_complement(
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
                                   "%.2f GiB total RAM, %.2f GiB pinnable",
-                                  (double) room / 1073741824.0,
+                                  (double) room / basalt::units::kBytesPerGiBF,
                                   (unsigned long long) detail::kPinnedArenaRoofPercent,
-                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
+                                  (double) total / basalt::units::kBytesPerGiBF, (double) physical / basalt::units::kBytesPerGiBF);
             else
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
                                   "(no total RAM reading, no roof)",
-                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
+                                  (double) room / basalt::units::kBytesPerGiBF, (double) physical / basalt::units::kBytesPerGiBF);
             budget_bytes = room;
             synthesized_budget = true;
             budget_hm = hm;
@@ -211,15 +212,15 @@ bool FileExpertSource::plan_cache_complement(
             if (what_fits || pin) {
                 basalt::log::info("basalt", "FileExpertSource: RAM room for the complement: %.2f GiB (%.2f GiB %s "
                                      "minus %.0f GiB reserve and the page tracking)",
-                             (double) room / 1073741824.0, (double) physical / 1073741824.0,
+                             (double) room / basalt::units::kBytesPerGiBF, (double) physical / basalt::units::kBytesPerGiBF,
                              pin ? "pinnable" : "available",
-                             (double) eff_headroom / 1073741824.0);
+                             (double) eff_headroom / basalt::units::kBytesPerGiBF);
                 budget_bytes = room;
             } else {
                 basalt::log::warn("basalt", "FileExpertSource: forcing --resident-budget-gib %.2f over estimated room %.2f GiB "
                                      "(%.2f GiB available minus %.0f GiB reserve and the page tracking)",
-                             (double) budget_bytes / 1073741824.0, (double) room_avail / 1073741824.0,
-                             (double) physical / 1073741824.0, (double) eff_headroom / 1073741824.0);
+                             (double) budget_bytes / basalt::units::kBytesPerGiBF, (double) room_avail / basalt::units::kBytesPerGiBF,
+                             (double) physical / basalt::units::kBytesPerGiBF, (double) eff_headroom / basalt::units::kBytesPerGiBF);
                 forced_budget = true;
             }
         } else if (!pin && budget_bytes > room_avail && !what_fits) {
@@ -258,7 +259,7 @@ bool FileExpertSource::plan_cache_complement(
         // experts but not the free places keeps them as before: the swaps would lose their places)
         basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB holds the %.2f GiB of experts the GPU cache does "
                              "not hold; the prompt path's lend region takes the rest of it",
-                     (double) budget_bytes / 1073741824.0, (double) bytes / 1073741824.0);
+                     (double) budget_bytes / basalt::units::kBytesPerGiBF, (double) bytes / basalt::units::kBytesPerGiBF);
         lend_cap = lend_room;
     } else if (budgeted) {
         std::vector<uint64_t> ranked(offsets.size(), kNoComplement);
@@ -293,7 +294,7 @@ bool FileExpertSource::plan_cache_complement(
         }
         basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
                              "not hold, by profile rank; the rest are read from the files",
-                     (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
+                     (double) budget_bytes / basalt::units::kBytesPerGiBF, (long long) held, (double) bytes / basalt::units::kBytesPerGiBF);
         offsets.swap(ranked);
         bytes = at;
         lend_from_slot = -1;
@@ -319,7 +320,7 @@ bool FileExpertSource::plan_cache_complement(
             if (bytes > budget) {
                 basalt::log::warn("basalt", "FileExpertSource: proceeding with forced resident complement %.2f GiB over "
                                      "estimated total-room %.2f GiB",
-                             (double) bytes / 1073741824.0, (double) budget / 1073741824.0);
+                             (double) bytes / basalt::units::kBytesPerGiBF, (double) budget / basalt::units::kBytesPerGiBF);
                 budget = bytes;
             }
         }
@@ -330,10 +331,10 @@ bool FileExpertSource::plan_cache_complement(
             std::snprintf(message, sizeof message,
                           "FileExpertSource: resident complement %.2f GiB and %.2f GiB of required swap places "
                           "exceed %s RAM (%.2f GiB) minus the %.0f GiB safety headroom",
-                          (double) bytes / 1073741824.0, (double) required_spares / 1073741824.0,
+                          (double) bytes / basalt::units::kBytesPerGiBF, (double) required_spares / basalt::units::kBytesPerGiBF,
                           pin ? "pinnable" : "available",
-                          (double) physical / 1073741824.0,
-                          (double) eff_headroom / 1073741824.0);
+                          (double) physical / basalt::units::kBytesPerGiBF,
+                          (double) eff_headroom / basalt::units::kBytesPerGiBF);
             err = message;
             return false;
         }
@@ -405,7 +406,7 @@ bool FileExpertSource::plan_cache_complement(
         if (spares_want_ > 0 && bytes > 0)
             basalt::log::warn("basalt", "FileExpertSource: the adaptive swaps have no free place: the %.2f GiB of experts "
                                         "leave no room in the RAM budget for the %.2f GiB of places",
-                         (double) bytes / 1073741824.0, (double) spare_bytes / 1073741824.0);
+                         (double) bytes / basalt::units::kBytesPerGiBF, (double) spare_bytes / basalt::units::kBytesPerGiBF);
         spare_sizes.clear();
     } else bytes += spare_bytes;
 
@@ -446,11 +447,11 @@ bool FileExpertSource::plan_cache_complement(
             if (attached_shared) {
                 basalt::log::info("basalt",
                                   "FileExpertSource: attached to shared RAM cache complement (%.2f GiB, %llu bytes, key=%s), skipping duplicate read",
-                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str());
+                                  (double) bytes / basalt::units::kBytesPerGiBF, (unsigned long long) bytes, key.c_str());
             } else {
                 basalt::log::info("basalt",
                                   "FileExpertSource: created shared RAM cache complement (%.2f GiB, %llu bytes, key=%s, %s)",
-                                  (double) bytes / 1073741824.0, (unsigned long long) bytes, key.c_str(),
+                                  (double) bytes / basalt::units::kBytesPerGiBF, (unsigned long long) bytes, key.c_str(),
                                   pin ? "page-locked" : "pageable resident");
             }
         } else {
@@ -461,7 +462,7 @@ bool FileExpertSource::plan_cache_complement(
     }
     if (bytes > 0 && arena == nullptr) {
         basalt::log::info("basalt", "FileExpertSource: allocating %.2f GiB %s cache complement",
-                     (double) bytes / 1073741824.0, pin ? "page-locked" : "pageable resident");
+                     (double) bytes / basalt::units::kBytesPerGiBF, pin ? "page-locked" : "pageable resident");
         if (pin) {
             // Allocation-backed pins need no portable registration. Ordinary spans are registered after the read.
             const bool huge = !pin_reaches_cma(bytes);
@@ -560,7 +561,7 @@ bool FileExpertSource::plan_cache_complement(
             for (int64_t i = 0; i < n; ++i, at += stride(b)) spare_free_.emplace_back(at, b);
         if (!spare_sizes.empty())
             basalt::log::info("basalt", "FileExpertSource: %lld free places for the adaptive swaps (%zu blob sizes, %.0f MiB)",
-                         (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / 1048576.0);
+                         (long long) spare_free_.size(), spare_sizes.size(), (double) (at - spare_at) / basalt::units::kBytesPerMiBF);
     }
     complement_ready_ = true;
     return true;
@@ -662,7 +663,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     basalt::platform::ram_guard_reclaim_view(base_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: %s cache complement ready: resident %.2f GiB, pinned %.2f GiB in %.0f s%s%s",
                  complement_pinned_ ? "mapped pinned" : pin ? "locked resident" : "pageable resident",
-                 (double) resident_bytes() / 1073741824.0, (double) pinned_bytes() / 1073741824.0,
+                 (double) resident_bytes() / basalt::units::kBytesPerGiBF, (double) pinned_bytes() / basalt::units::kBytesPerGiBF,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - pc.pin_t0).count(),
                  note.empty() ? "" : "; ", note.c_str());
     if (lend) {

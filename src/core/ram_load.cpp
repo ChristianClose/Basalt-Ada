@@ -6,6 +6,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -561,14 +562,14 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                                 basalt::log::warn(
                                     "RAM allocation",
                                     "host VMM rollback on %s at %.2f GiB (re-derived limit %.2f GiB); keeping remaining spans pageable",
-                                    track_name().c_str(), (double) track.pinned / 1073741824.0,
-                                    (double) rb_cap / 1073741824.0);
+                                    track_name().c_str(), (double) track.pinned / basalt::units::kBytesPerGiBF,
+                                    (double) rb_cap / basalt::units::kBytesPerGiBF);
                             } else {
                                 track.initial_budget = track.pinned;
                                 basalt::log::warn(
                                     "RAM allocation",
                                     "host VMM rollback on %s at %.2f GiB: device memory query still failing; keeping remaining spans pageable",
-                                    track_name().c_str(), (double) track.pinned / 1073741824.0);
+                                    track_name().c_str(), (double) track.pinned / basalt::units::kBytesPerGiBF);
                             }
                         } else {
                             track.initial_budget = track.pinned;
@@ -587,7 +588,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         basalt::log::warn(
                             "RAM allocation",
                             "host VMM allocation refused on %s at %.2f GiB (%.2f GiB requested); keeping remaining spans pageable",
-                            track_name().c_str(), (double) track.pinned / 1073741824.0, (double) bytes / 1073741824.0);
+                            track_name().c_str(), (double) track.pinned / basalt::units::kBytesPerGiBF, (double) bytes / basalt::units::kBytesPerGiBF);
                     }
                 }
             } else {
@@ -597,7 +598,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     auto fmt_gib = [](uint64_t v) -> std::string {
                         if (v == ~uint64_t(0)) return "unbounded";
                         char b[32];
-                        std::snprintf(b, sizeof b, "%.2f GiB", (double) v / 1073741824.0);
+                        std::snprintf(b, sizeof b, "%.2f GiB", (double) v / basalt::units::kBytesPerGiBF);
                         return b;
                     };
                     std::string detail = "req " + fmt_gib(bytes) + ", host_cap " + fmt_gib(track.initial_host_cap);
@@ -615,8 +616,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     basalt::log::warn(
                         "RAM allocation",
                         "host VMM cap reached on %s (%.2f GiB pinned, %.2f GiB limit; %s); keeping remaining spans pageable",
-                        track_name().c_str(), (double) track.pinned / 1073741824.0,
-                        (double) (track.pinned + remaining / granularity * granularity) / 1073741824.0,
+                        track_name().c_str(), (double) track.pinned / basalt::units::kBytesPerGiBF,
+                        (double) (track.pinned + remaining / granularity * granularity) / basalt::units::kBytesPerGiBF,
                         detail.c_str());
                 }
             }

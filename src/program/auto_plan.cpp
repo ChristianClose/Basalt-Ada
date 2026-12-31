@@ -2,6 +2,7 @@
 #include "basalt/program/auto_plan.hpp"
 
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -9,7 +10,7 @@
 namespace basalt::program {
 
 namespace {
-constexpr double kGiB = 1073741824.0;
+constexpr double kGiB = basalt::units::kBytesPerGiBF;
 
 bool fits(uint64_t complement, const AutoInputs& in) {
     return in.ram_available >= in.floor_bytes && complement <= in.ram_available - in.floor_bytes;

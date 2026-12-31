@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/units.hpp"
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -137,7 +138,7 @@ public:
     /// The bytes of `slots()` (all of the arena unless shrunk); `full_bytes()`: of every slot.
     int64_t bytes() const { return slot_end(live_slots_); }
     int64_t full_bytes() const { return slot_end(slots_); }
-    double gib() const { return (double) bytes() / 1073741824.0; }
+    double gib() const { return (double) bytes() / basalt::units::kBytesPerGiBF; }
 
     /// **HOT VRAM RESIZE, OPT-IN (--vram-elastic).**  With a segment size set before `open`/`open_sized`, the arena is
     /// one reserved address range backed by physical segments of that size (CUDA virtual memory management) instead of

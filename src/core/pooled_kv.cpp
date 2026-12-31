@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 
@@ -68,7 +69,7 @@ bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shap
         return false;
     }
     basalt::log::info("basalt kv", "%s--kv-pool %s: %.2f GiB of KV held from start%s", card_prefix(label).c_str(), kv_floor_text(floor).c_str(),
-                      (double) floor_bytes / 1073741824.0, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
+                      (double) floor_bytes / basalt::units::kBytesPerGiBF, floor == kKvFloorFull ? ", never trimmed" : ", elastic above it");
     return true;
 }
 

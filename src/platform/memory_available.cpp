@@ -2,6 +2,7 @@
 // This file: the memory the host can give (the cgroup and /proc readers), the RAM budget, the memory watchdog and the
 // RAM guard.
 #include "memory_internal.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::platform {
 
@@ -32,7 +33,8 @@ uint64_t meminfo_bytes(const char* key) {
     std::string line;
     const std::string k = std::string(key) + ":";
     while (std::getline(in, line))
-        if (line.compare(0, k.size(), k) == 0) return std::strtoull(line.c_str() + k.size(), nullptr, 10) * 1024;
+        if (line.compare(0, k.size(), k) == 0)
+            return std::strtoull(line.c_str() + k.size(), nullptr, 10) * basalt::units::kBytesPerKiB;
     return 0;
 }
 

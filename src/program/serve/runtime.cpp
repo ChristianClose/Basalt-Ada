@@ -15,6 +15,7 @@
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/units.hpp"
 
 #include <new>
 #include <system_error>
@@ -747,8 +748,8 @@ int Runtime::shutdown() {
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
                           "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
-                          (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
-                          (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
+                          (double) st.bytes / basalt::units::kBytesPerGiBF, st.written, (double) st.written_bytes / basalt::units::kBytesPerGiBF,
+                          (double) st.whole_bytes / basalt::units::kBytesPerGiBF, st.restored, (double) st.read_bytes / basalt::units::kBytesPerGiBF,
                           st.evicted, st.dropped);
     }
     at_exit();

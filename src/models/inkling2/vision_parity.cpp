@@ -11,6 +11,7 @@
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
+#include "basalt/units.hpp"
 #include "models/inkling2/vision.hpp"
 
 #include <cuda_runtime.h>
@@ -112,7 +113,7 @@ int main(int argc, char** argv) {
     if (cpu_ref && !cpu.init(mp, 0, true, false, err)) { std::printf("cpu init: %s\n", err.c_str()); return 2; }
     const int width = mp.hp().proj;
     std::printf("encoder: %d layers, %d wide, device region %.0f MiB (weights %.0f MiB) for %d cells\n", mp.hp().layers,
-                mp.hp().embd, gpu.device_bytes() / 1048576.0, gpu.weights_bytes() / 1048576.0, kMaxCells);
+                mp.hp().embd, gpu.device_bytes() / basalt::units::kBytesPerMiBF, gpu.weights_bytes() / basalt::units::kBytesPerMiBF, kMaxCells);
     for (const std::string& path : images) {
         std::ifstream f(path, std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

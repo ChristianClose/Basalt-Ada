@@ -1,4 +1,5 @@
 // src/models/ernie55/session_ring.cpp - ERNIE-5.5-Flash session: the prompt expert ring and the split share layers.
+#include "basalt/units.hpp"
 #include "models/ernie55/session_internal.hpp"
 
 namespace basalt::models::ernie55 {
@@ -100,7 +101,7 @@ bool ErnieSession::ring_open(int want_cap, bool allow_shrink) {
     }
     ring_layer_[0] = ring_layer_[1] = -1;
     basalt::log::info("basalt ernie55", "prompt expert ring: %d of %d experts per layer (%.2f GiB)", ring_cap_,
-                      g_.n_expert, (double) expert_ring_bytes(ring_cap_) / 1073741824.0);
+                      g_.n_expert, (double) expert_ring_bytes(ring_cap_) / basalt::units::kBytesPerGiBF);
     return true;
 }
 

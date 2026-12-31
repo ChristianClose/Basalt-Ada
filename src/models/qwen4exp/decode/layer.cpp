@@ -45,6 +45,7 @@
 #include <tuple>
 #include <vector>
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 namespace basalt::core {
 namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_fp4 = false, g_kv_hybrid = false, g_kv_k8v5 = false; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
@@ -508,8 +509,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             // the driver may pin only a small amount of host memory in all, which is less than a long context of
             // 8-bit KV needs
             if (p.mode == 1) basalt::log::error("basalt", "KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
+                                 "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)", (double) bytes / basalt::units::kBytesPerGiBF,
+                                 (double) g_kv_host_bytes / basalt::units::kBytesPerGiBF);
             return 0;
         }
         st.host_pinned = h;

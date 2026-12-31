@@ -1,4 +1,5 @@
 // src/models/deepseek41/dspark.cpp - the DsparkDrafter members (injection, staging, drafting) and the kept-experts helper.
+#include "basalt/units.hpp"
 #include "models/deepseek41/dspark_internal.hpp"
 
 namespace basalt::models::deepseek41 {
@@ -95,7 +96,7 @@ void DsparkDrafter::attach_vhead_proxy(bool allow_owned) {
         return;
     }
     basalt::log::info("basalt deepseek41", "dspark q6k_vhead proxy: %.0f MiB on GPU %d",
-                      (double) pb / (1024.0 * 1024.0), d.device);
+                      (double) pb / basalt::units::kBytesPerMiBF, d.device);
 }
 
 int DsparkDrafter::feature_slot(int il) const {

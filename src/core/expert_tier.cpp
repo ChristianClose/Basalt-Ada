@@ -20,6 +20,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <array>
@@ -456,11 +457,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const uint64_t room = homes_.main > 0 ? floor_credit(homes_room(homes_.main)) : floor_credit(reserve.copies);
         if (s_.kv_floor_bytes > room)
             basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB: %.0f MiB (one conversation at most) in the caches' room beside the "
-                              "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / 1048576.0, (double) room / 1048576.0,
-                              (double) (s_.kv_floor_bytes - room) / 1048576.0);
+                              "expert slots, the base placement is sized from %.0f MiB less for the rest", (double) s_.kv_floor_bytes / basalt::units::kBytesPerMiBF, (double) room / basalt::units::kBytesPerMiBF,
+                              (double) (s_.kv_floor_bytes - room) / basalt::units::kBytesPerMiBF);
         else
             basalt::log::info(s_.area.c_str(), "the KV floor's %.0f MiB fit the caches' room beside the expert slots: the base placement is as without it",
-                              (double) s_.kv_floor_bytes / 1048576.0);
+                              (double) s_.kv_floor_bytes / basalt::units::kBytesPerMiBF);
     }
     modules_ = reserve.modules;
     per_layer_ = homes_.main > 0 ? homes_.main : copies;
@@ -551,10 +552,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         }
         if (fit < want)
             basalt::log::warn(s_.area.c_str(), "the free RAM holds %d of the %d places a layer the card's copy slots would take from RAM (%.1f GiB held beside the tier's own, %.1f GiB of room): the slots past them stay empty",
-                              fit, want, (double) dup / 1073741824.0, (double) room / 1073741824.0);
+                              fit, want, (double) dup / basalt::units::kBytesPerGiBF, (double) room / basalt::units::kBytesPerGiBF);
         else if (want > homes_.ram)
             basalt::log::info(s_.area.c_str(), "the card's copy slots fill from RAM for %d places a layer (%.1f GiB held in RAM beside the second card's homes)",
-                              fit, (double) dup / 1073741824.0);
+                              fit, (double) dup / basalt::units::kBytesPerGiBF);
     }
     if (lead_on_) {   // the experts only RAM homes: a lend and a take-back favour their copies, whose loss sends them to the CPU
         ram_home_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -695,8 +696,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                     (double) resident_bytes / 1e9, pool_->workers());   // the server keeps the words after the name
         std::fflush(stdout);
     }
-    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / 1073741824.0,
-                      (double) avail / 1073741824.0);
+    basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free", (double) ram_floor / basalt::units::kBytesPerGiBF,
+                      (double) avail / basalt::units::kBytesPerGiBF);
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())
@@ -711,13 +712,13 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     basalt::log::info(s_.area.c_str(), "expert homes of %d per layer: main card %d, second card %d, RAM %d, file %d; main card copies %lld "
                  "(%.0f MiB free as the tier opened)",
                  n_expert_, homes_.main, homes_.peer, homes_.ram, homes_.file, (long long) (per_layer_ + ext_per_layer_ - homes_.main),
-                 (double) free_b / 1048576.0);
+                 (double) free_b / basalt::units::kBytesPerMiBF);
     program::warn_spill(spill(), peers_.empty() ? ", or --gpu 0,1 --gpu-mode peer" : "");
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %.2f GiB, %lld of %d experts per layer (%.0f%%); CPU pool %d workers",
                  cache_.gib(), (long long) per_layer_, n_expert_, 100.0 * (double) per_layer_ / n_expert_, pool_->workers());
     if (direct_vram_ssd_)
         basalt::log::info(s_.area.c_str(), "VRAM direct file tier: %d staging slots (%.0f MiB, %s)",
-                          kStageSlots, (double) stage_bytes_ / 1048576.0,
+                          kStageSlots, (double) stage_bytes_ / basalt::units::kBytesPerMiBF,
                           stage_mapped_ > 0 ? "host VMM" : "mapped host");
     bool uniform = true;
     for (int l = 0; l < n_layers_; ++l) uniform = uniform && base_n(l) == per_layer_;

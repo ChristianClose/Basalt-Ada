@@ -2,6 +2,7 @@
 #include "basalt/core/prompt_stage.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <cstdio>
 
@@ -12,7 +13,7 @@ void log_prompt_split(const char* area, const std::vector<PromptStage>& stages) 
     for (const PromptStage& st : stages) {
         char b[128];
         std::snprintf(b, sizeof b, "%s%d-%d on CUDA%d (%.2f GiB %s)", t.empty() ? "" : ", ", st.lo, st.hi - 1, st.device,
-                      (double) st.bytes / 1073741824.0, st.home == StageHome::Card ? "on the card" : "in page-locked RAM");
+                      (double) st.bytes / basalt::units::kBytesPerGiBF, st.home == StageHome::Card ? "on the card" : "in page-locked RAM");
         t += b;
     }
     basalt::log::info(area, "prompt split: layers %s", t.c_str());

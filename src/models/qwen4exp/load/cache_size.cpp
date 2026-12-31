@@ -10,6 +10,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/units.hpp"
 #include "window_rows.hpp"
 #include "late_bytes.hpp"
 #include "context.hpp"
@@ -85,7 +86,7 @@ int cache_size(Context& context) {
         tp.profile = std::move(all_pairs);
         basalt::log::info("basalt generate", "TP=2 MoE tensor-parallel: n_ff %lld -> %lld/GPU, %zu half-experts/GPU (%.2f GiB/GPU)",
                           (long long) tp.g_full.n_ff, (long long) g.n_ff, profile.size(),
-                          (double) expert_total_bytes / 1073741824.0);
+                          (double) expert_total_bytes / basalt::units::kBytesPerGiBF);
     }
     // what the peer's prompt buffers take on its card: they are allocated after its tier is filled, so the tier leaves them
     // free.  A peer takes the rows of the routed-only chunks up to kPeerSlowRows (kPeerNoFp4Rows for an NVFP4 pack on a
@@ -346,7 +347,7 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head, +%lld MiB for what the start loads after, +%lld MiB for the first requests) -> "
                              "%d slots",
-                     (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (draft_bind >> 20),
+                     (double) free_b / basalt::units::kBytesPerGiBF, o.vram_reserve_mib, (long long) (draft_bind >> 20),
                      (long long) ((late_b - first_b) >> 20), (long long) (first_b >> 20), o.expert_cache);
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
@@ -358,8 +359,8 @@ int cache_size(Context& context) {
                 basalt::log::warn("basalt", "the %d batch slots' sessions (the first is the solo one) take %.1f GiB of CUDA0 beyond it, leaving an "
                                      "expert cache of %d slots (%.1f GiB) where %lld would fit without them%s. Lower "
                                      "--max-context or --max-running",
-                             o.batch, (double) slot_kv_cuda0 / 1073741824.0, o.expert_cache,
-                             (double) o.expert_cache * (double) blob / 1073741824.0, (long long) without,
+                             o.batch, (double) slot_kv_cuda0 / basalt::units::kBytesPerGiBF, o.expert_cache,
+                             (double) o.expert_cache * (double) blob / basalt::units::kBytesPerGiBF, (long long) without,
                              swaps ? "; the configured expert set no longer fits, so experts swap per token" : "");
         }
         // The verify window cannot start without a cache, and a cache too small to lend the prompt path a 256-token
@@ -591,7 +592,7 @@ int cache_size(Context& context) {
         if (failed > 0 && o.expert_cache > 0)
             basalt::log::warn("basalt generate", "expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
                                  "page file lets it use more of the free VRAM",
-                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+                         o.expert_cache, (double) xcache.bytes() / basalt::units::kBytesPerGiBF, failed);
     }
     // the slots wholly or partly under the KV's part of the elastic tail: the ones a full context takes back (the rest
     // of the tail pays for the reserve and headroom only when VRAM is short, so its experts are planned as held)
@@ -602,7 +603,7 @@ int cache_size(Context& context) {
     if (kv_tail_slots > 0)
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
-                     (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
+                     (long long) kv_floor, (double) kv_unbacked / basalt::units::kBytesPerGiBF, (long long) kv_tail_slots);
     if (o.expert_cache > 0) {
         const char* policy = profile.empty()
             ? "compulsory-miss (fills with whatever the run routes first)."

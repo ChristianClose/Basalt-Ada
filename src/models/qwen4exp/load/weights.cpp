@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "basalt/units.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -40,8 +41,8 @@ int weights(Context& context) {
         if (known && expert_total_bytes > budget) {
             basalt::log::error("basalt", "the experts need %.1f GiB of RAM, %.1f GiB can be pinned; use "
                                  "--resident-experts or --mmap-experts",
-                         (double) expert_total_bytes / 1073741824.0,
-                         (double) budget / 1073741824.0);
+                         (double) expert_total_bytes / basalt::units::kBytesPerGiBF,
+                         (double) budget / basalt::units::kBytesPerGiBF);
             return 1;
         }
     }
@@ -168,7 +169,7 @@ int weights(Context& context) {
             }
         basalt::log::info("basalt hc8", "%zu hyper-connection matrices held only as 8-bit copies (%.0f MiB of copies) "
                              "in %.1f s",
-                     hc8_names.size(), (double) basalt::kernels::hc8_bytes() / 1048576.0, load_s());
+                     hc8_names.size(), (double) basalt::kernels::hc8_bytes() / basalt::units::kBytesPerMiBF, load_s());
     }
 
     basalt::core::NativeDense native_dense;
@@ -178,7 +179,7 @@ int weights(Context& context) {
             return 1;
         }
         basalt::log::info("basalt generate", "%zu native projection matrices, %.2f MiB of weights, in %.1f s",
-                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
+                     native_dense.tensor_count(), (double) native_dense.weight_bytes() / basalt::units::kBytesPerMiBF, load_s());
     }
 
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's
@@ -187,7 +188,7 @@ int weights(Context& context) {
         const uint64_t bytes = dense_i8.bytes(0, i8_hi, true);
         void* block = nullptr;
         if (bytes > 0 && cudaMalloc(&block, bytes) != cudaSuccess) {
-            basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+            basalt::log::error("basalt generate", "dense_i8: no room for %.0f MiB of int8 projections", (double) bytes / basalt::units::kBytesPerMiBF);
             return 1;
         }
         // the int8-row matrices' shared activation scratch (WeightRef::native_q8_1), as wide as the widest input
@@ -202,7 +203,7 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / 1048576.0);
+        basalt::log::info("basalt generate", "dense_i8: %.0f MiB of int8 projections", (double) bytes / basalt::units::kBytesPerMiBF);
     }
 
     // ---- 2-GPU Tensor Parallelism (gpu-mode tensor): pick the link (P2P or host memory), load Rank 1 weights, shard dense_i8 and
@@ -276,14 +277,14 @@ int weights(Context& context) {
         void* i8_q8_1_0 = nullptr;
         if (cudaMalloc(&block0, bytes) != cudaSuccess ||
             cudaMalloc(&i8_q8_1_0, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
-            basalt::log::error("basalt generate", "TP=2 rank 0 dense_i8: no room for %.0f MiB", (double) bytes / 1048576.0);
+            basalt::log::error("basalt generate", "TP=2 rank 0 dense_i8: no room for %.0f MiB", (double) bytes / basalt::units::kBytesPerMiBF);
             return 1;
         }
         {
             const basalt::core::OnDevice on1(tp.dev);
             if (cudaMalloc(&tp.i8, bytes) != cudaSuccess ||
                 cudaMalloc(&tp.i8_q8_1, basalt::kernels::native_q8_1_bytes(8192)) != cudaSuccess) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 dense_i8: no room for %.0f MiB", (double) bytes / 1048576.0);
+                basalt::log::error("basalt generate", "TP=2 rank 1 dense_i8: no room for %.0f MiB", (double) bytes / basalt::units::kBytesPerMiBF);
                 return 1;
             }
         }
@@ -303,7 +304,7 @@ int weights(Context& context) {
             return true;
         });
         basalt::log::info("basalt generate", "TP=2: sharded dense_i8 (%.0f MiB/GPU), GDN %lldK/%lldV, QSA %lldQ/%lldKV, shared_ff %lld",
-                          (double) bytes / 1048576.0, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
+                          (double) bytes / basalt::units::kBytesPerMiBF, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
                           (long long) g.n_head, (long long) g.n_head_kv, (long long) g.ffn_width());
     }
 

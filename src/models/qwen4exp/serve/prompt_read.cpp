@@ -4,6 +4,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 #include "tp_prompt_coord.hpp"
@@ -434,7 +435,7 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
                     rt_.repro_prompt_note(p.cache, (uint64_t) need);
                     basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                          "GiB of memory of its own and lends no cache slot",
-                                      (double) need / 1073741824.0);
+                                      (double) need / basalt::units::kBytesPerGiBF);
                 }
             }
             if (p.own != nullptr) {   // the region holds this chunk: the layout sits on it
@@ -469,8 +470,8 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
                                  "%lld tokens (chunk %lld): its buffers need %.2f GiB, %.2f GiB is free and %.2f GiB "
                                  "of it stays free",
-                              (long long) tokens, (long long) want, (double) need / 1073741824.0,
-                              (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
+                              (long long) tokens, (long long) want, (double) need / basalt::units::kBytesPerGiBF,
+                              (double) free_b / basalt::units::kBytesPerGiBF, (double) own_floor / basalt::units::kBytesPerGiBF);
         }
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {

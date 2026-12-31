@@ -1,5 +1,6 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
+#include "basalt/units.hpp"
 #include "memory_internal.hpp"
 #include <new>
 #if defined(_WIN32)
@@ -365,7 +366,7 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
                 if (!found || allowance < limit) {
                     limit = allowance;
                     char buf[224];
-                    constexpr double GiB = 1073741824.0;
+                    constexpr double GiB = basalt::units::kBytesPerGiBF;
                     std::snprintf(buf, sizeof buf,
                                   "DXGI non-local budget %.2f GiB, mapping allowance %.2f GiB, used %.2f GiB, reserve %.2f GiB",
                                   (double) info.Budget / GiB, (double) budget / GiB,

@@ -1,5 +1,6 @@
 // src/model/multi_gpu.cpp - see include/basalt/model/multi_gpu.hpp.
 #include "basalt/model/multi_gpu.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -111,7 +112,7 @@ std::vector<double> peer_shares(const GpuCards& c, ShareUse use) {
 
 std::string gib(uint64_t bytes) {
     char b[32];
-    std::snprintf(b, sizeof b, "%.1f GiB", (double) bytes / 1073741824.0);
+    std::snprintf(b, sizeof b, "%.1f GiB", (double) bytes / basalt::units::kBytesPerGiBF);
     return b;
 }
 

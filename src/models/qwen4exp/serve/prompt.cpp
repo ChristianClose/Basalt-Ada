@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/chunk_plan.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "../load/split_budget.hpp"
 #include "engine.hpp"
 
@@ -183,7 +184,7 @@ int Engine::init_prompt() {
                     if ((uint64_t) fb >= need + generate::split_own_prompt_keep(o.vram_reserve_mib)) {
                         basalt::log::info("basalt serve", "  CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                              "%.2f GiB free): no loan", p.dev < 0 ? 0 : p.dev,
-                                     (double) need / 1073741824.0, (double) fb / 1073741824.0);
+                                     (double) need / basalt::units::kBytesPerGiBF, (double) fb / basalt::units::kBytesPerGiBF);
                         p.first = -1;
                         p.first_now = -1;
                     }
@@ -232,12 +233,12 @@ int Engine::init_prompt() {
     if (any_loan) {
         if (borrow != nullptr)
             basalt::log::info("basalt serve", "the prompt path borrows %lld CUDA0 cache slots (%.2f GiB)",
-                         (long long) (xcache.slots() - lend_first), (double) borrow_bytes / 1073741824.0);
+                         (long long) (xcache.slots() - lend_first), (double) borrow_bytes / basalt::units::kBytesPerGiBF);
         for (size_t i = 1; i < pf_parts.size(); ++i)   // one loan per stage, from that stage's own cache
             if (pf_parts[i].first >= 0) basalt::log::info("basalt serve", "  CUDA%d prompt path borrows %lld of its %lld slots (%.2f GiB)",
                          pf_parts[i].dev, (long long) (pf_parts[i].cache->slots() - pf_parts[i].first),
                          (long long) pf_parts[i].cache->slots(),
-                         (double) part_bytes(pf_parts[i], pf_parts[i].first) / 1073741824.0);
+                         (double) part_bytes(pf_parts[i], pf_parts[i].first) / basalt::units::kBytesPerGiBF);
     } else {
         basalt::log::info("basalt serve", "the prompt path allocates its own buffers (too few cache slots to borrow)");
     }

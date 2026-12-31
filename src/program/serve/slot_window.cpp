@@ -11,6 +11,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
+#include "basalt/units.hpp"
 
 #include <cstdlib>
 #include <iterator>
@@ -523,8 +524,8 @@ void Runtime::end_slot(int b, const char* fin) {
                           "emit %.3f; shared adapt thread %.3f; shared swaps copied %.1f MiB in, %.1f MiB out",
                           timing.launch_ms / w, timing.host_ms / w, timing.emit_ms / w,
                           (double) (adapt.worker_ns - timing.adapt0.worker_ns) / (w * 1e6),
-                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / 1048576.0,
-                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / 1048576.0);
+                          (double) (adapt.in_bytes - timing.adapt0.in_bytes) / basalt::units::kBytesPerMiBF,
+                          (double) (adapt.out_bytes - timing.adapt0.out_bytes) / basalt::units::kBytesPerMiBF);
     }
     if (!sl.sum_prompt.empty()) {   // the request's summary, as a solo request prints it
         if (sl.first_token_timing && sl.first_token_timing->emitted)
@@ -551,7 +552,7 @@ void Runtime::end_slot(int b, const char* fin) {
         const size_t tokens = image.live.ids.size();
         if (conversations->put(std::move(image), 0)) {
             basalt::log::info("basalt serve", "conversation cache: the swapped conversation of %zu tokens went to RAM (%.0f MiB)",
-                              tokens, (double) bytes / 1048576.0);
+                              tokens, (double) bytes / basalt::units::kBytesPerMiBF);
             report_conversations();
         }
     }

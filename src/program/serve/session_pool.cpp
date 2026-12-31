@@ -1,5 +1,6 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
+#include "basalt/units.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -74,7 +75,7 @@ bool SessionRuntime::reserve_checkpoints() {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom%s",
-                           (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
+                           (unsigned long long) (free_ram >> 20), (double) bytes / basalt::units::kBytesPerMiBF,
                            (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib,
                            hm.commit_short() ? basalt::platform::commit_headroom_note().c_str() : "");
         check_pool = 0;
@@ -86,7 +87,7 @@ bool SessionRuntime::reserve_checkpoints() {
         check_pool = pool;
         pinned = bytes * (pool + 1);
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
-                          check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+                          check_pool, (double) bytes / basalt::units::kBytesPerMiBF, (double) pinned / basalt::units::kBytesPerMiBF);
     }
     if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
@@ -256,9 +257,9 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     char where[96];
     // The tier's locked total after this park: what the OS cannot take back while the conversation stays parked.
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
-                              (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
+                              (double) bytes / basalt::units::kBytesPerMiBF, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
-    else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
+    else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / basalt::units::kBytesPerMiBF);
     else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                       (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),

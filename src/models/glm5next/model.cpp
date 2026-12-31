@@ -7,6 +7,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/units.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/cache.hpp"
 #include "models/glm5next/prefill_plan.hpp"      // window_bytes/kMaxChunk: what a prompt's window costs beside the homes
@@ -139,7 +140,7 @@ bool GlmModel::load(const std::string& path, core::LoadPlan& plan, std::string& 
     if (!check_expert_layouts(err)) return false;
     check_draft_weights();
     basalt::log::info("basalt glm5next", "%zu dense tensors, %.2f MiB on the GPU; %zu expert layers in the tier",
-                      dev_.size(), (double) total / (1024.0 * 1024.0), pack_.experts.size());
+                      dev_.size(), (double) total / basalt::units::kBytesPerMiBF, pack_.experts.size());
     if (pack_.geo.nextn > 0)
         basalt::log::info("basalt glm5next",
                           "the pack describes %d next-n drafter block(s) from blk.%d: their indexer is %s, their "

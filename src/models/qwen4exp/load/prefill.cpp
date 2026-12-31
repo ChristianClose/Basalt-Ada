@@ -1,4 +1,5 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/units.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -65,7 +66,7 @@ int prefill(Context& context) {
                 borrow_bytes = xcache.slot_offsets() ? (uint64_t) (xcache.bytes() - (int64_t) xcache.slot_offsets()[first])
                                                      : (uint64_t) k * (uint64_t) blob;
                 basalt::log::info("basalt generate", "prompt path borrows %lld cache slots (%.2f GiB)", (long long) k,
-                             (double) borrow_bytes / 1073741824.0);
+                             (double) borrow_bytes / basalt::units::kBytesPerGiBF);
             }
         }
         if (borrow == nullptr)

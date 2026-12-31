@@ -19,6 +19,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -545,7 +546,7 @@ struct TpExpertStore::Impl {
             if (!ok) return refuse(err, "GPU " + std::to_string(dev[r]) + " cache: " + e);
             basalt::log::info("basalt mistral5", "tensor-mode experts: GPU %d holds %lld slots (%.2f GiB), %lld a main layer on "
                               "average, %lld of the drafter's", dev[r], (long long) total_slots[r],
-                              (double) total_slots[r] * cfg.slot_bytes / 1073741824.0, (long long) (main_slots[r] / nm),
+                              (double) total_slots[r] * cfg.slot_bytes / basalt::units::kBytesPerGiBF, (long long) (main_slots[r] / nm),
                               (long long) mtp_n[r]);
         }
         return true;

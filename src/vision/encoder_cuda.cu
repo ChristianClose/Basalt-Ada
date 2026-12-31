@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "basalt/vision/preprocess.hpp"
+#include "basalt/units.hpp"
 #include "hy4_weights.hpp"
 #include "vision_kernels.cuh"
 
@@ -208,7 +209,7 @@ struct CudaEncoder::Impl {
             image_device = -1;
             basalt::log::warn("basalt vision",
                               "cannot pin %.0f MiB for the image encoder weights (%s), falling back to pageable memory",
-                              (double) wbytes / 1048576.0, cudaGetErrorString(ce));
+                              (double) wbytes / basalt::units::kBytesPerMiBF, cudaGetErrorString(ce));
         }
         image = (uint8_t*) std::malloc(wbytes);
         image_pinned = false;

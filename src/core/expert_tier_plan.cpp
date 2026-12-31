@@ -6,6 +6,7 @@
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -683,7 +684,7 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     }
     const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
-                      (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
+                      (double) (beside + (uint64_t) (mapped - now)) / basalt::units::kBytesPerGiBF, (long long) slots(), (long long) had);
     return true;
 }
 
@@ -722,7 +723,7 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
         count_live();
         if (!ok || !all)
             basalt::log::warn(s_.area.c_str(), "VRAM expert tier takes back %.2f of its %.2f GiB lent (%lld MiB free)%s%s",
-                              (double) (cache_.mapped_bytes() - mapped) / 1073741824.0, (double) lent / 1073741824.0, (long long) (free_b >> 20),
+                              (double) (cache_.mapped_bytes() - mapped) / basalt::units::kBytesPerGiBF, (double) lent / basalt::units::kBytesPerGiBF, (long long) (free_b >> 20),
                               ok ? "" : ": ", e.c_str());
         if (restore_lent && !restore(true)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;

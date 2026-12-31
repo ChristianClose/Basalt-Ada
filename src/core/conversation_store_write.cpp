@@ -5,6 +5,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <array>
@@ -206,7 +207,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (job.bytes > budget_) {   // the eviction after it would remove it again
         char text[160];
         std::snprintf(text, sizeof text, "conversation store: %.2f GiB of state do not fit the %.2f GiB budget",
-                      (double) job.bytes / 1073741824.0, (double) budget_ / 1073741824.0);
+                      (double) job.bytes / basalt::units::kBytesPerGiBF, (double) budget_ / basalt::units::kBytesPerGiBF);
         error = text;
         return false;
     }
@@ -313,7 +314,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         if (kept > budget_) {   // its eviction would follow every other one's
             char text[160];
             std::snprintf(text, sizeof text, "its files, %.2f GiB, do not fit the %.2f GiB budget",
-                          (double) kept / 1073741824.0, (double) budget_ / 1073741824.0);
+                          (double) kept / basalt::units::kBytesPerGiBF, (double) budget_ / basalt::units::kBytesPerGiBF);
             ok = false;
             why = text;
         }
@@ -453,8 +454,8 @@ bool ConversationStore::write_now(Job& job, const ConversationSource& src, uint6
         return write_job(job, src, wrote, whole, why, staged);
     char text[512];
     std::snprintf(text, sizeof text, "%s has %.1f GiB free, not written (%.1f GiB image, %.0f GiB kept free)",
-                  dir_.c_str(), (double) free_bytes / 1073741824.0, (double) job.bytes / 1073741824.0,
-                  (double) kSpaceFloor / 1073741824.0);
+                  dir_.c_str(), (double) free_bytes / basalt::units::kBytesPerGiBF, (double) job.bytes / basalt::units::kBytesPerGiBF,
+                  (double) kSpaceFloor / basalt::units::kBytesPerGiBF);
     why = text;
     return false;
 }

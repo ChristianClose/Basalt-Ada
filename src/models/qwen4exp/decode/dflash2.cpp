@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -226,7 +227,7 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
         rs[l].v = (uint16_t*) (base + (2 * l + 1) * one);
     }
     if (sess > 0)
-        basalt::log::info("basalt dflash2", "session %d's ring set: %.1f MiB on the device", sess, (double) bytes / 1048576.0);
+        basalt::log::info("basalt dflash2", "session %d's ring set: %.1f MiB on the device", sess, (double) bytes / basalt::units::kBytesPerMiBF);
     return true;
 }
 

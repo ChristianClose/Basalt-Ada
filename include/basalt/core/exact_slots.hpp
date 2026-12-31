@@ -2,6 +2,7 @@
 // can drive them. An exact count is honoured or the start is refused; it is never trimmed to what fits.
 #pragma once
 
+#include "basalt/units.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -30,7 +31,7 @@ inline std::string exact_slots_refusal(long long value, long long fit, const cha
     char buf[256];
     std::snprintf(buf, sizeof buf,
                   "--expert-cache %lld: only %lld%s fit (%.2f GiB free, %d MiB reserve); use a smaller value or auto",
-                  value, std::max<long long>(fit, 0), per, (double) free_bytes / 1073741824.0, reserve_mib);
+                  value, std::max<long long>(fit, 0), per, (double) free_bytes / basalt::units::kBytesPerGiBF, reserve_mib);
     return buf;
 }
 

@@ -12,6 +12,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/units.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -251,7 +252,7 @@ struct PeerDirect::Impl {
         if (s.graphs.empty() && !graph_logged) {
             graph_logged = true;
             basalt::log::info("basalt mistral5", "peer exchange: a chain's graph takes %.1f MiB of card %d (at most %zu kept)",
-                              (double) (free0 > free1 ? free0 - free1 : 0) / 1048576.0, s.dev, kMaxGraphs);
+                              (double) (free0 > free1 ? free0 - free1 : 0) / basalt::units::kBytesPerMiBF, s.dev, kMaxGraphs);
         }
         s.graphs.emplace(n, e);
         return true;

@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
+#include "basalt/units.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -328,7 +329,7 @@ void Verifier::gs_init() {
     gs_nk0_ = nk0;
     basalt::log::info("basalt verify",
                       "the GDN mixer is split by key head: CUDA0 %d of %d key heads (%.0f MiB), the peer %d (%.0f MiB)",
-                      nk0, HK, own_bytes / 1048576.0, HK - nk0, peer_bytes / 1048576.0);
+                      nk0, HK, own_bytes / basalt::units::kBytesPerMiBF, HK - nk0, peer_bytes / basalt::units::kBytesPerMiBF);
 }
 
 void Verifier::gs_free() {
