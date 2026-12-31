@@ -21,3 +21,8 @@ tools/convert/fp4q_cuda.exp
 tools/convert/fp4q_cuda.lib
 
 .env
+
+# The `ua` analysis tool's working directory under serve-rs: a regenerable
+# knowledge graph, fingerprints and lesson cache (~188 MB), including a
+# `.trash-*` directory of superseded batches. Nothing here is source.
+serve-rs/.ua/
