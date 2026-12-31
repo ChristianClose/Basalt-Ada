@@ -12,6 +12,7 @@ use super::*;
 // ===========================================================================
 
 
+#[cfg(unix)]
 extern "C" {
     fn chown(path: *const c_char, uid: c_uint, gid: c_uint) -> c_int;
     fn access(path: *const c_char, mode: c_int) -> c_int;
@@ -64,14 +65,19 @@ pub(super) fn put(path: &Path, data: &[u8], like: &std::fs::Metadata) -> Result<
         file.flush()?;
         file.sync_all()?;
         drop(file);
-        let now = std::fs::metadata(&tmp)?;
-        if (now.uid(), now.gid()) != (like.uid(), like.gid()) {
-            // a server run by another user keeps the file its owner's
-            if let Ok(c) = CString::new(tmp.as_os_str().as_bytes()) {
-                unsafe { chown(c.as_ptr(), like.uid(), like.gid()) };
+        #[cfg(unix)]
+        {
+            let now = std::fs::metadata(&tmp)?;
+            if (now.uid(), now.gid()) != (like.uid(), like.gid()) {
+                // a server run by another user keeps the file its owner's
+                if let Ok(c) = CString::new(tmp.as_os_str().as_bytes()) {
+                    unsafe { chown(c.as_ptr(), like.uid(), like.gid()) };
+                }
             }
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(like.mode() & 0o7777))?;
         }
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(like.mode() & 0o7777))?;
+        #[cfg(not(unix))]
+        std::fs::set_permissions(&tmp, like.permissions())?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
@@ -81,11 +87,19 @@ pub(super) fn put(path: &Path, data: &[u8], like: &std::fs::Metadata) -> Result<
     result
 }
 
+#[cfg(unix)]
 pub(super) fn file_access(path: &Path, mode: c_int) -> bool {
     match CString::new(path.as_os_str().as_bytes()) {
         Ok(c) => (unsafe { access(c.as_ptr(), mode) }) == 0,
         Err(_) => false,
     }
+}
+
+#[cfg(not(unix))]
+pub(super) fn file_access(path: &Path, _mode: c_int) -> bool {
+    std::fs::metadata(path)
+        .map(|md| !md.permissions().readonly())
+        .unwrap_or(false)
 }
 
 /// Run the engine binary and capture its answer, as `subprocess.run(cmd, capture_output=True,

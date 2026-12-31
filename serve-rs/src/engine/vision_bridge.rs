@@ -77,9 +77,17 @@ impl Engine {
 
     /// One signal to the child (Python's `proc.terminate()` / `proc.kill()`). A child already gone
     /// reads the signal as a no-op, as Python's `except OSError: pass` guard does.
+    #[cfg(unix)]
     pub(super) async fn signal_child(&self, signal: libc::c_int) {
         if let Some(pid) = self.child.lock().await.as_ref().and_then(Child::id) {
             unsafe { libc::kill(pid as i32, signal) };
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) async fn signal_child(&self, _signal: i32) {
+        if let Some(child) = self.child.lock().await.as_mut() {
+            let _ = child.start_kill();
         }
     }
 
@@ -114,7 +122,11 @@ impl Engine {
         if self.asleep.swap(false, Ordering::SeqCst)
             && suspend::resume(self.child_pid().await.unwrap_or(0) as i32).is_some()
         {
-            self.signal_child(libc::SIGKILL).await;
+            #[cfg(unix)]
+            let sig = libc::SIGKILL;
+            #[cfg(not(unix))]
+            let sig = 9;
+            self.signal_child(sig).await;
             let _ = self.wait_exited(QUIT_TIMEOUT).await;
         }
         // Python: `exited = proc.poll() is not None` — an engine that already ended skips the QUIT.
@@ -143,12 +155,20 @@ impl Engine {
         //         proc.wait(timeout=20)` — an engine that ignores QUIT is terminated first;
         // kill is the last resort.
         if pipe_broke || !self.wait_exited(QUIT_TIMEOUT).await {
-            self.signal_child(libc::SIGTERM).await;
+            #[cfg(unix)]
+            let term = libc::SIGTERM;
+            #[cfg(not(unix))]
+            let term = 15;
+            self.signal_child(term).await;
             // Python: the terminate wait can time out too — the outer except then kills.
             if !self.wait_exited(QUIT_TIMEOUT).await {
                 // Python: `except (TimeoutExpired, OSError): proc.kill(); proc.wait(20)` — the
                 // last resort, and best effort: a child still unreleasable is not this call's.
-                self.signal_child(libc::SIGKILL).await;
+                #[cfg(unix)]
+                let kill = libc::SIGKILL;
+                #[cfg(not(unix))]
+                let kill = 9;
+                self.signal_child(kill).await;
                 let _ = self.wait_exited(QUIT_TIMEOUT).await;
             }
         }

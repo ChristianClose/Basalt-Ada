@@ -35,6 +35,7 @@ pub fn api_key_of(value: Option<&Value>) -> Result<String, String> {
 }
 
 /// The C library's gethostname, declared directly to keep the footprint small (as `lifeline.rs` does).
+#[cfg(unix)]
 mod libc {
     extern "C" {
         pub fn gethostname(name: *mut std::os::raw::c_char, len: usize) -> std::os::raw::c_int;
@@ -42,6 +43,7 @@ mod libc {
 }
 
 /// This PC's name (Python's `socket.gethostname()`); "" when it cannot be read.
+#[cfg(unix)]
 pub fn pc_name() -> String {
     let mut buf = [0u8; 256];
     // Python's buffer limit is irrelevant here: a truncated name is still this PC's name.
@@ -51,6 +53,13 @@ pub fn pc_name() -> String {
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+#[cfg(not(unix))]
+pub fn pc_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_default()
 }
 
 /// The key in the first line of `path`. A file that cannot be read, or whose first line holds no key, raises:

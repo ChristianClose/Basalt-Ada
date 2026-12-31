@@ -111,19 +111,26 @@ impl Out for StdoutOut {
         let _ = std::io::stdout().flush();
     }
     fn columns(&self) -> Option<usize> {
-        // Python's `os.get_terminal_size(out.fileno())` on stdout; its failure (a pipe, a file)
-        // reads as width 0 there, as None here.
-        let mut ws = Winsize {
-            ws_row: 0,
-            ws_col: 0,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: the kernel fills `ws`; fd 1 is the process stdout.
-        let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
-        if rc == 0 && ws.ws_col > 0 {
-            Some(ws.ws_col as usize)
-        } else {
+        #[cfg(unix)]
+        {
+            // Python's `os.get_terminal_size(out.fileno())` on stdout; its failure (a pipe, a file)
+            // reads as width 0 there, as None here.
+            let mut ws = Winsize {
+                ws_row: 0,
+                ws_col: 0,
+                ws_xpixel: 0,
+                ws_ypixel: 0,
+            };
+            // SAFETY: the kernel fills `ws`; fd 1 is the process stdout.
+            let rc = unsafe { ioctl(1, TIOCGWINSZ, &mut ws) };
+            if rc == 0 && ws.ws_col > 0 {
+                Some(ws.ws_col as usize)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(unix))]
+        {
             None
         }
     }

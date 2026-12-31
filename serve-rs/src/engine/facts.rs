@@ -278,7 +278,11 @@ impl EngineFacts for Engine {
                 //          proc.kill(); proc.wait(20)` — best effort. A parked engine gets no QUIT
                 // (its CUDA state is gone) and no state back; it is killed where it sleeps.
                 if self.asleep.swap(false, Ordering::SeqCst) {
-                    self.signal_child(libc::SIGKILL).await;
+                    #[cfg(unix)]
+                    let kill = libc::SIGKILL;
+                    #[cfg(not(unix))]
+                    let kill = 9;
+                    self.signal_child(kill).await;
                     let _ = self.wait_exited(QUIT_TIMEOUT).await;
                 }
                 // Python: `self.unload()` — the close under the same lock, then the flag.

@@ -26,6 +26,7 @@ pub(crate) fn ignored_listen_flags(
 /// descriptor that holds something else — or a socket that is not listening — is refused, never
 /// assumed. Python clears the inheritable bit so no process the server starts holds the API's
 /// socket; the processes this server spawns inherit it anyway, as they do today.
+#[cfg(unix)]
 pub(crate) fn listen_socket(fd: i64) -> Result<std::net::TcpListener, String> {
     use std::os::fd::FromRawFd;
     if fd < 0 || fd > i32::MAX as i64 {
@@ -66,6 +67,11 @@ pub(crate) fn listen_socket(fd: i64) -> Result<std::net::TcpListener, String> {
     }
     // Adopted: the listener owns the descriptor from here, as Python's `socket(fileno=fd)` does.
     Ok(unsafe { std::net::TcpListener::from_raw_fd(fd) })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn listen_socket(fd: i64) -> Result<std::net::TcpListener, String> {
+    Err(format!("--listen-fd {fd}: not supported on this platform"))
 }
 
 /// server.py:422: `vision.cache_limit = a.vision_cache_mib << 20` — the table's default is 1024

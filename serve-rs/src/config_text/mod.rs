@@ -2,6 +2,7 @@
 
 #[allow(unused_imports)]
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
 #[allow(unused_imports)]
 use std::os::unix::fs::MetadataExt;
 #[allow(unused_imports)]

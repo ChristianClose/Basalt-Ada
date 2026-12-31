@@ -27,7 +27,11 @@ pub(super) fn stat_key(path: &Path) -> Option<StatKey> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos() as i64)
         .unwrap_or(0);
-    Some((nanos, md.len(), md.ino()))
+    #[cfg(unix)]
+    let ino = md.ino();
+    #[cfg(not(unix))]
+    let ino = 0;
+    Some((nanos, md.len(), ino))
 }
 
 /// The config file as text for the console's config editor (`config_text.ConfigText`).

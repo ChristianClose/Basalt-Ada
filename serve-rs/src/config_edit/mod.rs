@@ -35,8 +35,10 @@ use std::ffi::CString;
 use std::io::Write;
 #[allow(unused_imports)]
 use std::os::raw::{c_char, c_int, c_uint};
+#[cfg(unix)]
 #[allow(unused_imports)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 #[allow(unused_imports)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 #[allow(unused_imports)]

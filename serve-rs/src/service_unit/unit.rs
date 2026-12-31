@@ -72,6 +72,7 @@ pub struct ServiceUnit<T: CoreTokenizer + ControlSource + DetokSource> {
 
 impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
     /// Wrap a constructed service as the unit the Router drives.
+    #[allow(dead_code)] // convenience wrapper used in unit tests; boot_start calls new_with_monitor.
     pub fn new(core: ServiceCore<T>, vision_card: Option<i64>) -> Self {
         Self::new_with_monitor(core, vision_card, None)
     }

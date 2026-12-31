@@ -407,22 +407,16 @@ pub fn wrap(stream: impl OutStream + 'static) -> Box<dyn OutStream> {
 /// An [`OutStream`] over a raw file descriptor: writes go to that fd and `is_tty` asks it. The terminal
 /// side of the server's stdout/stderr tee — a duplicate of the real stream, so the pump can keep
 /// forwarding to it after the fd itself has been pointed at a pipe.
-struct TerminalOutStream {
-    file: std::fs::File,
-    fd: libc::c_int,
-}
-
+#[cfg(unix)]
+struct TerminalOutStream { file: std::fs::File, fd: libc::c_int }
+#[cfg(unix)]
 impl TerminalOutStream {
-    /// Take ownership of `fd` (a duplicate of a real stream) as an output stream.
     fn from_raw(fd: libc::c_int) -> Self {
         use std::os::unix::io::FromRawFd;
-        Self {
-            file: unsafe { std::fs::File::from_raw_fd(fd) },
-            fd,
-        }
+        Self { file: unsafe { std::fs::File::from_raw_fd(fd) }, fd }
     }
 }
-
+#[cfg(unix)]
 impl OutStream for TerminalOutStream {
     fn write_str(&mut self, text: &str) {
         use std::io::Write;
@@ -440,6 +434,7 @@ impl OutStream for TerminalOutStream {
 /// Read from `source`, writing each chunk through `tee` until EOF, then flush it. The pump behind the
 /// server's stdout/stderr tee: the server's own output, coloured and buffered into the ring line by
 /// line, exactly as Python's `TeeStream` does.
+#[cfg(unix)]
 fn drain_into<W: OutStream>(mut source: impl Read, tee: &mut TeeStream<W>) {
     let mut buf = [0u8; 4096];
     loop {
@@ -459,6 +454,7 @@ fn drain_into<W: OutStream>(mut source: impl Read, tee: &mut TeeStream<W>) {
 /// duplicated and turned into a pipe, and a background thread forwards everything written to it to the
 /// real stream while buffering its complete lines. Python's
 /// `sys.stdout = TeeStream(ColorStream.wrap(sys.stdout), logs, "srv")`.
+#[cfg(unix)]
 fn tee_stream_fd(fd: libc::c_int, buffer: Arc<LogBuffer>, src: &'static str) {
     use std::os::unix::io::FromRawFd;
     // Keep the real stream, then point `fd` at a pipe the pump thread reads from.
@@ -492,10 +488,14 @@ fn tee_stream_fd(fd: libc::c_int, buffer: Arc<LogBuffer>, src: &'static str) {
 /// Tee the server's own stdout and stderr into `buffer` under "srv", so its lines reach the logs
 /// endpoint the way Python's `TeeStream` wrap does. Best-effort: a stream that cannot be redirected
 /// simply stays as it is.
+#[cfg(unix)]
 pub fn install_srv_tee(buffer: Arc<LogBuffer>) {
     tee_stream_fd(1, Arc::clone(&buffer), "srv");
     tee_stream_fd(2, Arc::clone(&buffer), "srv");
 }
+
+#[cfg(not(unix))]
+pub fn install_srv_tee(_buffer: Arc<LogBuffer>) {}
 
 /// Follow a file from its end, adding complete lines to the buffer; waits for a missing file and rereads
 /// a shrunk one from the start. Runs until `stop` is set. Python's `tail_file`.

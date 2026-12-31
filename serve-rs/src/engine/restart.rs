@@ -40,10 +40,17 @@ pub(super) fn flag_int(words: &[String], flag: &str) -> Option<i64> {
 /// The child's exit code the way Python's `Popen.wait()` returns it (`returncode`): the exit code,
 /// or the negative signal that ended it on a signal death.
 pub(super) fn py_exit_status(status: &std::process::ExitStatus) -> i64 {
-    use std::os::unix::process::ExitStatusExt;
-    match status.code() {
-        Some(code) => i64::from(code),
-        None => -i64::from(status.signal().unwrap_or(0)),
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        match status.code() {
+            Some(code) => i64::from(code),
+            None => -i64::from(status.signal().unwrap_or(0)),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        status.code().map(i64::from).unwrap_or(-1)
     }
 }
 
@@ -90,7 +97,10 @@ pub(super) async fn spawn_engine(
     // busy. Give the kernel a moment and retry, a few times at most.
     let mut spawned = spawn_once();
     for _ in 1..5 {
+        #[cfg(unix)]
         let busy = matches!(&spawned, Err(e) if e.raw_os_error() == Some(libc::ETXTBSY));
+        #[cfg(not(unix))]
+        let busy = false;
         if !busy {
             break;
         }
