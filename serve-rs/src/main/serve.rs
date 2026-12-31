@@ -27,12 +27,12 @@ pub(crate) async fn finish_boot_and_telemetry(
                 Ok(plan) => plan,
                 Err(e) => {
                     eprintln!("[server] error: {e}");
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             };
             if let Err(e) = router.set_cache(cache, floor) {
                 eprintln!("[server] error: {e}");
-                std::process::exit(2);
+                exit_with(2);
             }
             println!(
                 "[server] parking: up to {cache} MiB of switched-away models, least recently used out \
@@ -97,14 +97,14 @@ pub(crate) async fn serve_http(
         Ok(key) => key,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     let api_key = match security::api_key_of(Some(&Value::String(key_text))) {
         Ok(key) => key,
         Err(e) => {
             eprintln!("[server] error: {e}: give a key, or leave --api-key out");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // server.py:624-626 and :652: a body cap under 1 MiB is refused before the socket opens, and
@@ -118,7 +118,7 @@ pub(crate) async fn serve_http(
         Ok(bytes) => bytes,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // `--cors-origin` and `--allowed-host`, parsed the way server.py parses them (its
@@ -136,7 +136,7 @@ pub(crate) async fn serve_http(
             Ok(o) => o,
             Err(e) => {
                 eprintln!("[server] error: {}", e.strip_prefix("[server] error: ").unwrap_or(&e));
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     };
@@ -149,7 +149,7 @@ pub(crate) async fn serve_http(
             Ok(h) => h,
             Err(e) => {
                 eprintln!("[server] error: {}", e.strip_prefix("[server] error: ").unwrap_or(&e));
-                std::process::exit(2);
+                exit_with(2);
             }
         }
     };
@@ -209,14 +209,14 @@ pub(crate) async fn serve_http(
             Ok(listener) => listener,
             Err(e) => {
                 eprintln!("[server] error: could not adopt the --listen-fd socket: {e}");
-                std::process::exit(2);
+                exit_with(2);
             }
         },
         None => match tokio::net::TcpListener::bind(&addr).await {
             Ok(listener) => listener,
             Err(e) => {
                 eprintln!("[server] error: could not bind {addr}: {e}");
-                std::process::exit(2);
+                exit_with(2);
             }
         },
     };
@@ -237,6 +237,7 @@ pub(crate) async fn serve_http(
     .with_graceful_shutdown(shutdown_signal(shutdown_state))
     .await
     .expect("server error");
+    logbuf::flush_srv_tee();
 }
 
 pub(crate) async fn shutdown_signal(state: Arc<AppState>) {

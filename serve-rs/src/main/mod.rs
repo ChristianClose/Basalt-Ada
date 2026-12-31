@@ -32,3 +32,8 @@ pub(crate) use loader::*;
 pub(crate) use handlers::*;
 #[allow(unused_imports)]
 pub(crate) use pages::*;
+
+pub(crate) fn exit_with(code: i32) -> ! {
+    logbuf::flush_srv_tee();
+    std::process::exit(code);
+}

@@ -148,14 +148,14 @@ pub(crate) fn load_tokenizer(model: &config::ConfiguredModel) -> tokenizer::Toke
         Ok(model_file) => model_file,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     };
     match tokenizer::Tokenizer::from_pack(&model_file) {
         Ok(tokenizer) => tokenizer,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     }
 }
@@ -168,14 +168,14 @@ pub(crate) fn load_dialect(model: &config::ConfiguredModel) -> Box<dyn dialect::
         Ok(model_file) => model_file,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     };
     match dialect::dialect_for_pack(&model_file) {
         Ok(dialect) => dialect,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     }
 }
@@ -197,7 +197,7 @@ pub(crate) fn load_chat_template(
         Ok(model_file) => model_file,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     };
     let source = match model_file.read_str(dialect::CHAT_TEMPLATE_SECTION) {
@@ -229,7 +229,7 @@ pub(crate) fn load_chat_template(
                         "[server] error: {}: the pack carries no chat template and the bundled one will not read: {error}",
                         model.model_name
                     );
-                    std::process::exit(2)
+                    exit_with(2)
                 }
             }
         }
@@ -238,7 +238,7 @@ pub(crate) fn load_chat_template(
         Ok(template) => template,
         Err(error) => {
             eprintln!("[server] error: {}: {error}", model.model_name);
-            std::process::exit(2)
+            exit_with(2)
         }
     }
 }

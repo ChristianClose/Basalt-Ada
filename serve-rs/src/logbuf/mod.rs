@@ -10,7 +10,6 @@
 #![allow(dead_code)] // TODO(p4-ops): the /api/logs endpoint (api/logs.py) is the consumer; it lands with p4-ops.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
@@ -404,98 +403,9 @@ pub fn wrap(stream: impl OutStream + 'static) -> Box<dyn OutStream> {
     }
 }
 
-/// An [`OutStream`] over a raw file descriptor: writes go to that fd and `is_tty` asks it. The terminal
-/// side of the server's stdout/stderr tee — a duplicate of the real stream, so the pump can keep
-/// forwarding to it after the fd itself has been pointed at a pipe.
-#[cfg(unix)]
-struct TerminalOutStream { file: std::fs::File, fd: libc::c_int }
-#[cfg(unix)]
-impl TerminalOutStream {
-    fn from_raw(fd: libc::c_int) -> Self {
-        use std::os::unix::io::FromRawFd;
-        Self { file: unsafe { std::fs::File::from_raw_fd(fd) }, fd }
-    }
-}
-#[cfg(unix)]
-impl OutStream for TerminalOutStream {
-    fn write_str(&mut self, text: &str) {
-        use std::io::Write;
-        let _ = self.file.write_all(text.as_bytes());
-    }
-    fn flush(&mut self) {
-        use std::io::Write;
-        let _ = self.file.flush();
-    }
-    fn is_tty(&self) -> bool {
-        unsafe { libc::isatty(self.fd) == 1 }
-    }
-}
 
-/// Read from `source`, writing each chunk through `tee` until EOF, then flush it. The pump behind the
-/// server's stdout/stderr tee: the server's own output, coloured and buffered into the ring line by
-/// line, exactly as Python's `TeeStream` does.
-#[cfg(unix)]
-fn drain_into<W: OutStream>(mut source: impl Read, tee: &mut TeeStream<W>) {
-    let mut buf = [0u8; 4096];
-    loop {
-        match source.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let text = String::from_utf8_lossy(&buf[..n]);
-                tee.write(&text);
-            }
-            Err(_) => break,
-        }
-    }
-    tee.flush();
-}
-
-/// Redirect one standard stream (`fd` 1 or 2) into `buffer` under the source name `src`: the fd is
-/// duplicated and turned into a pipe, and a background thread forwards everything written to it to the
-/// real stream while buffering its complete lines. Python's
-/// `sys.stdout = TeeStream(ColorStream.wrap(sys.stdout), logs, "srv")`.
-#[cfg(unix)]
-fn tee_stream_fd(fd: libc::c_int, buffer: Arc<LogBuffer>, src: &'static str) {
-    use std::os::unix::io::FromRawFd;
-    // Keep the real stream, then point `fd` at a pipe the pump thread reads from.
-    let real = unsafe { libc::dup(fd) };
-    if real < 0 {
-        return;
-    }
-    let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        unsafe { libc::close(real) };
-        return;
-    }
-    let (read_fd, write_fd) = (fds[0], fds[1]);
-    if unsafe { libc::dup2(write_fd, fd) } < 0 {
-        unsafe {
-            libc::close(real);
-            libc::close(read_fd);
-            libc::close(write_fd);
-        }
-        return;
-    }
-    unsafe { libc::close(write_fd) }; // `fd` now holds the write end; this copy is surplus
-    let source = unsafe { std::fs::File::from_raw_fd(read_fd) };
-    let colored = wrap(TerminalOutStream::from_raw(real)); // ColorStream on a terminal, plain off one
-    std::thread::spawn(move || {
-        let mut tee = TeeStream::new(colored, buffer, src);
-        drain_into(source, &mut tee);
-    });
-}
-
-/// Tee the server's own stdout and stderr into `buffer` under "srv", so its lines reach the logs
-/// endpoint the way Python's `TeeStream` wrap does. Best-effort: a stream that cannot be redirected
-/// simply stays as it is.
-#[cfg(unix)]
-pub fn install_srv_tee(buffer: Arc<LogBuffer>) {
-    tee_stream_fd(1, Arc::clone(&buffer), "srv");
-    tee_stream_fd(2, Arc::clone(&buffer), "srv");
-}
-
-#[cfg(not(unix))]
-pub fn install_srv_tee(_buffer: Arc<LogBuffer>) {}
+mod tee;
+pub use tee::*;
 
 /// Follow a file from its end, adding complete lines to the buffer; waits for a missing file and rereads
 /// a shrunk one from the start. Runs until `stop` is set. Python's `tail_file`.
@@ -590,6 +500,7 @@ fn take_chars(s: &str, n: usize) -> &str {
     }
 }
 
+
 #[cfg(test)]
-#[path = "../test/test_logbuf.rs"]
+#[path = "../../test/test_logbuf.rs"]
 mod tests;

@@ -12,7 +12,7 @@ pub(crate) fn sampling_defaults_for(model: &config::ConfiguredModel, launch: &Ma
         Ok(defaults) => defaults,
         Err(e) => {
             eprintln!("[server] error: {}: {e}", model.model_name);
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // The launch flags win: server.py:404's second spread is `a.sampling_launch`.

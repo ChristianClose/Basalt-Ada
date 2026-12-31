@@ -142,7 +142,7 @@ pub(crate) fn plan_model_boot(
                             model.model_name,
                             kv_hint(&words)
                         );
-                        std::process::exit(2);
+                        exit_with(2);
                     }
                 };
                 // server.py:262-263, :282, :285: the pool's cfg["gpu"] is the FIRST plan's
@@ -168,7 +168,7 @@ pub(crate) fn plan_model_boot(
                                         items.len(),
                                         plans.len()
                                     );
-                                    std::process::exit(2);
+                                    exit_with(2);
                                 }
                             }
                         }
@@ -192,7 +192,7 @@ pub(crate) fn plan_model_boot(
                     Ok(specs) => specs,
                     Err(e) => {
                         eprintln!("[server] error: {}: {e}", model.model_name);
-                        std::process::exit(2);
+                        exit_with(2);
                     }
                 }
             } else {
@@ -209,7 +209,7 @@ pub(crate) fn plan_model_boot(
                                 model.model_name,
                                 joined.join(",")
                             );
-                            std::process::exit(2);
+                            exit_with(2);
                         }
                     }
                     // Python's `plan_of` (server.py:196-201) resolves this model's engine plan
@@ -244,7 +244,7 @@ pub(crate) fn plan_model_boot(
                                 model.model_name,
                                 kv_hint(&words)
                             );
-                            std::process::exit(2);
+                            exit_with(2);
                         }
                     }
                 }
@@ -348,7 +348,7 @@ pub(crate) fn plan_model_boot(
         if !more_samplers {
             if let Some(message) = more_samplers_refusal(&sampling_defaults) {
                 eprintln!("[server] error: {}: {message}", model.model_name);
-                std::process::exit(2);
+                exit_with(2);
             }
         } else if more_samplers_unsupported(&known) {
             eprintln!(

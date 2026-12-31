@@ -80,7 +80,7 @@ pub(crate) async fn start_and_register_model(
                     Ok(v) => v,
                     Err(e) => {
                         eprintln!("[server] error: {}: {e}", model.model_name);
-                        std::process::exit(2);
+                        exit_with(2);
                     }
                 };
                 // server.py:422: `vision.cache_limit = a.vision_cache_mib << 20` — this model's
@@ -154,7 +154,7 @@ pub(crate) async fn start_and_register_model(
                         Ok(path) => path,
                         Err(e) => {
                             eprintln!("[server] error: {}: {e}", model.model_name);
-                            std::process::exit(2);
+                            exit_with(2);
                         }
                     };
                 if let Some(path) = totals_path.as_deref() {
@@ -165,7 +165,7 @@ pub(crate) async fn start_and_register_model(
                             "[server] error: model '{}': models '{}' and '{}' would share the totals file {}; rename one of them",
                             model.model_name, owner, model.model_name, path
                         );
-                        std::process::exit(2);
+                        exit_with(2);
                     }
                 }
                 if let Some(path) = &totals_path {
@@ -190,7 +190,7 @@ pub(crate) async fn start_and_register_model(
                                     "[server] error: {}: could not move the totals file aside: {e}",
                                     model.model_name
                                 );
-                                std::process::exit(2);
+                                exit_with(2);
                             }
                         }
                     }
@@ -262,7 +262,7 @@ pub(crate) async fn start_and_register_model(
                 for line in &recent {
                     eprintln!("[server] {}| {}", line.src, line.msg);
                 }
-                std::process::exit(2);
+                exit_with(2);
             }
         }
         }

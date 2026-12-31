@@ -21,7 +21,7 @@ pub(crate) async fn run_server() {
         Ok(settings) => settings,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     let a = &settings[0].args;
@@ -32,7 +32,7 @@ pub(crate) async fn run_server() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             eprintln!("[server] error: --config FILE is required");
-            std::process::exit(2);
+            exit_with(2);
         });
     let config_path = Path::new(config_path);
 
@@ -40,7 +40,7 @@ pub(crate) async fn run_server() {
         Ok(cfg) => cfg,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
 
@@ -65,14 +65,14 @@ pub(crate) async fn run_server() {
             Ok(args) => args,
             Err(e) => {
                 eprintln!("[server] error: {}: {e}", model.model_name);
-                std::process::exit(2);
+                exit_with(2);
             }
         };
         let vision = match config::vision_plan(model, &engine_bin) {
             Ok(plan) => plan,
             Err(e) => {
                 eprintln!("[server] error: {}: {e}", model.model_name);
-                std::process::exit(2);
+                exit_with(2);
             }
         };
         planned.push((model.clone(), args, vision));
@@ -95,7 +95,7 @@ pub(crate) async fn run_server() {
         Ok(port) => port,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
 
@@ -111,7 +111,7 @@ pub(crate) async fn run_server() {
             Ok(listener) => Some(listener),
             Err(e) => {
                 eprintln!("[server] error: {e}");
-                std::process::exit(2);
+                exit_with(2);
             }
         },
         None => None,
@@ -122,7 +122,7 @@ pub(crate) async fn run_server() {
                 Ok(addr) => addr,
                 Err(e) => {
                     eprintln!("[server] error: --listen-fd: could not read the socket's address: {e}");
-                    std::process::exit(2);
+                    exit_with(2);
                 }
             };
             let (got_host, got_port) = (addr.ip().to_string(), addr.port());
@@ -202,13 +202,13 @@ pub(crate) async fn run_server() {
     // runs in the boot task below).
     if let Err(e) = start_checks::check_router_limits(a) {
         eprintln!("[server] error: {e}");
-        std::process::exit(2);
+        exit_with(2);
     }
     let router = match router::Router::new(Vec::new(), router_config_of(a)) {
         Ok(router) => router,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // Python's `Registry` (server.py:678), attached before anything is registered: the slots are
@@ -302,7 +302,7 @@ pub(crate) async fn run_server() {
         Ok(known) => known,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // Python's server.py:425: `has_grammar = known is not None and "--grammar" in known` — the
@@ -351,7 +351,7 @@ pub(crate) async fn run_server() {
         eprintln!(
             "[server] error: --image-url-host and --image-dir need --vision (image input is off)"
         );
-        std::process::exit(2);
+        exit_with(2);
     }
     let image_sources = match image_source::image_sources_of(
         &image_url_hosts.iter().map(String::as_str).collect::<Vec<_>>(),
@@ -361,7 +361,7 @@ pub(crate) async fn run_server() {
         Ok(sources) => sources,
         Err(e) => {
             eprintln!("[server] error: {e}");
-            std::process::exit(2);
+            exit_with(2);
         }
     };
     // server.py:677-680: what the image sources allow, printed once before the models start.

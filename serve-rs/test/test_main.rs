@@ -4097,3 +4097,326 @@ fn announcer_runs_slot_table_and_video_once_and_weights_every_load() {
     warn_tight_ram_with_total(Some(12000), Some(16000));
     warn_tight_ram_with_total(Some(4000), Some(32000));
 }
+
+#[cfg(unix)]
+fn write_fake_delay_engine(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("fake_delay_engine.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         echo 'READY 4096 stop'\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             TRIM) sleep 1.2; echo 'TRIM before_mib=100 after_mib=200' ;;\n\
+             QUIT) sleep 1.2; exit 0 ;;\n\
+           esac\n\
+         done\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn trim_and_unload_plus_concurrent_models_do_not_deadlock_on_two_workers() {
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!("basalt_deadlock_repro_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_fake_delay_engine(&dir);
+
+        let logs = Arc::new(logbuf::LogBuffer::new());
+        let eng = engine::start(&script, &[], None, None, Arc::clone(&logs), None)
+            .await
+            .expect("fake engine started");
+        let eng_arc: Arc<dyn crate::service_core::EngineFacts> = Arc::new(eng);
+        let core = crate::service_core::ServiceCore::new(
+            Arc::clone(&eng_arc),
+            crate::text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "m",
+            None,
+        );
+        let unit: Arc<dyn router::RouterUnit> = Arc::new(service_unit::ServiceUnit::new(core, None));
+        let router = router::Router::new(vec![unit], router::RouterConfig::default()).unwrap();
+        let state = Arc::new(AppState {
+            logs,
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo { name: "m".into() }],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tokenizers: Vec::new(),
+            router,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            session_headers: Vec::new(),
+            config_text: None,
+            settings_view: None,
+            health_loading_503: false,
+        });
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn http_req(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = if body.is_empty() {
+                format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port())
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    addr.port(),
+                    body.len()
+                )
+            };
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        // Phase 1: POST /v1/trim (1.2s delay in fake engine) + 2x GET /v1/models + GET /health.
+        let trim_task = tokio::spawn(async move {
+            http_req(addr, "POST", "/v1/trim", "{}").await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let t0 = std::time::Instant::now();
+        let (m1, m2, h) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                http_req(addr, "GET", "/v1/models", ""),
+                http_req(addr, "GET", "/v1/models", ""),
+                http_req(addr, "GET", "/health", ""),
+            )
+        })
+        .await
+        .expect("DEADLOCK: /v1/models or /health timed out during /v1/trim");
+        assert!(t0.elapsed() < Duration::from_millis(900), "/v1/models or /health stalled behind /v1/trim: {:?}", t0.elapsed());
+        assert!(m1.starts_with("HTTP/1.1 200") && m2.starts_with("HTTP/1.1 200"), "models: {m1} / {m2}");
+        assert!(h.starts_with("HTTP/1.1 200"), "health: {h}");
+        let trim_resp = tokio::time::timeout(Duration::from_secs(5), trim_task)
+            .await
+            .expect("DEADLOCK: /v1/trim never returned")
+            .unwrap();
+        assert!(trim_resp.starts_with("HTTP/1.1 200"), "trim: {trim_resp}");
+        assert!(trim_resp.contains("after_mib"), "trim body: {trim_resp}");
+
+        // Phase 2: POST /unload (1.2s delay before exit on QUIT) + 2x GET /v1/models + GET /health.
+        let unload_task = tokio::spawn(async move {
+            http_req(addr, "POST", "/unload", "{}").await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let t1 = std::time::Instant::now();
+        let (m1, m2, h) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                http_req(addr, "GET", "/v1/models", ""),
+                http_req(addr, "GET", "/v1/models", ""),
+                http_req(addr, "GET", "/health", ""),
+            )
+        })
+        .await
+        .expect("DEADLOCK: /v1/models or /health timed out during /unload");
+        assert!(t1.elapsed() < Duration::from_millis(900), "/v1/models or /health stalled behind /unload: {:?}", t1.elapsed());
+        assert!(m1.starts_with("HTTP/1.1 200") && m2.starts_with("HTTP/1.1 200"), "models: {m1} / {m2}");
+        assert!(h.starts_with("HTTP/1.1 200"), "health: {h}");
+        let unload_resp = tokio::time::timeout(Duration::from_secs(5), unload_task)
+            .await
+            .expect("DEADLOCK: /unload never returned")
+            .unwrap();
+        assert!(unload_resp.starts_with("HTTP/1.1 200"), "unload: {unload_resp}");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+}
+
+#[test]
+fn sleep_wake_unload_do_not_deadlock_on_two_workers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct SlowControlEngine {
+        asleep: AtomicBool,
+    }
+    impl crate::service_core::EngineFacts for SlowControlEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(true)
+        }
+        fn asleep(&self) -> bool {
+            self.asleep.load(Ordering::SeqCst)
+        }
+        fn can_sleep(&self) -> bool {
+            true
+        }
+        fn supports_unload(&self) -> bool {
+            true
+        }
+        fn sleep(
+            &self,
+            _ram_check: &dyn Fn() -> Result<(), crate::errors::ControlFailure>,
+        ) -> Result<(), crate::errors::ControlFailure> {
+            std::thread::sleep(Duration::from_millis(800));
+            self.asleep.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn wake(
+            &self,
+            _vram_check: &dyn Fn(Option<&std::collections::HashMap<u32, u64>>) -> Option<String>,
+        ) -> Result<(), crate::errors::ServerFailure> {
+            std::thread::sleep(Duration::from_millis(800));
+            self.asleep.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn unload(&self) -> Result<(), crate::errors::ServerFailure> {
+            std::thread::sleep(Duration::from_millis(800));
+            Ok(())
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let eng = Arc::new(SlowControlEngine {
+            asleep: AtomicBool::new(false),
+        });
+        let core = crate::service_core::ServiceCore::new(
+            eng as Arc<dyn crate::service_core::EngineFacts>,
+            crate::text::ByteTokenizer,
+            Box::new(qwen::Qwen::new()),
+            "m",
+            None,
+        );
+        let unit: Arc<dyn router::RouterUnit> = Arc::new(service_unit::ServiceUnit::new(core, None));
+        let router = router::Router::new(vec![unit], router::RouterConfig::default()).unwrap();
+        let state = Arc::new(AppState {
+            logs: Arc::new(logbuf::LogBuffer::new()),
+            ui_state: std::sync::OnceLock::new(),
+            models: vec![ModelInfo { name: "m".into() }],
+            engines: Arc::new(std::sync::Mutex::new(Vec::new())),
+            tokenizers: Vec::new(),
+            router,
+            grammar: GrammarOptions::default(),
+            api_key: String::new(),
+            cors_origins: Vec::new(),
+            host_names: Vec::new(),
+            session_headers: Vec::new(),
+            config_text: None,
+            settings_view: None,
+            health_loading_503: false,
+        });
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+
+        async fn req(addr: std::net::SocketAddr, method: &str, path: &str, body: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let raw = if body.is_empty() {
+                format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", addr.port())
+            } else {
+                format!(
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nSec-Fetch-Site: same-origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    addr.port(),
+                    body.len()
+                )
+            };
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            stream.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        for path in ["/sleep", "/wake", "/v1/unload"] {
+            let ctl = tokio::spawn(async move { req(addr, "POST", path, "{}").await });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let t0 = std::time::Instant::now();
+            let (m1, m2, h) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(
+                    req(addr, "GET", "/v1/models", ""),
+                    req(addr, "GET", "/v1/models", ""),
+                    req(addr, "GET", "/health", ""),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("DEADLOCK during {path}"));
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "{path} blocked /v1/models or /health for {:?}",
+                t0.elapsed()
+            );
+            assert!(m1.starts_with("HTTP/1.1 200") && m2.starts_with("HTTP/1.1 200"));
+            assert!(h.starts_with("HTTP/1.1 200"));
+            let resp = tokio::time::timeout(Duration::from_secs(4), ctl)
+                .await
+                .unwrap_or_else(|_| panic!("{path} timed out"))
+                .unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"), "{path}: {resp}");
+        }
+        server.abort();
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_error_after_install_srv_tee_is_never_lost() {
+    const CHILD_ENV: &str = "BASALT_TEE_EXIT_CHILD";
+    const MSG: &str = "[server] error: synthetic startup failure after tee install";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let logs = Arc::new(logbuf::LogBuffer::new());
+        logbuf::install_srv_tee(logs);
+        eprintln!("{MSG}");
+        exit_with(2);
+    }
+    let exe = std::env::current_exe().unwrap();
+    for i in 0..20 {
+        let out = std::process::Command::new(&exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "tests::startup_error_after_install_srv_tee_is_never_lost",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "run {i}: unexpected status {:?}", out.status);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(MSG),
+            "run {i}/20 lost startup error on stderr! got: {stderr:?}"
+        );
+    }
+}
