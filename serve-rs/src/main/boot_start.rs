@@ -272,6 +272,7 @@ pub(crate) async fn start_and_register_model(
         // is Python's `len(settings) > 1` (server.py:591): one model needs no name to tell apart.
         for (eng, core) in started {
             let unit = Arc::new(service_unit::ServiceUnit::new(core, vision_card));
+            unit.start_idle_unload(router);
             unit.start_idle_sleep(
                 !banner_shared_line.1,
                 if multi {

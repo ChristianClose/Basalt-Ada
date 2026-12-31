@@ -94,6 +94,8 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// Python's `self.stopping = threading.Event()`: set at shutdown, nothing starts the engine
     /// again; a reply the engine's QUIT ends short of its cap is an error, not a length.
     pub stopping: Arc<AtomicBool>,
+    /// Condvar paired with `stopping` so idle sleep/unload threads wake immediately on `stop()`.
+    pub(crate) stop_cv: Arc<(Mutex<bool>, std::sync::Condvar)>,
     /// The requests waiting for the VRAM gate or the FIFO (Python's `waiting`), keyed by the wait
     /// key's identity.
     pub waiting: HashMap<usize, WaitingRow>,
@@ -254,6 +256,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             fifo: Fifo::new(),
             vram_cv: VramQueue::new(),
             stopping: Arc::new(AtomicBool::new(false)),
+            stop_cv: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             waiting: HashMap::new(),
             slot_last: HashMap::new(),
             best: BestBook::new(best_gen),

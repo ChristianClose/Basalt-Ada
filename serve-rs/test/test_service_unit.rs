@@ -1318,3 +1318,47 @@ fn telemetry_sampler_and_metrics_report_do_not_deadlock() {
     tel.stop();
     tel.join();
 }
+
+#[test]
+fn idle_unload_plan_and_thread_wake_immediately_on_stop() {
+    struct UnloadableEngine;
+    impl EngineFacts for UnloadableEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn supports_unload(&self) -> bool {
+            true
+        }
+    }
+    let mut core = ServiceCore::new(
+        Arc::new(UnloadableEngine),
+        ByteTokenizer,
+        Box::new(Qwen::new()),
+        "qwen",
+        None,
+    );
+    assert_eq!(core.idle_unload_plan(), None);
+    core.idle_unload_s = 120.0;
+    let stopping = Arc::clone(&core.stopping);
+    let stop_cv = Arc::clone(&core.stop_cv);
+    let idle = core.idle_unload_plan().expect("positive idle_unload_s returns plan");
+    assert_eq!(idle, 120.0);
+
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_c = Arc::clone(&calls);
+    let handle = crate::service_load::spawn_idle_unload_thread(
+        stopping,
+        stop_cv,
+        idle,
+        Box::new(move |_| {
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::service_core::Outcome::new("busy", None, Map::new()))
+        }),
+    );
+    // Stop must wake the condvar immediately rather than sleeping 30 seconds.
+    let t0 = std::time::Instant::now();
+    core.stop();
+    handle.join().expect("idle unload thread exited cleanly");
+    assert!(t0.elapsed() < Duration::from_secs(2), "idle unload thread did not wake promptly");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

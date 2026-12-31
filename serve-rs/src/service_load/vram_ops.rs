@@ -389,16 +389,30 @@ pub(super) fn default_sleep_fits(
 /// and the loop goes on — Python catches `EngineDied` there; every `Err` this port's sleep can
 /// return is an engine-side failure, and the one warning covers them. Detached: like Python's
 /// daemon thread, the thread ends with the process.
+fn wait_stop_or_timeout(stop_cv: &(Mutex<bool>, std::sync::Condvar), wait: Duration) -> bool {
+    let guard = stop_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = stop_cv.1.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
+/// The `loop()` thread of Python's `start_idle_sleep` (`service_load.py:558-562`): waits on
+/// `stop_cv` for `max(1.0, min(30.0, idle / 4.0))` seconds so shutdown wakes it immediately.
 pub(crate) fn spawn_idle_sleep_thread<T: CoreTokenizer + ControlSource + DetokSource + 'static>(
     core: Arc<Mutex<ServiceCore<T>>>,
     idle: f64,
 ) {
-    let stopping = Arc::clone(&core.lock().unwrap().stopping);
+    let (stopping, stop_cv) = {
+        let c = core.lock().unwrap();
+        (Arc::clone(&c.stopping), Arc::clone(&c.stop_cv))
+    };
+    let beat = Duration::from_secs_f64((idle / 4.0).max(1.0).min(30.0));
     std::thread::spawn(move || loop {
-        if stopping.load(Ordering::SeqCst) {
+        if stopping.load(Ordering::SeqCst) || wait_stop_or_timeout(&stop_cv, beat) {
             break;
         }
-        std::thread::sleep(Duration::from_secs_f64((idle / 4.0).max(1.0).min(30.0)));
         if stopping.load(Ordering::SeqCst) {
             break;
         }
@@ -406,6 +420,29 @@ pub(crate) fn spawn_idle_sleep_thread<T: CoreTokenizer + ControlSource + DetokSo
             println!("[server] warning: idle sleep failed ({})", e.message());
         }
     });
+}
+
+/// The `loop()` thread of Python's `start_idle_unload` (`service_load.py:605-614`): waits on
+/// `stop_cv` for `max(1.0, min(30.0, idle / 4.0))` seconds so shutdown wakes it immediately, then
+/// calls `unloader(Some(idle))` (typically `router.unload`).
+pub(crate) fn spawn_idle_unload_thread(
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+    stop_cv: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    idle: f64,
+    unloader: Box<dyn Fn(Option<f64>) -> Result<Outcome, ControlFailure> + Send>,
+) -> std::thread::JoinHandle<()> {
+    let beat = Duration::from_secs_f64((idle / 4.0).max(1.0).min(30.0));
+    std::thread::spawn(move || loop {
+        if stopping.load(Ordering::SeqCst) || wait_stop_or_timeout(&stop_cv, beat) {
+            break;
+        }
+        if stopping.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Err(e) = unloader(Some(idle)) {
+            println!("[server] warning: idle unload failed ({})", e.message());
+        }
+    })
 }
 
 /// The job cell's recorded error, back as the [`ControlFailure`] Python's `raise mine["error"]`

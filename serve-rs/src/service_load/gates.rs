@@ -455,6 +455,9 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
     /// Python's `stop`: shutdown has begun, a request still in flight no longer restarts the engine.
     pub fn stop(&self) {
         self.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut stopped = self.stop_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        self.stop_cv.1.notify_all();
     }
 
     /// Python's `load_progress`: the running load — `{"kind": "weights" | "wake", and for weights

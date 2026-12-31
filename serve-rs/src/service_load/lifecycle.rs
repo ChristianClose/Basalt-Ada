@@ -318,6 +318,15 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
         Some(self.idle_sleep_s)
     }
 
+    /// Python's `start_idle_unload` (`service_load.py:598-603`) minus its thread.
+    pub fn idle_unload_plan(&self) -> Option<f64> {
+        if self.idle_unload_s <= 0.0 || !self.engine.supports_unload() {
+            return None;
+        }
+        println!("[server] model unloads after {} s idle", self.idle_unload_s);
+        Some(self.idle_unload_s)
+    }
+
     /// Python's `unload` (`service_load.py:567`): stop the engine between requests — "unloaded",
     /// "not loaded", "busy" or "unsupported".
     pub fn unload(&mut self, idle_for: Option<f64>) -> Result<Outcome, ControlFailure> {

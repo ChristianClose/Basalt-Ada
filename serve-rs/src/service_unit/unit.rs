@@ -101,6 +101,35 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + 'static> ServiceUnit<T> {
     /// `announce` is Python's argument of the same name and carries the shared-sleep decision —
     /// server.py:799 passes `not shared_sleep`, because a sleep several models share is announced
     /// once on the engine's own line rather than per model. `name` names the model in that line.
+    /// Python's `Service.start_idle_unload` (`service_load.py:598-614`), called per replica at
+    /// server.py:798. Holds `Weak` handles so the idle loop never prevents shutdown cleanup.
+    pub fn start_idle_unload(self: &Arc<Self>, router: &Arc<crate::router::Router>)
+    where
+        T: PromptTokenizer,
+    {
+        let (idle, stopping, stop_cv) = {
+            let core = self.core.lock().unwrap();
+            match core.idle_unload_plan() {
+                Some(idle) => (idle, Arc::clone(&core.stopping), Arc::clone(&core.stop_cv)),
+                None => return,
+            }
+        };
+        let weak_router = Arc::downgrade(router);
+        let weak_unit: std::sync::Weak<dyn RouterUnit> =
+            Arc::downgrade(&(Arc::clone(self) as Arc<dyn RouterUnit>));
+        let _ = crate::service_load::spawn_idle_unload_thread(
+            stopping,
+            stop_cv,
+            idle,
+            Box::new(move |idle_for| {
+                let (Some(r), Some(u)) = (weak_router.upgrade(), weak_unit.upgrade()) else {
+                    return Ok(crate::service_core::Outcome::new("not loaded", None, serde_json::Map::new()));
+                };
+                r.unload(&u, idle_for)
+            }),
+        );
+    }
+
     pub fn start_idle_sleep(&self, announce: bool, name: Option<&str>) {
         // The plan reads the service's own state; the thread then needs the core for itself, so
         // the lock is taken, read and released before the thread is spawned rather than held.
