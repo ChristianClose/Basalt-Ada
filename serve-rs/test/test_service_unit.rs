@@ -1175,3 +1175,92 @@ fn control_load_releases_core_lock_so_model_and_served_names_never_stall() {
     assert!(handle.join().unwrap().is_ok());
     assert!(!unit.loading());
 }
+
+#[test]
+fn batch_mode_concurrent_reloads_run_restart_once_without_blocking_health() {
+    struct BatchReloadEngine {
+        restarts: std::sync::atomic::AtomicUsize,
+        alive: std::sync::atomic::AtomicBool,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl EngineFacts for BatchReloadEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn batch(&self) -> u64 {
+            4
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive.load(Ordering::SeqCst))
+        }
+        fn restart(&self, _tries: Option<i64>) -> Result<(), ServerFailure> {
+            self.restarts.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = self.release.lock().unwrap().recv_timeout(Duration::from_secs(2));
+            self.alive.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn generate(
+            &self,
+            _pass: &mut crate::service_core::EnginePass<'_>,
+            _emit: &mut dyn FnMut(crate::engine_solo::SoloYield) -> crate::engine_solo::SoloFlow,
+        ) -> Result<(), crate::engine_solo::SoloFailure> {
+            Ok(())
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let eng = Arc::new(BatchReloadEngine {
+        restarts: std::sync::atomic::AtomicUsize::new(0),
+        alive: std::sync::atomic::AtomicBool::new(false),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(release_rx),
+    });
+    let core = ServiceCore::new(eng.clone(), ByteTokenizer, Box::new(Qwen::new()), "qwen-batch", None);
+    let unit = Arc::new(ServiceUnit::new(core, None));
+
+    let make_args = || ChatRunArgs {
+        prompt: ChatPrompt::Ids(vec![1, 2, 3]),
+        thinking: false,
+        tools: None,
+        max_new: 4,
+        sampling: None,
+        cancel: Arc::new(crate::engine_control::WakeEvent::new()),
+        force: None,
+        session: None,
+        live: None,
+        stream_tools: false,
+        pin_session: false,
+        embeddings: None,
+    };
+
+    let u1 = Arc::clone(&unit);
+    let t1 = std::thread::spawn(move || u1.run(make_args(), &mut |_| ServiceFlow::Continue));
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first batch request entered restart");
+
+    let u2 = Arc::clone(&unit);
+    let t2 = std::thread::spawn(move || u2.run(make_args(), &mut |_| ServiceFlow::Continue));
+    // Give the second batch request time to reach ensure_loaded_shared (it holds no FIFO turn).
+    std::thread::sleep(Duration::from_millis(80));
+
+    assert!(unit.core.try_lock().is_ok(), "core.lock() must stay free during batch reload");
+    assert_eq!(unit.model(), "qwen-batch");
+    assert!(unit.loading());
+    assert_eq!(
+        eng.restarts.load(Ordering::SeqCst),
+        1,
+        "concurrent batch requests must not invoke restart() twice"
+    );
+
+    let _ = release_tx.send(());
+    assert!(t1.join().unwrap().is_ok());
+    assert!(t2.join().unwrap().is_ok());
+    assert_eq!(eng.restarts.load(Ordering::SeqCst), 1);
+    assert!(!unit.loading());
+}

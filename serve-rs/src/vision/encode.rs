@@ -244,9 +244,17 @@ impl Vision {
         allowed: Option<&ImageSources>,
     ) -> Result<Vec<Vec<u8>>, String> {
         let mut raw_by_source: HashMap<String, Vec<u8>> = HashMap::new();
+        let mut raw_total = 0usize;
         for source in sources {
             if !raw_by_source.contains_key(source.as_str()) {
                 let raw = (self.load_image)(source.as_str(), allowed)?;
+                raw_total = raw_total.saturating_add(raw.len());
+                if raw_total > IMAGE_REQUEST_BYTES {
+                    return Err(format!(
+                        "the request's images are larger than {} MiB",
+                        IMAGE_REQUEST_BYTES >> 20
+                    ));
+                }
                 raw_by_source.insert(source.clone(), raw);
             }
         }

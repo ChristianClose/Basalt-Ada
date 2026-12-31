@@ -290,13 +290,48 @@ pub(crate) fn run_ensure_loaded_body(snap: &LoadSnapshot) -> Result<(), ServerFa
     Ok(())
 }
 
-/// Runs `ensure_loaded` without holding `core.lock()`, assuming the caller already holds `core.fifo`
-/// (or the request's turn). Used by `ServiceUnit::unit_load`, `control_load`, `unit_prepare`,
-/// `unit_count_tokens`, `unit_run_raw`, and `run_chat_unit` so `/health`, `/status`, `/metrics`,
-/// and `load_progress` never stall behind a 30-90s engine reload.
+/// Runs `ensure_loaded` without holding `core.lock()`, assuming the caller either holds `core.fifo`
+/// or runs concurrently in batch mode. Slow-path reloads/wakes are serialised on `core.load_lock`
+/// (lock order: `load_lock -> core`) so concurrent batch requests never double-restart the engine,
+/// while `/health`, `/status`, `/metrics`, and `load_progress` never stall behind a 30-90s reload.
 pub(crate) fn ensure_loaded_shared<T: CoreTokenizer + ControlSource + DetokSource>(
     core_arc: &Arc<Mutex<ServiceCore<T>>>,
 ) -> Result<(), ServerFailure> {
+    struct LoadStateGuard<'a, T: CoreTokenizer + ControlSource + DetokSource> {
+        core: &'a Arc<Mutex<ServiceCore<T>>>,
+        kind: LoadKind,
+        active: bool,
+    }
+    impl<T: CoreTokenizer + ControlSource + DetokSource> Drop for LoadStateGuard<'_, T> {
+        fn drop(&mut self) {
+            if self.active {
+                let mut core = self.core.lock().unwrap_or_else(|e| e.into_inner());
+                core.set_load_state(false, self.kind);
+            }
+        }
+    }
+
+    let load_lock = {
+        let core = core_arc.lock().unwrap();
+        if core.external_sleep {
+            return Err(ServerFailure::GpuBusy(
+                "the model was put to sleep externally; POST /wake before using it".into(),
+            ));
+        }
+        if let Some(e) = &core.boot_error {
+            return Err(ServerFailure::EngineStartError {
+                message: e.message().to_string(),
+                log: e.log().map(str::to_string),
+                shown: e.shown(),
+            });
+        }
+        if core.loaded() && !vision_down_of(core.vision.as_ref()) && !core.engine.asleep() {
+            return Ok(());
+        }
+        Arc::clone(&core.load_lock)
+    };
+
+    let _load_guard = load_lock.lock().unwrap_or_else(|e| e.into_inner());
     let (kind, snap, on_loaded, early) = {
         let mut core = core_arc.lock().unwrap();
         if core.external_sleep {
@@ -334,11 +369,17 @@ pub(crate) fn ensure_loaded_shared<T: CoreTokenizer + ControlSource + DetokSourc
     if let Some(res) = early {
         return res;
     }
+    let mut state_guard = LoadStateGuard {
+        core: core_arc,
+        kind,
+        active: true,
+    };
     let snap = snap.expect("load snapshot");
     let out = run_ensure_loaded_body(&snap);
     {
         let mut core = core_arc.lock().unwrap();
         core.set_load_state(false, kind);
+        state_guard.active = false;
         match &out {
             Ok(()) => {
                 core.last_request_at = Some(crate::service_core::now());

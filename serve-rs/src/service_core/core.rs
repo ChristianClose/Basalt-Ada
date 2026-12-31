@@ -145,6 +145,9 @@ pub struct ServiceCore<T: CoreTokenizer + ControlSource + DetokSource> {
     /// Lock-free mirror of `(loading, load_kind)` so `ServiceUnit::loading()` / `load_progress()`
     /// never block on `core.lock()` while a load is running.
     pub(crate) load_state: Arc<(AtomicBool, AtomicU8)>,
+    /// Serialises slow-path reloads/wakes in `ensure_loaded_shared` (including batch mode where
+    /// concurrent requests hold no FIFO turn) without ever holding `core.lock()`.
+    pub(crate) load_lock: Arc<Mutex<()>>,
     /// The start-up load is running (Python's `booting`): a failure is kept in `boot_error`.
     pub booting: bool,
     /// Called after a successful load (Python's `on_loaded`); the router sets it.
@@ -270,6 +273,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource> ServiceCore<T> {
             load_kind: LoadKind::default(),
             loading: false,
             load_state: Arc::new((AtomicBool::new(false), AtomicU8::new(0))),
+            load_lock: Arc::new(Mutex::new(())),
             booting: false,
             on_loaded: None,
             min_free_vram_mib: 0,
