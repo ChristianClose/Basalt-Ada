@@ -80,6 +80,9 @@ __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
 __device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
+__device__ __forceinline__ void qc_copy16_cg(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
 __device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
 }
@@ -388,6 +391,149 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
     }
 }
 
+// Fast bit-exact int8-row kernel for <= 8 columns (16 rows x 8 cols, 2 warps/CTA splitting the 4 chains 2+2):
+// each half-block accumulates two chains sequentially in the exact (c0 + c1) + (c2 + c3) order, skips the unused
+// per-block weight scales (row_scales only), uses 13.5 KiB shared memory for 4 pipelined stages, and doubles the
+// active CTAs vs the 32-row tile so narrow projections fill Ada's 80 SMs.
+constexpr int kI8RowChainRows = 16;
+constexpr int kI8RowChainCols = 8;
+constexpr int kI8RowChainWarps = 2;
+constexpr int kI8RowChainThreads = 32 * kI8RowChainWarps;
+constexpr int kI8RowChainStages = 4;
+constexpr int kI8RowChainChainsPerWarp = 2;
+constexpr int kI8RowChainQ81Bytes = 36;
+constexpr int kI8RowChainPiecesPerRow = 8;      // 128 bytes per 4-block weight step / 16 bytes per cp.async
+constexpr int kI8RowChainPiecesPerCol = 9;      // 144 bytes per 4-block Q8_1 step / 16 bytes per cp.async
+constexpr int kI8RowChainStageBytes = (kI8RowChainCols + kI8RowChainRows) * kQcStride;
+constexpr int kI8RowChainSmemBytes = kI8RowChainStages * kI8RowChainStageBytes;
+static_assert(kI8RowChainSmemBytes >= kI8RowChainWarps * 32 * 4 * (int) sizeof(float),
+              "native MMVQ: int8-row chain reduction fits in pipeline shared memory");
+
+__global__ void __launch_bounds__(kI8RowChainThreads)
+native_i8row_chain_2w_kernel(Q8PlanesSegs ws, SegArgs a, int n_in, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ __align__(128) uint8_t shared_pipeline[];
+    const SegPick seg = seg_pick(a, int(blockIdx.y));
+    const Q8Planes weights = seg_planes(ws, a, int(blockIdx.y));
+    const int thread_id = threadIdx.x;
+    const int chain_pair_id = thread_id >> 5;
+    const int lane_id = thread_id & 31;
+    const int mma_group = lane_id >> 2;
+    const int mma_col_pair = lane_id & 3;
+    const int num_q8_blocks = n_in / 32;
+    const int num_steps = num_q8_blocks / 4;
+    const int col_base = int(blockIdx.x) * kI8RowChainCols;
+    const int valid_cols = min(kI8RowChainCols, ncols - col_base);
+    const int row_base = seg.bx * kI8RowChainRows;
+    const uint8_t* act_base = reinterpret_cast<const uint8_t*>(seg.x + (size_t) col_base * num_q8_blocks);
+
+    // 16 rows x 8 16-byte pieces = 128 pieces across 64 threads (2 weight pieces per thread).
+    const int thread_id_hi = thread_id + kI8RowChainThreads;
+    const int weight_row_lo = thread_id / kI8RowChainPiecesPerRow;
+    const int weight_seg_lo = thread_id % kI8RowChainPiecesPerRow;
+    const int weight_row_hi = thread_id_hi / kI8RowChainPiecesPerRow;
+    const int weight_seg_hi = thread_id_hi % kI8RowChainPiecesPerRow;
+    const int8_t* weight_src_lo =
+        weights.codes + (size_t) (seg.row0 + min(row_base + weight_row_lo, seg.n_out - 1)) * n_in + weight_seg_lo * 16;
+    const int8_t* weight_src_hi =
+        weights.codes + (size_t) (seg.row0 + min(row_base + weight_row_hi, seg.n_out - 1)) * n_in + weight_seg_hi * 16;
+    const int weight_smem_lo = kI8RowChainCols * kQcStride + weight_row_lo * kQcStride + weight_seg_lo * 16;
+    const int weight_smem_hi = kI8RowChainCols * kQcStride + weight_row_hi * kQcStride + weight_seg_hi * 16;
+
+    const int act_col_lo = thread_id / kI8RowChainPiecesPerCol;
+    const int act_part_lo = thread_id - kI8RowChainPiecesPerCol * act_col_lo;
+    const int act_col_hi = thread_id_hi / kI8RowChainPiecesPerCol;
+    const int act_part_hi = thread_id_hi - kI8RowChainPiecesPerCol * act_col_hi;
+    const bool load_act_lo = act_col_lo < valid_cols;
+    const bool load_act_hi = act_col_hi < valid_cols;
+    const int act_src_lo = act_col_lo * num_q8_blocks * kI8RowChainQ81Bytes + act_part_lo * 16;
+    const int act_src_hi = act_col_hi * num_q8_blocks * kI8RowChainQ81Bytes + act_part_hi * 16;
+    const int act_smem_lo = act_col_lo * kQcStride + act_part_lo * 16;
+    const int act_smem_hi = act_col_hi * kQcStride + act_part_hi * 16;
+
+    const auto enqueue_weights = [&](int step, int slot) {
+        uint8_t* stage = shared_pipeline + slot * kI8RowChainStageBytes;
+        qc_copy16_cg(stage + weight_smem_lo, weight_src_lo + step * 128);
+        qc_copy16_cg(stage + weight_smem_hi, weight_src_hi + step * 128);
+    };
+    const auto enqueue_acts = [&](int step, int slot) {
+        uint8_t* stage = shared_pipeline + slot * kI8RowChainStageBytes;
+        if (load_act_lo) qc_copy16(stage + act_smem_lo, act_base + act_src_lo + step * kQcStride);
+        if (load_act_hi) qc_copy16(stage + act_smem_hi, act_base + act_src_hi + step * kQcStride);
+    };
+
+    // Weights do not depend on the previous kernel, so issue their first stages before pdl_wait().
+    for (int stage_idx = 0; stage_idx < kI8RowChainStages && stage_idx < num_steps; ++stage_idx) {
+        enqueue_weights(stage_idx, stage_idx);
+    }
+    pdl_launch_dependents();
+    pdl_wait();
+    for (int stage_idx = 0; stage_idx < kI8RowChainStages; ++stage_idx) {
+        if (stage_idx < num_steps) enqueue_acts(stage_idx, stage_idx);
+        qc_commit();
+    }
+
+    float accum[kI8RowChainChainsPerWarp][4] = {};
+    const int weight_ldsm_base = ((lane_id & 7) + ((lane_id >> 3) & 1) * 8) * kQcStride + (lane_id >> 4) * 16;
+    const int first_chain = chain_pair_id * kI8RowChainChainsPerWarp;
+    for (int step = 0; step < num_steps; ++step) {
+        const uint8_t* stage = shared_pipeline + (step % kI8RowChainStages) * kI8RowChainStageBytes;
+        qc_wait<kI8RowChainStages - 1>();
+        __syncthreads();
+        const uint8_t* weight_stage = stage + kI8RowChainCols * kQcStride;
+#pragma unroll
+        for (int local_chain = 0; local_chain < kI8RowChainChainsPerWarp; ++local_chain) {
+            const int chain_idx = first_chain + local_chain;
+            uint32_t frag_a0, frag_a1, frag_a2, frag_a3;
+            qc_ldsm_x4(frag_a0, frag_a1, frag_a2, frag_a3, weight_stage + weight_ldsm_base + chain_idx * 32);
+            const uint8_t* act_ptr = stage + mma_group * kQcStride + chain_idx * kI8RowChainQ81Bytes + 4 + 4 * mma_col_pair;
+            const uint32_t frag_b0 = *reinterpret_cast<const uint32_t*>(act_ptr);
+            const uint32_t frag_b1 = *reinterpret_cast<const uint32_t*>(act_ptr + 16);
+            const float act_scale0 =
+                __low2float(*reinterpret_cast<const half2*>(stage + (2 * mma_col_pair) * kQcStride + chain_idx * kI8RowChainQ81Bytes));
+            const float act_scale1 =
+                __low2float(*reinterpret_cast<const half2*>(stage + (2 * mma_col_pair + 1) * kQcStride + chain_idx * kI8RowChainQ81Bytes));
+            int dot[4];
+            qc_mma(dot, frag_a0, frag_a1, frag_a2, frag_a3, frag_b0, frag_b1);
+            accum[local_chain][0] = fmaf(act_scale0, float(dot[0]), accum[local_chain][0]);
+            accum[local_chain][1] = fmaf(act_scale1, float(dot[1]), accum[local_chain][1]);
+            accum[local_chain][2] = fmaf(act_scale0, float(dot[2]), accum[local_chain][2]);
+            accum[local_chain][3] = fmaf(act_scale1, float(dot[3]), accum[local_chain][3]);
+        }
+        __syncthreads();
+        if (step + kI8RowChainStages < num_steps) {
+            const int prefetch_step = step + kI8RowChainStages;
+            const int slot = step % kI8RowChainStages;
+            enqueue_weights(prefetch_step, slot);
+            enqueue_acts(prefetch_step, slot);
+        }
+        qc_commit();
+    }
+
+    float* partial_sums = reinterpret_cast<float*>(shared_pipeline);
+#pragma unroll
+    for (int elem = 0; elem < 4; ++elem) {
+        partial_sums[(chain_pair_id * 32 + lane_id) * 4 + elem] = __fadd_rn(accum[0][elem], accum[1][elem]);
+    }
+    __syncthreads();
+    if (chain_pair_id == 0) {
+#pragma unroll
+        for (int elem = 0; elem < 4; ++elem) {
+            const int row = row_base + mma_group + 8 * (elem >> 1);
+            const int col = 2 * mma_col_pair + (elem & 1);
+            if (row < seg.n_out && col < valid_cols) {
+                const float sum01 = partial_sums[lane_id * 4 + elem];
+                const float sum23 = partial_sums[(32 + lane_id) * 4 + elem];
+                seg.y[(size_t) (col_base + col) * seg.n_out + row] =
+                    __fmul_rn(__fadd_rn(sum01, sum23), weights.row_scales[seg.row0 + row]);
+            }
+        }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 template<int CT, int CG, int RW, int MT, class W>
 void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
@@ -447,7 +593,16 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    bool use_i8row_2w = !gemv && ncols <= kI8RowChainCols;
+    if (use_i8row_2w) {
+        for (int i = 0; i < n_seg; ++i) {
+            if (w[i].row_scales == nullptr || ((uintptr_t) w[i].codes & 15u) != 0) {
+                use_i8row_2w = false;
+                break;
+            }
+        }
+    }
+    const int rows = gemv ? 4 : use_i8row_2w ? kI8RowChainRows : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     Q8PlanesSegs ws{};
     bool one = true;   // every segment's rows are rows of w[0]
@@ -471,6 +626,9 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
+    } else if (use_i8row_2w) {
+        launch_pdl(native_i8row_chain_2w_kernel, dim3(1u, unsigned(end)), dim3(kI8RowChainThreads),
+                   kI8RowChainSmemBytes, s, ws, a, n_in, ncols);
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
     } else if (one) {
