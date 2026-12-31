@@ -6,74 +6,77 @@ use super::*;
 /// guess from the configured model list — a model whose engine has ended reads `loaded: false`, and
 /// a load under way reads `loading: true` (review item 4). With no service shown, nothing is loaded.
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> Response {
-    let body = match state.router.shown() {
-        Some(svc) => json!({
-            "status": "ok",
-            "service": SERVICE_NAME,
-            "loaded": svc.loaded(),
-            "loading": svc.loading(),
-            "model": svc.model(),
-            "max_context": svc.engine_max_context(),
-        }),
-        None => json!({
-            "status": "ok",
-            "service": SERVICE_NAME,
-            "loaded": false,
-            "loading": false,
-            "model": null,
-            "max_context": 0,
-        }),
-    };
-    // handler.py:517-524: `--health-loading 503` — a proxy in front takes any 200 as ready, so
-    // the load answers 503 with the progress the web page reads, in the shape it reads. Python's
-    // base body also carries `percent` (handler.py:514); this port's base body is the slimmer
-    // one it has always answered, and the 503 carries the progress as `progress`.
-    if state.health_loading_503 {
-        if let Some(svc) = state.router.shown() {
-            if svc.loading() {
-                // Python's message map (handler.py:519-520) keys the load's kind; the "ngram"
-                // kind has no Rust LoadKind yet, so it reads as the default below — as Python's
-                // `.get(kind, default)` would for any kind outside its map.
-                let load = svc.load_progress();
-                let kind = load
-                    .as_ref()
-                    .and_then(|l| l.get("kind"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let message = match kind {
-                    "ngram" => "loading the n-gram table",
-                    "wake" => "waking the model",
-                    _ => "loading the model's weights",
-                };
-                let pct = load
-                    .as_ref()
-                    .and_then(|l| l.get("percent"))
-                    .and_then(Value::as_f64);
-                let mut body = body;
-                body["status"] = json!("loading");
-                body["progress"] = match pct {
-                    Some(p) => json!(p / 100.0),
-                    None => Value::Null,
-                };
-                body["message"] = json!(message);
-                let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
-                response.headers_mut().insert(
-                    header::RETRY_AFTER,
-                    HeaderValue::from_str(&crate::startup::RETRY_AFTER_S.to_string())
-                        .expect("a Retry-After number"),
-                );
-                return response;
+    handler_raw::blocking(|| {
+        let shown = state.router.shown();
+        let body = match &shown {
+            Some(svc) => json!({
+                "status": "ok",
+                "service": SERVICE_NAME,
+                "loaded": svc.loaded(),
+                "loading": svc.loading(),
+                "model": svc.model(),
+                "max_context": svc.engine_max_context(),
+            }),
+            None => json!({
+                "status": "ok",
+                "service": SERVICE_NAME,
+                "loaded": false,
+                "loading": false,
+                "model": null,
+                "max_context": 0,
+            }),
+        };
+        // handler.py:517-524: `--health-loading 503` — a proxy in front takes any 200 as ready, so
+        // the load answers 503 with the progress the web page reads, in the shape it reads. Python's
+        // base body also carries `percent` (handler.py:514); this port's base body is the slimmer
+        // one it has always answered, and the 503 carries the progress as `progress`.
+        if state.health_loading_503 {
+            if let Some(svc) = &shown {
+                if svc.loading() {
+                    // Python's message map (handler.py:519-520) keys the load's kind; the "ngram"
+                    // kind has no Rust LoadKind yet, so it reads as the default below — as Python's
+                    // `.get(kind, default)` would for any kind outside its map.
+                    let load = svc.load_progress();
+                    let kind = load
+                        .as_ref()
+                        .and_then(|l| l.get("kind"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let message = match kind {
+                        "ngram" => "loading the n-gram table",
+                        "wake" => "waking the model",
+                        _ => "loading the model's weights",
+                    };
+                    let pct = load
+                        .as_ref()
+                        .and_then(|l| l.get("percent"))
+                        .and_then(Value::as_f64);
+                    let mut body = body;
+                    body["status"] = json!("loading");
+                    body["progress"] = match pct {
+                        Some(p) => json!(p / 100.0),
+                        None => Value::Null,
+                    };
+                    body["message"] = json!(message);
+                    let mut response = (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response();
+                    response.headers_mut().insert(
+                        header::RETRY_AFTER,
+                        HeaderValue::from_str(&crate::startup::RETRY_AFTER_S.to_string())
+                            .expect("a Retry-After number"),
+                    );
+                    return response;
+                }
             }
         }
-    }
-    Json(body).into_response()
+        Json(body).into_response()
+    })
 }
 
 /// handler.py's `/v1/models` and `/models`: every configured model's row. "data" is the OpenAI
 /// list shape; "models" is what newer Codex builds decode. The rows are the router's: each
 /// service's `model_entry` with its load status.
 pub(crate) async fn list_models(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let models = state.router.models();
+    let models = handler_raw::blocking(|| state.router.models());
     Json(json!({ "object": "list", "data": models, "models": models }))
 }
 
@@ -82,7 +85,7 @@ pub(crate) async fn list_models(State(state): State<Arc<AppState>>) -> Json<Valu
 /// with `since`, its cursor `after or 0`. The API key gates this route at the request gate.
 pub(crate) async fn api_logs(State(state): State<Arc<AppState>>, req: Request) -> Json<Value> {
     let (after, limit) = handler_pages::log_window(req.uri().query());
-    let (lines, last) = state.logs.since(after.unwrap_or(0), limit as usize);
+    let (lines, last) = handler_raw::blocking(|| state.logs.since(after.unwrap_or(0), limit as usize));
     Json(json!({
         "lines": serde_json::to_value(&lines).expect("log lines serialize"),
         "last": last,
@@ -255,7 +258,7 @@ pub(crate) async fn api_state_stream(State(state): State<Arc<AppState>>) -> Resp
 pub(crate) async fn one_model(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let path = handler_routes::request_path(req.uri().path());
     if path == "/v1/models" || path == "/models" {
-        let models = state.router.models();
+        let models = handler_raw::blocking(|| state.router.models());
         return json_status_response(
             StatusCode::OK,
             &json!({ "object": "list", "data": models, "models": models }),
@@ -265,8 +268,10 @@ pub(crate) async fn one_model(State(state): State<Arc<AppState>>, req: Request) 
         return not_found_response();
     };
     let name = handler_routes::path_unquote(name).trim_matches('/').to_string();
-    let row = state.router.models().into_iter().find(|row| {
-        row.get("id").and_then(Value::as_str) == Some(name.as_str())
+    let row = handler_raw::blocking(|| {
+        state.router.models().into_iter().find(|row| {
+            row.get("id").and_then(Value::as_str) == Some(name.as_str())
+        })
     });
     match row {
         Some(row) => json_status_response(StatusCode::OK, &row),

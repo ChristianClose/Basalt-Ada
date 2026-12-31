@@ -107,25 +107,24 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
         result
     }
 
-    // The control commands (Python's `Service`'s control half): the core carries the operation,
-    // the seam hands it the core's lock. The core's own answers — the outcomes, the refusals, the
-    // busy waits — are [`ServiceCore`]'s port of `service_load.py`; see the module's deviation
-    // note there for the lock-hold shape Python's threads do not have.
+    // The control commands (Python's `Service`'s control half): each runs through the phased
+    // `service_load::*_shared` helpers so `self.core`'s mutex is never held across FIFO waits or
+    // engine I/O, keeping status/health/models readers responsive even during slow control commands.
 
     /// Python's `svc.wake()` (POST /wake): reclaim the GPU from an external owner.
     fn wake(&self) -> Result<Outcome, ControlFailure> {
-        self.core.lock().unwrap().wake()
+        crate::service_load::wake_shared(&self.core)
     }
 
     /// Python's `svc.sleep(external=...)` (POST /sleep and the external sleep): put the engine to
     /// sleep; `external` holds the GPU until POST /wake.
     fn sleep(&self, external: bool) -> Result<Outcome, ControlFailure> {
-        self.core.lock().unwrap().sleep(None, None, external)
+        crate::service_load::sleep_shared(&self.core, None, None, external)
     }
 
     /// Python's `svc.unload(idle_for=...)` (POST /unload, /v1/unload, the idle unloader).
     fn unload(&self, idle_for: Option<f64>) -> Result<Outcome, ControlFailure> {
-        self.core.lock().unwrap().unload(idle_for)
+        crate::service_load::unload_shared(&self.core, idle_for)
     }
 
     /// Python's `hasattr(svc.engine, "unload")` (the router's multi-model unload gate).
@@ -136,20 +135,32 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// Python's `svc.trim()` (POST /v1/trim): the engine's TRIM answer, the busy answer, or the
     /// refusal.
     fn trim(&self) -> Result<Value, ControlFailure> {
-        self.core
-            .lock()
-            .unwrap()
-            .trim(Duration::from_secs_f64(TRIM_FIFO_WAIT_S))
+        crate::service_load::trim_shared(&self.core, Duration::from_secs_f64(TRIM_FIFO_WAIT_S))
     }
 
     /// Python's `svc.trace()` (POST /v1/trace): the flight recorder's dump.
     fn trace(&self) -> Result<Value, ControlFailure> {
-        self.core.lock().unwrap().trace()
+        if !self.engine.supports_trace() {
+            return Err(ControlFailure::Refused(
+                "this engine cannot dump a trace".to_string(),
+            ));
+        }
+        Ok(Value::Object(self.engine.trace()?))
     }
 
     /// Python's `svc.clear_cache()` (POST /v1/cache/clear): the conversation cache's figures.
     fn clear_cache(&self) -> Result<Value, ControlFailure> {
-        self.core.lock().unwrap().clear_cache()
+        if !self.engine.alive().unwrap_or(true) {
+            return Err(ControlFailure::Refused(
+                "the model is not loaded: the cache is emptied in the running engine".to_string(),
+            ));
+        }
+        if self.engine.asleep() {
+            return Err(ControlFailure::Refused(
+                "the model is asleep: wake it first".to_string(),
+            ));
+        }
+        Ok(Value::Object(self.engine.clear_cache()?))
     }
 
     /// Python's `svc.vram(reserve_mib)` (POST /v1/vram): the resize answer — applied, pending or
@@ -157,10 +168,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// not carry its own `Arc`, and Python's `vram` starts the thread against the service itself.
     fn vram(&self, reserve_mib: Option<i64>) -> Result<Value, ControlFailure> {
         let core = Arc::clone(&self.core);
-        let (out, start_worker) = {
-            let mut guard = core.lock().unwrap();
-            guard.vram(reserve_mib)?
-        };
+        let (out, start_worker) = crate::service_load::vram_shared(&core, reserve_mib)?;
         if start_worker {
             std::thread::spawn(move || crate::service_load::vram_worker(&core));
         }
@@ -183,46 +191,42 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
 
     /// Python's `svc.engine.discard()` (the shutdown's sleeping-engine teardown).
     fn discard(&self) -> Result<(), String> {
-        self.core.lock().unwrap().discard()
+        self.engine.discard()
     }
 
     /// Python's `svc.engine.close()` (the shutdown's engine teardown).
     fn close(&self) -> Result<(), String> {
-        self.core.lock().unwrap().close()
+        crate::service_load::close_shared(&self.core)
     }
 
     /// Python's `svc.evict()` (the swap's eviction of a parked engine).
     fn evict(&self) -> Result<(), String> {
-        self.core.lock().unwrap().evict()
+        crate::service_load::evict_shared(&self.core)
     }
 
     /// Python's `svc.swap_out()` (the swap's ending of an engine for another model's turn).
     fn swap_out(&self) -> Result<(), ServerFailure> {
-        self.core.lock().unwrap().swap_out()
+        crate::service_load::swap_out_shared(&self.core)
     }
 
-    // The park's books (Python's `svc.park_refusal`/`park_need_mib`/`held_mib`), which the router's
-    // swap worker reads. The park itself (`RouterUnit::park`) stays the default: porting it needs
-    // the interior-mutability rework `service_load.rs`'s staged note anticipates — the park's
-    // `fits` closure reads these seams back through the core's lock.
+    // The park's books (Python's `svc.park_refusal`/`park_need_mib`/`held_mib`), read directly off
+    // `self.engine` and `self.gpu_index` without blocking on `self.core`.
 
     /// Python's `svc.park_refusal(floor_mib)`: why the engine may not be parked in RAM.
     fn park_refusal(&self, floor_mib: i64) -> Option<String> {
-        self.core
-            .lock()
-            .unwrap()
-            .park_refusal(floor_mib)
-            .map(|why| why.message())
+        crate::service_load::park_refusal_of(&self.engine, self.gpu_index, floor_mib)
     }
 
     /// Python's `svc.park_need_mib()`: the RAM the engine would hold asleep.
     fn park_need_mib(&self) -> Option<i64> {
-        self.core.lock().unwrap().park_need_mib()
+        let own = self.engine.held_mib()?;
+        let state = self.engine.pid().and_then(|pid| crate::vram::process_mib(pid, None))?;
+        Some(own + state as i64)
     }
 
     /// Python's `svc.held_mib()`: the RAM a sleeping engine holds.
     fn held_mib(&self) -> Option<i64> {
-        self.core.lock().unwrap().held_mib()
+        self.engine.held_mib()
     }
 
     fn stop(&self) {
@@ -465,7 +469,7 @@ impl<T: CoreTokenizer + ControlSource + DetokSource + PromptTokenizer + 'static>
     /// `logit_bias::checked` reads. Read off the unit, so a pool's granted replica states its own
     /// card's facts (Python's `checked(req, self.svc.engine)`).
     fn engine_info(&self) -> Option<std::collections::HashMap<String, String>> {
-        let facts = self.core.lock().unwrap().engine.info()?;
+        let facts = self.engine.info()?;
         Some(
             facts
                 .into_iter()

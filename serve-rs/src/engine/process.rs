@@ -322,6 +322,58 @@ pub(super) struct EngineChildProc {
     pub(super) child: Arc<Mutex<Option<Child>>>,
 }
 
+/// Poll `child.try_wait()` under brief lock holds so concurrent `Engine::alive()` (from `/health`)
+/// never blocks for 20-60s behind a slow shutdown/restart wait.
+pub(super) async fn wait_child_exit(
+    child: &Arc<Mutex<Option<Child>>>,
+    budget: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        {
+            let mut guard = child.lock().await;
+            let Some(proc) = guard.as_mut() else {
+                return None;
+            };
+            match proc.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {}
+                Err(_) => return None,
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(10))).await;
+    }
+}
+
+/// Like [`wait_child_exit`], returning `true` when the child has exited (or is absent / unwaitable).
+pub(super) async fn wait_child_exited(
+    child: &Arc<Mutex<Option<Child>>>,
+    budget: Duration,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        {
+            let mut guard = child.lock().await;
+            let Some(proc) = guard.as_mut() else {
+                return true;
+            };
+            match proc.try_wait() {
+                Ok(Some(_)) | Err(_) => return true,
+                Ok(None) => {}
+            }
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep((deadline - now).min(Duration::from_millis(10))).await;
+    }
+}
+
 impl EngineProc for EngineChildProc {
     fn alive(&self) -> bool {
         tokio::runtime::Handle::current().block_on(async {
@@ -357,12 +409,7 @@ impl EngineProc for EngineChildProc {
     }
 
     fn wait(&self, timeout: Duration) -> bool {
-        tokio::runtime::Handle::current().block_on(async {
-            let mut guard = self.child.lock().await;
-            let Some(child) = guard.as_mut() else {
-                return true;
-            };
-            matches!(tokio::time::timeout(timeout, child.wait()).await, Ok(Ok(_)))
-        })
+        tokio::runtime::Handle::current()
+            .block_on(wait_child_exited(&self.child, timeout))
     }
 }

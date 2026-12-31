@@ -1362,3 +1362,137 @@ fn idle_unload_plan_and_thread_wake_immediately_on_stop() {
     assert!(t0.elapsed() < Duration::from_secs(2), "idle unload thread did not wake promptly");
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn control_ops_do_not_hold_core_mutex_across_engine_io() {
+    use std::sync::Barrier;
+
+    struct GateEngine {
+        entered: Barrier,
+        release: Barrier,
+        asleep: AtomicBool,
+        alive: AtomicBool,
+    }
+    impl GateEngine {
+        fn new() -> Self {
+            Self {
+                entered: Barrier::new(2),
+                release: Barrier::new(2),
+                asleep: AtomicBool::new(false),
+                alive: AtomicBool::new(true),
+            }
+        }
+        fn pause(&self) {
+            self.entered.wait();
+            self.release.wait();
+        }
+    }
+    impl EngineFacts for GateEngine {
+        fn max_context(&self) -> u64 {
+            4096
+        }
+        fn alive(&self) -> Option<bool> {
+            Some(self.alive.load(Ordering::SeqCst))
+        }
+        fn asleep(&self) -> bool {
+            self.asleep.load(Ordering::SeqCst)
+        }
+        fn can_sleep(&self) -> bool {
+            true
+        }
+        fn supports_trim(&self) -> bool {
+            true
+        }
+        fn supports_unload(&self) -> bool {
+            true
+        }
+        fn supports_trace(&self) -> bool {
+            true
+        }
+        fn trim(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.pause();
+            Ok(Map::new())
+        }
+        fn sleep(
+            &self,
+            _ram_check: &dyn Fn() -> Result<(), ControlFailure>,
+        ) -> Result<(), ControlFailure> {
+            self.pause();
+            self.asleep.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn wake(
+            &self,
+            _vram_check: &dyn Fn(Option<&std::collections::HashMap<u32, u64>>) -> Option<String>,
+        ) -> Result<(), ServerFailure> {
+            self.pause();
+            self.asleep.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        fn unload(&self) -> Result<(), ServerFailure> {
+            self.pause();
+            Ok(())
+        }
+        fn discard(&self) -> Result<(), String> {
+            self.pause();
+            Ok(())
+        }
+        fn close(&self) -> Result<(), String> {
+            self.pause();
+            Ok(())
+        }
+        fn trace(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.pause();
+            Ok(Map::new())
+        }
+        fn clear_cache(&self) -> Result<Map<String, Value>, ControlFailure> {
+            self.pause();
+            Ok(Map::new())
+        }
+    }
+
+    let check = |name: &str, asleep_init: bool, op: fn(&ServiceUnit<ByteTokenizer>)| {
+        let eng = Arc::new(GateEngine::new());
+        eng.asleep.store(asleep_init, Ordering::SeqCst);
+        let unit = Arc::new(unit_for(Arc::clone(&eng) as Arc<dyn EngineFacts>, None));
+        let u = Arc::clone(&unit);
+        let worker = std::thread::spawn(move || op(&u));
+        eng.entered.wait();
+        // While the control command is blocked inside the engine, `model_entry` and `status_body`
+        // must acquire `core.lock()` immediately without waiting for the engine to finish.
+        let entry = unit.model_entry();
+        assert_eq!(entry["id"], "m", "{name}: model_entry blocked during engine IO");
+        let status = unit.status_body();
+        assert!(status.is_object(), "{name}: status_body blocked during engine IO");
+        eng.release.wait();
+        worker.join().unwrap_or_else(|_| panic!("{name}: worker panicked"));
+    };
+
+    check("trim", false, |u| {
+        assert_eq!(u.trim().unwrap()["status"], "ok");
+    });
+    check("sleep", false, |u| {
+        assert_eq!(u.sleep(false).unwrap().status, "asleep");
+    });
+    check("wake", true, |u| {
+        assert_eq!(u.wake().unwrap().status, "awake");
+    });
+    check("unload", false, |u| {
+        assert_eq!(u.unload(None).unwrap().status, "unloaded");
+    });
+    check("evict", false, |u| {
+        assert!(u.evict().is_ok());
+    });
+    check("swap_out", false, |u| {
+        assert!(u.swap_out().is_ok());
+    });
+    check("close", false, |u| {
+        assert!(u.close().is_ok());
+    });
+    check("trace", false, |u| {
+        assert!(u.trace().is_ok());
+    });
+    check("clear_cache", false, |u| {
+        assert!(u.clear_cache().is_ok());
+    });
+}

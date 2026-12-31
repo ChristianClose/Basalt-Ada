@@ -95,7 +95,7 @@ pub(super) async fn kobold_generate_core(
         Ok(index) => index,
         Err(response) => return response,
     };
-    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+    let unit = match blocking(|| state.router.service_for(Some(state.models[index].name.as_str()))) {
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response(path, requested),
     };
@@ -157,28 +157,30 @@ pub(super) async fn kobold_generate_core(
     // load it (Python's `_take_turn` + `self.svc.load()`); the turn guard leaves it and closes the
     // live entry when the handler returns (Python's `_end_request`).
     let session = session_id_from(headers, &request, &state.session_headers);
-    let live = state.router.live_open(
-        &kobold_request_id(),
-        session.as_deref(),
-        client_request_id_from(headers).as_deref(),
-    );
-    let mut guard = TurnGuard {
+    let (live, turn) = blocking(|| {
+        let live = state.router.live_open(
+            &kobold_request_id(),
+            session.as_deref(),
+            client_request_id_from(headers).as_deref(),
+        );
+        let turn = state.router.join(
+            &unit,
+            &JoinOpts {
+                // Python's `generation=live is not None`; the live entry is always open here.
+                generation: true,
+                session: live.session(),
+                prefix: &pool_prefix(&state.router, &unit, &live, &prompt),
+                forced: false,
+                request_id: Some(live.id()),
+            },
+        );
+        (live, turn)
+    });
+    let guard = TurnGuard {
         router: Arc::clone(&state.router),
-        turn: None,
+        turn: Some(Arc::clone(&turn)),
         live: Arc::clone(&live),
     };
-    let turn = state.router.join(
-        &unit,
-        &JoinOpts {
-            // Python's `generation=live is not None`; the live entry is always open here.
-            generation: true,
-            session: live.session(),
-            prefix: &pool_prefix(&state.router, &unit, &live, &prompt),
-            forced: false,
-            request_id: Some(live.id()),
-        },
-    );
-    guard.turn = Some(Arc::clone(&turn));
     if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {
         return server_failure_response(&failure, state.router.stopping());
     }

@@ -110,6 +110,12 @@ impl EngineFacts for Engine {
     /// engine; a bare thread blocks directly on the runtime [`start`] captured in [`Engine::rt`].
     /// Python's `Engine.alive` is a plain `proc.poll()`; this is the tokio crossing that stands in.
     fn alive(&self) -> Option<bool> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Some(false);
+        }
+        if let Ok(mut guard) = self.child.try_lock() {
+            return Some(matches!(guard.as_mut().map(Child::try_wait), Some(Ok(None))));
+        }
         Some(self.block_on_server(|runtime| {
             runtime.block_on(async {
                 matches!(
@@ -552,19 +558,20 @@ impl EngineFacts for Engine {
     fn exit_code(&self) -> Option<i64> {
         self.block_on_server(|runtime| {
             runtime.block_on(async {
-                let mut guard = self.child.lock().await;
-                let child = guard.as_mut()?;
-                // Python: `proc.wait(timeout=5)` — an already-ended child reads its status at once.
-                match child.try_wait() {
-                    Ok(Some(status)) => Some(py_exit_status(&status)),
-                    Ok(None) => {
-                        match tokio::time::timeout(EXIT_CODE_TIMEOUT, child.wait()).await {
-                            Ok(Ok(status)) => Some(py_exit_status(&status)),
-                            // Python: `except subprocess.TimeoutExpired: return None`.
-                            _ => None,
-                        }
+                let initial = {
+                    let mut guard = self.child.lock().await;
+                    let child = guard.as_mut()?;
+                    match child.try_wait() {
+                        Ok(Some(status)) => Some(Some(py_exit_status(&status))),
+                        Ok(None) => Some(None),
+                        Err(_) => return None,
                     }
-                    Err(_) => None,
+                }?;
+                match initial {
+                    Some(code) => Some(code),
+                    None => wait_child_exit(&self.child, EXIT_CODE_TIMEOUT)
+                        .await
+                        .map(|status| py_exit_status(&status)),
                 }
             })
         })

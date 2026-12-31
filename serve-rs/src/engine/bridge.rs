@@ -482,9 +482,6 @@ impl Engine {
                 let _ = stdin.shutdown().await;
             }
         }
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
-        }
+        let _ = wait_child_exited(&self.child, QUIT_TIMEOUT).await;
     }
 }

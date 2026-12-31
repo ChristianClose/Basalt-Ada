@@ -34,12 +34,13 @@ pub(crate) fn resolve_model(
     path: &str,
     requested: Option<&Value>,
 ) -> Result<usize, Response> {
+    blocking(|| {
     let named = requested.is_some_and(|value| !value.is_null());
     let name = requested.and_then(Value::as_str);
     // A model still being registered is waited for, bounded (Python's `router.await_model`). Only a
     // string name can be waited for; the registry-less router answers every wait at once.
     if let Some(name) = name {
-        if let Err(failure) = blocking(|| state.router.await_model(name)) {
+        if let Err(failure) = state.router.await_model(name) {
             return Err(model_failure_response(&failure));
         }
     }
@@ -81,6 +82,7 @@ pub(crate) fn resolve_model(
     let served = unit.model();
     select_model_index(&state.models, Some(served.as_str()))
         .ok_or_else(|| unknown_model_response(path, requested))
+    })
 }
 
 /// The 404 for a model name that serves nothing, or no name where several models are configured, in
@@ -362,7 +364,7 @@ pub async fn apply_template(State(state): State<Arc<AppState>>, body: Bytes) -> 
     };
     // The route renders through the model's service, which the Router drives — Python's dispatch
     // resolves `self.svc` through the router before calling the route.
-    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+    let unit = match blocking(|| state.router.service_for(Some(state.models[index].name.as_str()))) {
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/apply-template", requested),
     };
@@ -393,7 +395,7 @@ pub async fn count_tokens(State(state): State<Arc<AppState>>, body: Bytes) -> Re
     };
     // The route counts through the model's service, which the Router drives — Python's dispatch
     // resolves `self.svc` through the router before calling the route.
-    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+    let unit = match blocking(|| state.router.service_for(Some(state.models[index].name.as_str()))) {
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/v1/messages/count_tokens", requested),
     };

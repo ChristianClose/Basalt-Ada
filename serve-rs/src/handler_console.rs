@@ -140,7 +140,7 @@ pub async fn pricing(
     };
     // Python reads `router.shown()` before the lock; the starting refusal stands in for the
     // `AttributeError` an empty router would raise, as the other console routes' stand-in does.
-    let Some(shown) = state.router.shown() else {
+    let Some(shown) = handler_raw::blocking(|| state.router.shown()) else {
         return crate::starting_refusal(&state);
     };
     let totals = handler_raw::blocking(|| shown.set_pricing(&updates));
@@ -169,7 +169,7 @@ pub async fn totals_reset(
     if let Err(response) = handler_control::parse_control_object(&body) {
         return response;
     }
-    let Some(shown) = state.router.shown() else {
+    let Some(shown) = handler_raw::blocking(|| state.router.shown()) else {
         return crate::starting_refusal(&state);
     };
     match handler_raw::blocking(|| shown.reset_totals()) {

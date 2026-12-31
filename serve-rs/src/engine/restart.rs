@@ -292,10 +292,17 @@ impl Engine {
     /// port; this engine's lifetime reader ends when the child's pipe closes.
     pub(super) async fn abort_start(&self) {
         self.ended.store(true, Ordering::SeqCst);
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            let _ = child.start_kill();
-            let _ = tokio::time::timeout(ABORT_START_TIMEOUT, child.wait()).await;
+        let should_wait = {
+            let mut guard = self.child.lock().await;
+            if let Some(child) = guard.as_mut() {
+                let _ = child.start_kill();
+                true
+            } else {
+                false
+            }
+        };
+        if should_wait {
+            let _ = wait_child_exited(&self.child, ABORT_START_TIMEOUT).await;
         }
     }
 
@@ -349,18 +356,7 @@ impl Engine {
                 Err(failure) => {
                     // Python: `self.proc.wait(timeout=60)` — the dead child's exit is waited for,
                     // so the retry does not race the GPU/RAM release.
-                    let status = {
-                        let mut guard = self.child.lock().await;
-                        match guard.as_mut() {
-                            Some(child) => match tokio::time::timeout(EXIT_WAIT_TIMEOUT, child.wait()).await {
-                                Ok(Ok(status)) => Some(status),
-                                // Python: `except (TimeoutExpired, OSError): pass`, then
-                                // `if self.proc.poll() is None: raise EngineStuck(...)`.
-                                _ => None,
-                            },
-                            None => None,
-                        }
-                    };
+                    let status = wait_child_exit(&self.child, EXIT_WAIT_TIMEOUT).await;
                     let Some(status) = status else {
                         return Err(ServerFailure::EngineStuck(
                             "the engine is still releasing GPU/RAM; retry starting after it exits"

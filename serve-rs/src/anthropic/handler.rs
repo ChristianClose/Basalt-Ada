@@ -184,7 +184,7 @@ pub async fn messages(
         Ok(index) => index,
         Err(response) => return response,
     };
-    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+    let unit = match blocking(|| state.router.service_for(Some(state.models[index].name.as_str()))) {
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/v1/messages", req.get("model")),
     };
@@ -211,28 +211,30 @@ pub async fn messages(
     // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
     let id = format!("msg_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
     let session = session_id_from(&headers, &req, &state.session_headers);
-    let live = state.router.live_open(
-        &id,
-        session.as_deref(),
-        client_request_id_from(&headers).as_deref(),
-    );
-    let mut guard = TurnGuard {
+    let (live, turn) = blocking(|| {
+        let live = state.router.live_open(
+            &id,
+            session.as_deref(),
+            client_request_id_from(&headers).as_deref(),
+        );
+        let turn = state.router.join(
+            &unit,
+            &JoinOpts {
+                // Python's `generation=live is not None`; the live entry is always open here.
+                generation: true,
+                session: live.session(),
+                prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
+                forced: force.is_some(),
+                request_id: Some(live.id()),
+            },
+        );
+        (live, turn)
+    });
+    let guard = TurnGuard {
         router: Arc::clone(&state.router),
-        turn: None,
+        turn: Some(Arc::clone(&turn)),
         live: Arc::clone(&live),
     };
-    let turn = state.router.join(
-        &unit,
-        &JoinOpts {
-            // Python's `generation=live is not None`; the live entry is always open here.
-            generation: true,
-            session: live.session(),
-            prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
-            forced: force.is_some(),
-            request_id: Some(live.id()),
-        },
-    );
-    guard.turn = Some(Arc::clone(&turn));
     // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
     // block for a long time: `blocking` keeps them from pinning a tokio worker.
     if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {

@@ -45,7 +45,7 @@ pub async fn chat_completions(
         Ok(index) => index,
         Err(response) => return response,
     };
-    let unit = match state.router.service_for(Some(state.models[index].name.as_str())) {
+    let unit = match blocking(|| state.router.service_for(Some(state.models[index].name.as_str()))) {
         Ok(Some(unit)) => unit,
         Ok(None) | Err(_) => return unknown_model_response("/v1/chat/completions", model_value.as_ref()),
     };
@@ -53,20 +53,23 @@ pub async fn chat_completions(
     // Python's `_openai` (handler_chat.py:33-77), in its order. The conversion is the port of
     // `openai_to_messages`: the tool results restored to their assistant's call order, the tools in
     // their stable order, the thinking controls resolved into the template kwargs.
-    let late_system = unit.late_system();
-    let (messages, tools, kwargs) =
-        match blocking(|| crate::frontend::openai_to_messages(&request_value, late_system)) {
-            Ok(converted) => converted,
-            Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
-        };
+    let (messages, tools, kwargs) = match blocking(|| {
+        let late_system = unit.late_system();
+        crate::frontend::openai_to_messages(&request_value, late_system)
+    }) {
+        Ok(converted) => converted,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
+    };
     // `tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)`:
     // a bad choice is a 400 before streaming.
     let tool_list: Option<Vec<Value>> = tools.as_ref().and_then(Value::as_array).cloned();
-    let (forced_tools, force) = match forced_call(
-        raw_field("tool_choice").unwrap_or(&Value::Null),
-        tool_list.as_ref(),
-        Some(&|name: &str| unit.forced_opening(if name.is_empty() { None } else { Some(name) })),
-    ) {
+    let (forced_tools, force) = match blocking(|| {
+        forced_call(
+            raw_field("tool_choice").unwrap_or(&Value::Null),
+            tool_list.as_ref(),
+            Some(&|name: &str| unit.forced_opening(if name.is_empty() { None } else { Some(name) })),
+        )
+    }) {
         Ok(result) => result,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, &message),
     };
@@ -86,7 +89,7 @@ pub async fn chat_completions(
     // `kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))`: the format kwargs the
     // model's dialect adds to the request's template kwargs.
     let mut kw: Map<String, Value> = kwargs.as_object().cloned().unwrap_or_default();
-    kw.extend(unit.format_kwargs(req_response_format));
+    kw.extend(blocking(|| unit.format_kwargs(req_response_format)));
 
     // The sampling map: the request's sampler keys, checked (`checked_sampling`) and refused for a
     // sampler `--more-samplers` did not turn on — the raw routes' `sampling_from_raw`
@@ -186,28 +189,30 @@ pub async fn chat_completions(
     // guard leaves it and closes the live entry when the handler returns (Python's `_end_request`).
     let id = completion_id();
     let session = session_id_from(&headers, &request_value, &state.session_headers);
-    let live = state.router.live_open(
-        &id,
-        session.as_deref(),
-        client_request_id_from(&headers).as_deref(),
-    );
-    let mut guard = TurnGuard {
+    let (live, turn) = blocking(|| {
+        let live = state.router.live_open(
+            &id,
+            session.as_deref(),
+            client_request_id_from(&headers).as_deref(),
+        );
+        let turn = state.router.join(
+            &unit,
+            &JoinOpts {
+                // Python's `generation=live is not None`; the live entry is always open here.
+                generation: true,
+                session: live.session(),
+                prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
+                forced: force.is_some(),
+                request_id: Some(live.id()),
+            },
+        );
+        (live, turn)
+    });
+    let guard = TurnGuard {
         router: Arc::clone(&state.router),
-        turn: None,
+        turn: Some(Arc::clone(&turn)),
         live: Arc::clone(&live),
     };
-    let turn = state.router.join(
-        &unit,
-        &JoinOpts {
-            // Python's `generation=live is not None`; the live entry is always open here.
-            generation: true,
-            session: live.session(),
-            prefix: &chat_pool_prefix(&state.router, &unit, &live, &messages),
-            forced: force.is_some(),
-            request_id: Some(live.id()),
-        },
-    );
-    guard.turn = Some(Arc::clone(&turn));
     // The queue wait, the load, the prepare and the non-streaming run are synchronous and can
     // block for a long time: `blocking` keeps them from pinning a tokio worker.
     if let Err(failure) = wait_for_turn_async(&state.router, &turn).await {

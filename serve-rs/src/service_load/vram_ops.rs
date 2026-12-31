@@ -341,7 +341,7 @@ pub(super) fn figure_text(figure: Option<&Value>) -> String {
 /// else the card's used VRAM) against the machine's available RAM, with
 /// [`SLEEP_RAM_MARGIN_MIB`] left free. The free-function shape lets the sleep's `fits` closure run
 /// over a clone of the engine seam while the sleep mutates the core.
-pub(super) fn default_sleep_fits(
+pub(crate) fn default_sleep_fits(
     engine: &Arc<dyn crate::service_core::EngineFacts>,
     gpu_index: i64,
 ) -> Result<(), ControlFailure> {
@@ -416,7 +416,7 @@ pub(crate) fn spawn_idle_sleep_thread<T: CoreTokenizer + ControlSource + DetokSo
         if stopping.load(Ordering::SeqCst) {
             break;
         }
-        if let Err(e) = core.lock().unwrap().sleep(Some(idle), None, false) {
+        if let Err(e) = sleep_shared(&core, Some(idle), None, false) {
             println!("[server] warning: idle sleep failed ({})", e.message());
         }
     });
@@ -487,11 +487,7 @@ pub(crate) fn vram_worker<T: CoreTokenizer + ControlSource + DetokSource>(
             // Python's `self.vram_worker = None; return`: the queue emptied.
             break;
         }
-        match core
-            .lock()
-            .unwrap()
-            .apply_vram(Duration::from_secs_f64(VRAM_WORKER_WAIT_S))
-        {
+        match apply_vram_shared(core, Duration::from_secs_f64(VRAM_WORKER_WAIT_S)) {
             Ok(None) => std::thread::sleep(Duration::from_secs_f64(VRAM_WORKER_BEAT_S)),
             Ok(Some(_)) => {}
             // Python's `except (ValueError, EngineDied)`: record and warn; the loop goes on — the

@@ -30,12 +30,15 @@ use crate::vram;
 
 mod gates;
 mod lifecycle;
+mod shared_ops;
 mod vram_ops;
 
 #[allow(unused_imports)]
 pub use gates::*;
 #[allow(unused_imports)]
 pub use lifecycle::*;
+#[allow(unused_imports)]
+pub use shared_ops::*;
 #[allow(unused_imports)]
 pub use vram_ops::*;
 

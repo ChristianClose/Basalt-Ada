@@ -149,10 +149,12 @@ pub(crate) struct TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        if let Some(turn) = &self.turn {
-            self.router.leave(turn);
-        }
-        self.router.live_close(&self.live);
+        blocking(|| {
+            if let Some(turn) = &self.turn {
+                self.router.leave(turn);
+            }
+            self.router.live_close(&self.live);
+        });
     }
 }
 

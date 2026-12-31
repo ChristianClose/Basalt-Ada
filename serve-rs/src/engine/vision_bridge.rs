@@ -53,19 +53,28 @@ impl Engine {
     /// stream half-read.
     pub(super) async fn retire(&self, why: &str) {
         self.ended.store(true, Ordering::SeqCst);
-        let mut guard = self.child.lock().await;
-        if let Some(child) = guard.as_mut() {
-            if matches!(child.try_wait(), Ok(None)) {
-                // Python: `not self.silent_note` — a death note already recorded stands.
-                {
-                    let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
-                    if note.is_none() {
-                        *note = Some(format!("{why}; the engine was retired"));
+        let should_wait = {
+            let mut guard = self.child.lock().await;
+            if let Some(child) = guard.as_mut() {
+                if matches!(child.try_wait(), Ok(None)) {
+                    // Python: `not self.silent_note` — a death note already recorded stands.
+                    {
+                        let mut note = self.silent_note.lock().unwrap_or_else(|e| e.into_inner());
+                        if note.is_none() {
+                            *note = Some(format!("{why}; the engine was retired"));
+                        }
                     }
+                    let _ = child.start_kill();
+                    true
+                } else {
+                    false
                 }
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+            } else {
+                false
             }
+        };
+        if should_wait {
+            let _ = wait_child_exited(&self.child, QUIT_TIMEOUT).await;
         }
     }
 
@@ -94,14 +103,7 @@ impl Engine {
     /// Wait up to `budget` for the child to exit; the result is Python's `proc.poll() is not None`
     /// after the wait — true when the child exited (or had).
     pub(super) async fn wait_exited(&self, budget: Duration) -> bool {
-        let mut guard = self.child.lock().await;
-        let Some(child) = guard.as_mut() else {
-            return true;
-        };
-        match tokio::time::timeout(budget, child.wait()).await {
-            Ok(_) => true,
-            Err(_) => false,
-        }
+        wait_child_exited(&self.child, budget).await
     }
 
     /// Python's `Engine._close` under the sleep lock (`process.py:875`): end the engine — QUIT,

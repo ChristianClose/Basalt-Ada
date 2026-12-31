@@ -218,10 +218,17 @@ impl Engine {
     pub(super) fn kill_silent(&self) {
         self.block_on_server(|runtime| {
             runtime.block_on(async {
-                let mut guard = self.child.lock().await;
-                if let Some(child) = guard.as_mut() {
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(QUIT_TIMEOUT, child.wait()).await;
+                let should_wait = {
+                    let mut guard = self.child.lock().await;
+                    if let Some(child) = guard.as_mut() {
+                        let _ = child.start_kill();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_wait {
+                    let _ = wait_child_exited(&self.child, QUIT_TIMEOUT).await;
                 }
             });
         });

@@ -8,7 +8,7 @@ struct LeaveGuard<'a> {
 
 impl Drop for LeaveGuard<'_> {
     fn drop(&mut self) {
-        self.router.leave(&self.turn);
+        handler_raw::blocking(|| self.router.leave(&self.turn));
     }
 }
 
@@ -25,12 +25,12 @@ pub async fn load(State(state): State<Arc<AppState>>, headers: HeaderMap, body: 
     if let Some(response) = control_body_refusal(&headers, &body) {
         return response;
     }
-    let Some(shown) = state.router.shown() else {
+    let Some(shown) = handler_raw::blocking(|| state.router.shown()) else {
         // Python reads `.join` off `None` here (an uncaught AttributeError); the starting
         // refusal stands in for it gracefully.
         return crate::starting_refusal(&state);
     };
-    let turn = state.router.join(&shown, &JoinOpts::default());
+    let turn = handler_raw::blocking(|| state.router.join(&shown, &JoinOpts::default()));
     let _leave = LeaveGuard {
         router: &state.router,
         turn: Arc::clone(&turn),
@@ -58,7 +58,7 @@ pub async fn unload(State(state): State<Arc<AppState>>, headers: HeaderMap, body
     if let Some(response) = control_body_refusal(&headers, &body) {
         return response;
     }
-    let Some(shown) = state.router.shown() else {
+    let Some(shown) = handler_raw::blocking(|| state.router.shown()) else {
         // Python reads `.unload` off `None` here; the starting refusal stands in for it.
         return crate::starting_refusal(&state);
     };
@@ -111,11 +111,11 @@ pub(super) async fn sleep_wake(state: &Arc<AppState>, headers: &HeaderMap, body:
                     return handler_raw::server_failure_response(&failure, state.router.stopping());
                 }
             }
-            let resolved = match value {
+            let resolved = handler_raw::blocking(|| match value {
                 Value::String(_) => value.as_str().map(|name| state.router.service_for(Some(name))),
                 Value::Null => Some(state.router.service_for(None)),
                 _ => Some(Ok(None)),
-            };
+            });
             let target = match resolved {
                 Some(Ok(target)) => target,
                 Some(Err(failure)) => {
@@ -222,15 +222,16 @@ pub(super) async fn model_control(
     }
     // handler.py:678: the shown model, or the named one's service. A name that is not a string
     // resolves to no service (Python's `service_for`), and so is the caller's 404.
-    let target = match requested {
-        None => state.router.shown(),
+    let target = handler_raw::blocking(|| match requested {
+        None => Ok(state.router.shown()),
         Some(value) => match value.as_str() {
-            Some(name) => match state.router.service_for(Some(name)) {
-                Ok(target) => target,
-                Err(failure) => return handler_raw::server_failure_response(&failure, state.router.stopping()),
-            },
-            None => None,
+            Some(name) => state.router.service_for(Some(name)),
+            None => Ok(None),
         },
+    });
+    let target = match target {
+        Ok(target) => target,
+        Err(failure) => return handler_raw::server_failure_response(&failure, state.router.stopping()),
     };
     let Some(target) = target else {
         return not_found("model not found");
@@ -242,9 +243,9 @@ pub(super) async fn model_control(
             Ok(outcome) => outcome.status,
             Err(failure) => return control_failure_response(&failure, state.router.stopping()),
         }
-    } else if state.router.is_pooled(&target) || target.loading() {
+    } else if handler_raw::blocking(|| state.router.is_pooled(&target) || target.loading()) {
         // handler.py:687-690: a load in progress: wait for it like any request.
-        let turn = state.router.join(&target, &JoinOpts::default());
+        let turn = handler_raw::blocking(|| state.router.join(&target, &JoinOpts::default()));
         let _leave = LeaveGuard {
             router: &state.router,
             turn: Arc::clone(&turn),
@@ -260,7 +261,7 @@ pub(super) async fn model_control(
     } else {
         // handler.py:691-703: another model's turn: this load waits for it, then takes the
         // service's FIFO without waiting — held or busy reads as 409 model_busy.
-        let turn = state.router.join(&target, &JoinOpts::default());
+        let turn = handler_raw::blocking(|| state.router.join(&target, &JoinOpts::default()));
         let _leave = LeaveGuard {
             router: &state.router,
             turn: Arc::clone(&turn),
@@ -276,19 +277,22 @@ pub(super) async fn model_control(
         }
     };
     // handler.py:705-706: the status, the model's v1_status, and the engine's version.
-    let mut body = Map::new();
-    body.insert("status".to_string(), json!(status));
-    if let Value::Object(fields) = target.v1_status() {
-        for (key, value) in fields {
-            body.insert(key, value);
+    let body = handler_raw::blocking(|| {
+        let mut body = Map::new();
+        body.insert("status".to_string(), json!(status));
+        if let Value::Object(fields) = target.v1_status() {
+            for (key, value) in fields {
+                body.insert(key, value);
+            }
         }
-    }
-    let engine = state
-        .router
-        .build()
-        .and_then(|build| build.get("version").cloned())
-        .unwrap_or(Value::Null);
-    body.insert("engine".to_string(), engine);
+        let engine = state
+            .router
+            .build()
+            .and_then(|build| build.get("version").cloned())
+            .unwrap_or(Value::Null);
+        body.insert("engine".to_string(), engine);
+        body
+    });
     (StatusCode::OK, Json(Value::Object(body))).into_response()
 }
 
@@ -477,7 +481,7 @@ pub async fn answer_now(
         Some(text) if !text.is_empty() => None,
         _ => handler_raw::session_id_from(&headers, &request, &state.session_headers),
     };
-    match state.router.live_answer_now(rid, session.as_deref()) {
+    match handler_raw::blocking(|| state.router.live_answer_now(rid, session.as_deref())) {
         Ok(out) => (StatusCode::OK, Json(out)).into_response(),
         Err(refused) => {
             let status =

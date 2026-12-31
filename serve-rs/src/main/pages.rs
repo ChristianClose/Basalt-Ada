@@ -15,22 +15,22 @@ pub(crate) fn starting_refusal(state: &Arc<AppState>) -> Response {
 /// elapsed and rate figures and the `started`/`first_token` pop are `ServiceCore::status_body`'s,
 /// the port of the logic the handler inlines.
 pub(crate) async fn status_page(State(state): State<Arc<AppState>>) -> Response {
-    match state.router.shown() {
+    handler_raw::blocking(|| match state.router.shown() {
         Some(svc) => json_status_response(StatusCode::OK, &svc.status_body()),
         None => starting_refusal(&state),
-    }
+    })
 }
 
 /// handler.py's `/slots` (569-571): the shown model's slot rows as a JSON array. The 503 while
 /// starting is the same guard as `/status`'s — `router.shown()` raises `ServerStarting` there too.
 pub(crate) async fn slots_page(State(state): State<Arc<AppState>>) -> Response {
-    match state.router.shown() {
+    handler_raw::blocking(|| match state.router.shown() {
         Some(svc) => {
             let rows = state.router.slot_rows(&svc);
             json_status_response(StatusCode::OK, &Value::Array(rows))
         }
         None => starting_refusal(&state),
-    }
+    })
 }
 
 /// handler.py's `/props` (566-568 → handler_pages.py's `_props`, 25-60): the llama.cpp
@@ -40,6 +40,7 @@ pub(crate) async fn slots_page(State(state): State<Arc<AppState>>) -> Response {
 /// a load in progress and the "not running" 503 are Python's.
 pub(crate) async fn props_page(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let name = handler_routes::first_query_param(req.uri().query(), "model");
+    handler_raw::blocking(|| {
     // Python: `svc = router.shown() if name is None else router.service_for(name)`.
     let shown = match &name {
         None => state.router.shown(),
@@ -55,7 +56,7 @@ pub(crate) async fn props_page(State(state): State<Arc<AppState>>, req: Request)
     // refused; `(GpuBusy, EngineStuck, EngineDied)` with their `EngineStartError`/`EngineSilent`
     // subclasses answers the 503 `server_error` the mapper writes.
     if !state.router.multi() {
-        if let Err(failure) = handler_raw::blocking(|| svc.wait_load()) {
+        if let Err(failure) = svc.wait_load() {
             return handler_raw::model_failure_response(&failure);
         }
     }
@@ -152,6 +153,7 @@ pub(crate) async fn props_page(State(state): State<Arc<AppState>>, req: Request)
         json!({ "version": version, "capabilities": capabilities }),
     );
     json_status_response(StatusCode::OK, &Value::Object(body))
+    })
 }
 
 /// The 404 an unknown `?model=` answers (handler.py's `{"error": {"message": "model not found"}}`),
@@ -192,6 +194,7 @@ pub(crate) async fn metrics_page(State(state): State<Arc<AppState>>, req: Reques
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok());
 
+    handler_raw::blocking(|| {
     if prometheus::wants_prometheus(accept, format.as_deref()) {
         // Python: `svcs = [router.service_for(name)]` (a 404 when it misses), else every service.
         let services: Vec<Arc<dyn router::RouterUnit>> = match &name {
@@ -233,6 +236,7 @@ pub(crate) async fn metrics_page(State(state): State<Arc<AppState>>, req: Reques
             None => model_not_found(),
         }
     }
+    })
 }
 
 /// handler.py's `/v1/status` (572-578): the shown model's `v1_status` folded with the engine's
@@ -241,6 +245,7 @@ pub(crate) async fn metrics_page(State(state): State<Arc<AppState>>, req: Reques
 /// service configured the placeholder `{"service": "basalt"}` stands in and a 200 answers:
 /// Python's conditional guards `shown()` here, so the starting guard never fires on this route.
 pub(crate) async fn v1_status_page(State(state): State<Arc<AppState>>) -> Response {
+    handler_raw::blocking(|| {
     let status = if state.router.services().is_empty() {
         json!({ "service": "basalt" })
     } else {
@@ -273,4 +278,5 @@ pub(crate) async fn v1_status_page(State(state): State<Arc<AppState>>) -> Respon
         }
     }
     json_status_response(StatusCode::OK, &Value::Object(body))
+    })
 }
