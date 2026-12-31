@@ -171,7 +171,7 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, bool valid) { 
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
 
-constexpr int kMmaWideFrom = 8;   // windows of more columns take the tensor-core form
+constexpr int kMmaWideFrom = 3;   // windows of more columns take the tensor-core form (4+ on Ada)
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 // the shared offset of 16-byte piece j (0..7) of row r of a 128-byte-row tile: swizzled so ldmatrix's eight rows hit
 // distinct banks
@@ -368,7 +368,9 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
     // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    // On 80-SM Ada, taking the bit-exact MMA form from 4 columns (including 2048-row projections) avoids
+    // multi-launch dp4a cliffs and raises throughput across both qkv+z and out-proj.
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && rows >= 2048) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
